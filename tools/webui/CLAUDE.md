@@ -17,12 +17,14 @@
 ## API (кратко)
 
 `/api/status`, `/api/action/<build|build_debug|build_desktop|deploy|send_cfg|run|stop_board>`, `/api/stream/start|stop|info`,
-`/api/cfg` (vo.cfg), `/api/dcfg` (vo_desktop.cfg), `/api/sources`, `/thumb/<kind>/<name>`, `/api/stand/run|stop|live|summary`,
-`/api/sweep/run|stop|progress`, `/api/sweeps`, `/api/sweep/report/<name>`, `/api/explore/run|list|data/<name>|delete`,
+`/api/cfg` (vo.cfg), `/api/dcfg` (vo_desktop.cfg), `/api/dcfg/reset`, `/api/sources` (только 1920x1080_*), `/thumb/<kind>/<name>`, `/api/stand/run|stop|live|summary`,
+`/api/sweep/run|stop|progress`, `/api/sweeps`, `/api/sweep/report/<name>`, `/api/explore/run|list|data/<name>|delete` (run: `task.where` pc|board, `{twin: имя}` — повтор на ПК),
 `/api/history`, `/api/history/<name>`, `/api/history/delete`, `/api/docs`, `/api/doc/<name>`, `/docs/img/<file>`.
 
 ## Правила и грабли
 
+- «Стенд»: настройки полёта — только форма `vo_desktop.cfg` (сохраняется при «Запустить»); поля ключей и сценариев
+  там нет намеренно (раньше перебивали файл незаметно). Сценарии `PRESETS` остались только в «Переборах».
 - **После правки `app.py` сервер надо перезапустить** (иначе страница зовёт несуществующие адреса → «ошибка сервера»);
   после правки static — Ctrl+F5.
 - Проверять на **отдельном порту**: `WEBUI_PORT=8091 setsid tools/webui/.venv/bin/python tools/webui/app.py &`, потом

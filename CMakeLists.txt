@@ -63,12 +63,11 @@ add_executable(fill_bench tools/fill_bench.cpp src/vo/feature_grid.cpp)
 target_include_directories(fill_bench PRIVATE src/vo)
 target_link_libraries(fill_bench ${OpenCV_LIBS} pthread)
 
-# vo_synth: ПК-стенд (desktop/vo_desktop.cpp + synth.cpp) на плате — синтетический пролёт над снимком,
-# но KLT считает аппаратный RVE, как в vo. Запуск с ПК: scripts/synth_board.sh
-add_executable(vo_synth desktop/vo_desktop.cpp desktop/synth.cpp desktop/remote.cpp
+# vo_synth: трекер vo для синтетики — кадры рисует ПК-стенд (desktop/vo_desktop --board), плата считает тем же
+# трекером с KLT на RVE и отвечает по TCP 9000 (desktop/remote.h). Запуск с ПК: scripts/synth_usb.sh
+add_executable(vo_synth src/app/vo_synth_main.cpp desktop/remote.cpp
                src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/debug/overlay.cpp
-               src/hw/rve_lk.cpp src/hw/rga_prep.cpp src/hw/h264enc.cpp)
-target_compile_definitions(vo_synth PRIVATE VO_BOARD)
+               src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
 target_include_directories(vo_synth PRIVATE desktop src/hw src/vo src/debug
                            ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
 target_link_libraries(vo_synth ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librga.so

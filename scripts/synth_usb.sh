@@ -29,5 +29,6 @@ sleep 2     # wait until the board is listening
 
 # The PC: the usual stand, but the tracker is on the board.
 ./desktop/build/vo_desktop "$@" --board $USB_IP
+sleep 1     # let the board print its last lines
+ssh $SSH_OPTS $USB_HOST "killall -q vo_synth; true"     # if vo_desktop failed, vo_synth is still waiting
 wait $SSH_PID 2>/dev/null
-ssh $SSH_OPTS $USB_HOST "killall -q vo_synth; true"

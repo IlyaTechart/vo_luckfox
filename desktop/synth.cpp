@@ -35,11 +35,7 @@
 #include <math.h>
 #include <algorithm>
 #include <opencv2/imgproc.hpp>
-#ifdef VO_BOARD
-#include <opencv2/highgui.hpp>      // opencv-mobile на плате: imread — в highgui
-#else
 #include <opencv2/imgcodecs.hpp>
-#endif
 #include "synth.h"
 
 /**

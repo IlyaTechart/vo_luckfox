@@ -34,6 +34,9 @@ struct __attribute__((packed)) RemoteConfig {
     float    rot_max_deg, shift_frac;                   ///< TrackerParams
     int32_t  min_keep, shift_only_guess, fill_async, auto_tune;
     int32_t  rve_min_eig;                               ///< порог «цепкости» RVE (u0q8MinEigThr)
+    int32_t  realtime;      ///< 1 — «как камера»: плата моделирует камеру 30 к/с с очередью и пропусками кадров
+    int32_t  cam_queue;     ///< сколько кадров камеры может ждать в очереди (буферы драйвера), обычно 4
+    float    prep_ms;       ///< время подготовки кадра в vo (RGA: кадр камеры → серый), добавляется к времени трекера
 };
 
 /**
@@ -53,9 +56,10 @@ struct __attribute__((packed)) RemoteFrame {
  * @brief Подключиться к плате (ноутбук).
  * @param host адрес платы, например "172.32.0.93"
  * @param port порт
+ * @param quiet 1 — не печатать ошибку (когда будет ещё попытка)
  * @return сокет или -1
  */
-int remote_connect(const char *host, int port);
+int remote_connect(const char *host, int port, int quiet = 0);
 
 /**
  * @brief Ждать подключения ноутбука (плата).
@@ -82,9 +86,12 @@ int remote_send(int fd, const void *buf, size_t n);
  * @param s        состояние трекера
  * @param ms_total время tracker_update на плате, мс
  * @param pts      точки для рисования
+ * @param dropped  1 — режим «как камера»: кадр пропущен (очередь камеры была полна), трекер его не видел
+ * @param latency_ms задержка: от съёмки кадра до начала его обработки, мс (режим «как камера»)
  * @return 0 — успех, -1 — ошибка
  */
-int remote_send_result(int fd, const TrackerState &s, float ms_total, const std::vector<TrackerDrawPoint> &pts);
+int remote_send_result(int fd, const TrackerState &s, float ms_total, const std::vector<TrackerDrawPoint> &pts,
+                       int dropped = 0, float latency_ms = 0);
 
 /**
  * @brief Принять результат трекера (ноутбук).
@@ -92,8 +99,11 @@ int remote_send_result(int fd, const TrackerState &s, float ms_total, const std:
  * @param[out] s        состояние трекера (ref_why и tune указывают на внутренние буферы модуля)
  * @param[out] ms_total время tracker_update на плате, мс
  * @param[out] pts      точки для рисования
+ * @param[out] dropped  если не NULL: 1 — кадр пропущен (тогда s и pts не меняются)
+ * @param[out] latency_ms если не NULL: задержка кадра, мс
  * @return 0 — успех, -1 — ошибка
  */
-int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<TrackerDrawPoint> &pts);
+int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<TrackerDrawPoint> &pts,
+                       int *dropped = NULL, float *latency_ms = NULL);
 
 #endif

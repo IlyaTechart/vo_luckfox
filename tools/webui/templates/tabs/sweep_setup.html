@@ -1,0 +1,61 @@
+<!-- Подстраница «Переборы → 1. Настройка и запуск» (подключается в tabs/sweep.html) -->
+<div class="page on" id="ex-setup">
+  <div class="card">
+    <h2>Где считать трекер</h2>
+    <div class="buttons seg" id="ex-where">
+      <button data-exwhere="pc" class="on">ПК (параллельно)</button>
+      <button data-exwhere="board">Плата по USB (по одному)</button>
+    </div>
+    <p class="muted small" id="ex-where-note"></p>
+  </div>
+
+  <div class="card">
+    <div class="row-between">
+      <h2>Параметры пролёта <span class="muted small">— постоянные или «от — до» (каждый прогон берёт случайное значение в пределах)</span></h2>
+    </div>
+    <div class="buttons">
+      <button class="primary" id="ex-dyn">⚡ Динамические параметры</button>
+      <button id="ex-fixall">Всё постоянное</button>
+      <button id="ex-fromcfg">Взять из vo_desktop.cfg</button>
+      <span class="muted small" style="align-self:center">Сценарий полёта:</span>
+      <span id="ex-presets" class="buttons" style="margin:0"></span>
+    </div>
+    <p class="muted small">«Динамические параметры» делают меняющимися группы <b>Помехи</b>, <b>Поиск точек</b> и <b>Трекер</b> в
+      разумных пределах. Пределы можно поправить. seed помех у каждого прогона свой, случайный; --period подбирается под скорость.</p>
+    <div id="ex-form"></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Снимки <span class="muted small" id="ex-count"></span></h2>
+      <div class="buttons"><button id="ex-all1080">все</button><button id="ex-hard">трудные + 2 лёгких</button><button id="ex-none">ни одного</button></div>
+      <div id="ex-maps" class="maplist"></div>
+      <p class="muted small">Прогоны делятся между снимками поровну. Для снимков 1920×1080 нужен сценарий «самолёт, 1920×1080»
+        (иначе снимок мал для камеры).</p>
+    </div>
+    <div class="card">
+      <h2>Запуск</h2>
+      <div class="row3">
+        <label class="field">прогонов<input id="ex-budget" value="300"></label>
+        <label class="field" id="ex-j-box">параллельно<input id="ex-j" value="14"></label>
+        <label class="field">не дольше, с<input id="ex-maxdur" value="60"></label>
+        <label class="field">seed выборки<input id="ex-sseed" value="1"></label>
+      </div>
+      <p class="muted small" id="ex-estimate"></p>
+      <div class="buttons">
+        <button class="primary" id="ex-run">▶ Запустить исследование</button>
+        <button class="danger" id="ex-stop">■ Остановить</button>
+      </div>
+      <div class="progress"><div id="ex-bar"></div></div>
+      <p class="muted small" id="ex-prog">—</p>
+      <label class="field">Продолжить прерванное
+        <select id="ex-resume"><option value="">—</option></select>
+      </label>
+      <button id="ex-resume-btn">Продолжить</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Лог</h2>
+    <pre id="ex-log" class="log"></pre>
+  </div>
+</div>

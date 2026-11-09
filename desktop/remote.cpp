@@ -26,6 +26,8 @@ struct __attribute__((packed)) WireState {
     float    g_dx, g_dy, g_theta;
     double   X, Y, psi, vx, vy, vth, dt;
     float    ms_klt, ms_ransac, ms_fill, ms_fill_bg, ms_coarse, ms_total, feig;
+    int32_t  dropped;               ///< 1 — кадр пропущен (режим «как камера»), остальные поля не заполнены
+    float    latency_ms;            ///< от съёмки кадра до начала обработки, мс
     char     ref_why[12];           ///< причина последней смены опорного кадра
     char     tune[16];              ///< последнее действие автоподстройки
 };
@@ -38,7 +40,7 @@ struct __attribute__((packed)) WirePoint {
     uint8_t found, inl, n_trail;
 };
 
-int remote_connect(const char *host, int port)
+int remote_connect(const char *host, int port, int quiet)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a;
@@ -46,7 +48,7 @@ int remote_connect(const char *host, int port)
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     if (fd < 0 || inet_pton(AF_INET, host, &a.sin_addr) != 1 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        perror("remote_connect");
+        if (!quiet) perror("remote_connect");
         if (fd >= 0) close(fd);
         return -1;
     }
@@ -101,11 +103,15 @@ int remote_send(int fd, const void *buf, size_t n)
     return 0;
 }
 
-int remote_send_result(int fd, const TrackerState &s, float ms_total, const std::vector<TrackerDrawPoint> &pts)
+int remote_send_result(int fd, const TrackerState &s, float ms_total, const std::vector<TrackerDrawPoint> &pts,
+                       int dropped, float latency_ms)
 {
     WireState w;
     memset(&w, 0, sizeof(w));
     w.magic = RESULT_MAGIC;
+    w.dropped = dropped;
+    w.latency_ms = latency_ms;
+    if (dropped) return remote_send(fd, &w, sizeof(w));     // пропущенный кадр — только признак
     w.n_pts = (uint32_t)pts.size();
     w.points = s.points; w.tracked = s.tracked; w.cells = s.cells; w.ok = s.ok; w.mode = s.mode;
     w.added = s.added; w.refs = s.refs; w.ref_age = s.ref_age; w.coarse = s.coarse; w.imu = s.imu;
@@ -133,11 +139,15 @@ int remote_send_result(int fd, const TrackerState &s, float ms_total, const std:
     return remote_send(fd, buf.data(), buf.size());
 }
 
-int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<TrackerDrawPoint> &pts)
+int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<TrackerDrawPoint> &pts,
+                       int *dropped, float *latency_ms)
 {
     static char why[12], tune[16];  // сюда указывают s.ref_why и s.tune
     WireState w;
     if (remote_recv(fd, &w, sizeof(w)) < 0 || w.magic != RESULT_MAGIC) return -1;
+    if (dropped) *dropped = w.dropped;
+    if (latency_ms) *latency_ms = w.latency_ms;
+    if (w.dropped) return 0;        // пропущенный кадр: состояние трекера прежнее
     s = TrackerState();
     s.points = w.points; s.tracked = w.tracked; s.cells = w.cells; s.ok = w.ok; s.mode = (TrackMode)w.mode;
     s.added = w.added; s.refs = w.refs; s.ref_age = w.ref_age; s.coarse = w.coarse; s.imu = w.imu;

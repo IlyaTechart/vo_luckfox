@@ -46,15 +46,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
-#ifdef VO_BOARD
-#include <unistd.h>
-#include <pthread.h>
-#include "rk_mpi_sys.h"
-#include "rve_lk.h"
-#include "h264enc.h"
-#else
 #include <opencv2/videoio.hpp>
-#endif
 #include "tracker.h"
 #include "overlay.h"
 #include "synth.h"
@@ -67,7 +59,7 @@
 #define TEXT_LINES 6        ///< строк текста над кадром
 
 static FILE *summary_file = NULL;    ///< файл итога (.txt в desktop/logs) или NULL
-static int   disp_w = DISP_W;        ///< ширина картинки с кадром (на плате для видео — меньше)
+static int   disp_w = DISP_W;        ///< ширина картинки с кадром
 static int   plot_size = PLOT_SIZE;  ///< размер картинки с графиком пути
 static int   remote_mode = 0;        ///< 1 — трекер на плате (--board): рисуем присланный снимок, а не свой
 
@@ -97,12 +89,8 @@ static std::string desktop_dir(void)
     if (n <= 0) return ".";
     exe[n] = 0;
     std::string d(exe);
-    d = d.substr(0, d.rfind('/'));                  // .../desktop/build (на плате — папка программы)
-#ifdef VO_BOARD
-    return d;                                       // на плате: настройки и логи — рядом с программой
-#else
+    d = d.substr(0, d.rfind('/'));                  // .../desktop/build
     return d.substr(0, d.rfind('/'));               // .../desktop
-#endif
 }
 
 /**
@@ -220,115 +208,7 @@ static cv::Mat draw_path(const std::vector<cv::Point2d> &truth, const std::vecto
     return img;
 }
 
-#ifdef VO_BOARD
-// ---- Плата: картинка стенда (кадр + траектория) как видео H.264 в stdout (ключ --stream 1) ----
-static FILE *stream_out = NULL;     ///< настоящий stdout — сюда идёт видео
-static int   stream_stop = 0;       ///< 1 — поток видео должен выйти
 
-/**
- * @brief Поток видео: сжимает готовые кадры аппаратным кодером и пишет в stdout (→ ssh → ffplay на ПК).
- */
-static void *stream_thread(void *arg)
-{
-    (void)arg;
-    while (!stream_stop && h264enc_run_once(stream_out) == 0) {}
-    return NULL;
-}
-
-/**
- * @brief Отдать картинку (BGR) кодеру: BGR → YUV I420 → NV12 (U и V вперемешку) прямо в буфер кодера.
- * @param bgr картинка размера кодера
- */
-static void stream_frame(const cv::Mat &bgr)
-{
-    cv::Mat y, uv, i420;
-    int buf = h264enc_begin(y, uv);
-    if (buf < 0) return;                    // кодер занят — кадр видео пропускаем
-    cv::cvtColor(bgr, i420, cv::COLOR_BGR2YUV_I420);     // плоскости Y, U, V подряд
-    int w = bgr.cols, h = bgr.rows;
-    i420.rowRange(0, h).copyTo(y);
-    cv::Mat u(h / 2, w / 2, CV_8UC1, i420.ptr(h)), v(h / 2, w / 2, CV_8UC1, i420.ptr(h) + (h / 2) * (w / 2));
-    cv::Mat planes[2] = { u, v };
-    cv::merge(planes, 2, uv);               // NV12: U, V парами
-    h264enc_commit(buf);
-}
-#endif
-
-#ifdef VO_BOARD
-/**
- * @brief Режим платы «--listen ПОРТ»: ждать ноутбук, принимать кадры прямо в ячейку RVE, считать
- *        одометрию и отвечать результатом (desktop/remote.h). Кадры рисует ноутбук — быстро и без сжатия.
- * @param port TCP-порт
- * @return 0 — ноутбук закончил, 1 — ошибка
- */
-static int board_serve(int port)
-{
-    if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
-    fprintf(stderr, "vo_synth: waiting for the PC on port %d\n", port);
-    int fd = remote_accept(port);
-    if (fd < 0) { RK_MPI_SYS_Exit(); return 1; }
-    // Сначала — настройки трекера и поиска от ПК.
-    RemoteConfig c;
-    if (remote_recv(fd, &c, sizeof(c)) < 0 || c.magic != REMOTE_CONFIG_MAGIC) {
-        fprintf(stderr, "vo_synth: no settings from the PC\n");
-        close(fd);
-        RK_MPI_SYS_Exit();
-        return 1;
-    }
-    FeatureParams *fp = features_params();
-    TrackerParams *tp = tracker_params();
-    fp->detect_w = c.detect_w; fp->quality = c.quality; fp->cell_quality = c.cell_quality;
-    fp->min_eig = c.min_eig; fp->edge_ratio = c.edge_ratio;
-    tp->rot_max_deg = c.rot_max_deg; tp->shift_frac = c.shift_frac; tp->min_keep = c.min_keep;
-    tp->shift_only_guess = c.shift_only_guess; tp->fill_async = c.fill_async; tp->auto_tune = c.auto_tune;
-    rve_lk_set_min_eig(c.rve_min_eig);      // до rve_lk_open (он берёт порог при открытии)
-    fprintf(stderr, "vo_synth: settings: fdw %d feig %g fq %g fcq %g fedge %g | rot-max %g min-keep %d auto-tune %d "
-            "fill-async %d | RVE MinEigThr %d\n", fp->detect_w, fp->min_eig, fp->quality, fp->cell_quality,
-            fp->edge_ratio, tp->rot_max_deg, tp->min_keep, tp->auto_tune, tp->fill_async, c.rve_min_eig);
-    RveLk *lk = NULL, *lk_small = NULL;
-    int n = 0, focal_set = 0;
-    double ms_sum = 0, ms_max = 0;
-    for (;;) {
-        RemoteFrame h;
-        if (remote_recv(fd, &h, sizeof(h)) < 0 || h.magic != REMOTE_FRAME_MAGIC || h.end) break;
-        if (!lk) {      // размер кадра узнаём из первого сообщения
-            lk = rve_lk_open(h.w, h.h);
-            lk_small = h.w >= 960 ? rve_lk_open(h.w / 6, h.h / 6) : NULL;
-            if (!lk || (h.w >= 960 && !lk_small)) { fprintf(stderr, "rve_lk_open failed\n"); break; }
-            tracker_use_rve(lk, lk_small);
-            fprintf(stderr, "vo_synth: PC connected, frames %dx%d, KLT on RVE\n", h.w, h.h);
-        }
-        // Кадр — прямо в ячейку RVE (где не лежит опорный), без промежуточных копий.
-        int slot = tracker_next_slot();
-        cv::Mat in = rve_lk_slot_mat(lk, slot);
-        if (remote_recv(fd, in.data, (size_t)h.w * h.h) < 0) break;
-        rve_lk_slot_written(lk, slot);
-        if (h.focal > 0 && !focal_set) { tracker_set_focal(h.focal); focal_set = 1; }
-        int64 t0 = cv::getTickCount();
-        if (h.imu_valid) {
-            ImuSample imu = { 1, h.roll, h.pitch, h.yaw };
-            tracker_update(in, slot, h.t, &imu);
-        } else {
-            tracker_update(in, slot, h.t);
-        }
-        double ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
-        ms_sum += ms;
-        ms_max = std::max(ms_max, ms);
-        n++;
-        TrackerState st;
-        std::vector<TrackerDrawPoint> pts;
-        tracker_snapshot();
-        tracker_get_snapshot(st, pts);
-        if (remote_send_result(fd, st, (float)ms, pts) < 0) break;
-    }
-    fprintf(stderr, "vo_synth: %d frames, tracker %.1f ms avg, %.1f ms max\n", n, n ? ms_sum / n : 0, ms_max);
-    close(fd);
-    rve_lk_close(lk_small);
-    rve_lk_close(lk);
-    RK_MPI_SYS_Exit();
-    return 0;
-}
-#endif
 
 /**
  * @brief Значение переключателя: «--ключ» или «--ключ 1» — включить, «--ключ 0» — выключить.
@@ -362,7 +242,6 @@ int main(int argc0, char **argv0)
         else if (a[0] != '-' && e && strchr("jJpPtTbBmMaAhH", e[1])) has_input = 1;   // .jpg .png .tif .bmp .mp4 .avi .h264…
     }
     for (int i = 1; i < argc0; i++)
-        if (!strcmp(argv0[i], "--listen")) has_input = 1;  // плата ждёт кадры от ПК — снимок и файл настроек не нужны
     if (cfg_name.empty() && !has_input) cfg_name = "vo_desktop.cfg";
     if (!cfg_name.empty()) {
         std::string path = find_config(cfg_name);
@@ -386,10 +265,11 @@ int main(int argc0, char **argv0)
     const char *input = NULL, *csv_path = NULL;
     double dur = -1, fps = 30;
     int gui = 1;
-    int stream = 0;     // плата: 1 — картинка стенда видео H.264 в stdout (scripts/synth_view.sh)
     const char *board_host = NULL;  // ПК: трекер — на плате по этому адресу (кадры по сети, scripts/synth_usb.sh)
-    int listen_port = 0;            // плата: ждать кадры от ПК на этом порту (vo_synth --listen 9000)
     int rve_mineig = 100;           // порог «цепкости» RVE (на ПК — передаётся плате при --board)
+    int realtime = 0;               // --board: 1 — «как камера» (плата моделирует камеру 30 к/с с пропусками кадров)
+    int cam_queue = 4;              // …очередь камеры, кадров
+    float prep_ms = 4;              // …время подготовки кадра в vo (RGA), мс
     int gyro = 0;       // 1 — трекер получает углы эмулированного гироскопа (включают ключи --gyro-…)
     int gyro_set = -1;  // --gyro 1 / 0 — явно включить или выключить (сильнее, чем --gyro-…); -1 — не задано
     int nolog = 0;      // 1 — не писать логи в desktop/logs
@@ -404,11 +284,7 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--size")) { sp.size = atof(v); i++; }
         else if (!strcmp(a, "--blur")) { sp.blur = atof(v); i++; }
         else if (!strcmp(a, "--blur-k")) { sp.blur_k = atoi(v); i++; }
-#ifdef VO_BOARD
-        else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); rve_lk_set_min_eig(rve_mineig); i++; }
-#else
-        else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); i++; }   // на ПК — только для платы (--board)
-#endif
+        else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); i++; }   // только для платы (--board)
         else if (!strcmp(a, "--noise")) { sp.noise = atof(v); i++; }
         else if (!strcmp(a, "--shake")) { sp.shake = atof(v); i++; }
         else if (!strcmp(a, "--shake-rot")) { sp.shake_rot = atof(v); i++; }
@@ -440,33 +316,20 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--fps")) { fps = atof(v); i++; }
         else if (!strcmp(a, "--csv")) { csv_path = v; i++; }
         else if (!strcmp(a, "--nogui")) gui = !onoff(argv, argc, i);
-        else if (!strcmp(a, "--stream")) stream = onoff(argv, argc, i);
         else if (!strcmp(a, "--board")) { board_host = v; i++; }
-        else if (!strcmp(a, "--listen")) { listen_port = atoi(v); i++; }
+        else if (!strcmp(a, "--realtime")) realtime = onoff(argv, argc, i);
+        else if (!strcmp(a, "--cam-queue")) { cam_queue = atoi(v); i++; }
+        else if (!strcmp(a, "--prep-ms")) { prep_ms = (float)atof(v); i++; }
         else if (a[0] != '-') input = a;
         else { fprintf(stderr, "unknown option %s\n", a); return 1; }
     }
     if (gyro_set >= 0) gyro = gyro_set;
-#ifdef VO_BOARD
-    if (listen_port > 0) return board_serve(listen_port);
-#else
-    if (listen_port > 0) { fprintf(stderr, "--listen works only on the board (vo_synth)\n"); return 1; }
-#endif
     if (!input) {
         fprintf(stderr, "usage: vo_desktop <map.jpg | video.mp4> [options] (see vo_desktop.cpp)\n");
         return 1;
     }
     sp.w &= ~1;
     sp.h &= ~1;     // чётные размеры — для рисования в NV12
-#ifdef VO_BOARD
-    if (stream) {
-        // stdout занят видео: копию настоящего stdout оставляем для видео, а дескриптор 1 направляем в
-        // stderr — все сообщения (и итог) идут в stderr. До этого места программа ничего не печатает.
-        if (isatty(STDOUT_FILENO)) { fprintf(stderr, "--stream 1: stdout is a terminal, use scripts/synth_view.sh\n"); return 1; }
-        stream_out = fdopen(dup(STDOUT_FILENO), "wb");
-        dup2(STDERR_FILENO, STDOUT_FILENO);
-    }
-#endif
 
     // Логи: desktop/logs/<дата_время>_<снимок>.txt (команда + итог) и .csv (все кадры).
     std::string csv_auto;
@@ -497,11 +360,6 @@ int main(int argc0, char **argv0)
     const char *ext = strrchr(input, '.');
     int is_video = ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".avi") || !strcasecmp(ext, ".mkv") ||
                            !strcasecmp(ext, ".mov") || !strcasecmp(ext, ".h264"));
-#ifdef VO_BOARD
-    if (is_video) { fprintf(stderr, "vo_synth: video files are not supported on the board\n"); return 1; }
-    gui = 0;                        // окон на плате нет
-#endif
-#ifndef VO_BOARD
     cv::VideoCapture cap;
     if (is_video) {
         if (!cap.open(input)) { fprintf(stderr, "cannot open video %s\n", input); return 1; }
@@ -509,7 +367,6 @@ int main(int argc0, char **argv0)
         if (f > 1 && f < 200) fps = f;
         say("vo_desktop: video %s, %.1f fps\n", input, fps);
     } else
-#endif
     {
         sp.fps = fps;
         if (synth_open(input, sp) < 0) return 1;
@@ -524,39 +381,22 @@ int main(int argc0, char **argv0)
         if (!csv) { perror(csv_path); return 1; }
         fprintf(csv, "frame,t,true_x,true_y,true_psi_deg,vo_x,vo_y,vo_psi_deg,err_px,mode,points,tracked,inliers,refs,"
                      "true_roll_deg,true_pitch_deg,step_err_x,step_err_y,step_err_psi_deg,true_speed_px,cells,rms,"
-                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw\n");
+                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms\n");
     }
 
-#ifdef VO_BOARD
-    // Плата: KLT — аппаратный RVE, как в vo. Кадр пролёта процессор кладёт в ячейку RVE (вместо RGA с камеры).
-    if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
-    RveLk *lk = rve_lk_open(sp.w, sp.h);
-    RveLk *lk_small = sp.w >= 960 ? rve_lk_open(sp.w / 6, sp.h / 6) : NULL;
-    if (!lk || (sp.w >= 960 && !lk_small)) { fprintf(stderr, "rve_lk_open failed\n"); return 1; }
-    tracker_use_rve(lk, lk_small);
-    say("  KLT: RVE (board)\n");
-    // Видео: картинка 960 px кадр + квадрат траектории справа; размеры кодера кратны 16.
-    pthread_t th_stream;
-    int enc_w = 0, enc_h = 0;
-    if (stream) {
-        disp_w = 960;
-        int dh = (ov_line_height(disp_w) * TEXT_LINES + 5) / 2 * 2 + (disp_w * sp.h / sp.w) / 2 * 2;
-        plot_size = dh;
-        enc_w = (disp_w + plot_size + 15) & ~15;
-        enc_h = (dh + 15) & ~15;
-        if (h264enc_open(enc_w, enc_h, 4000) < 0) return 1;
-        pthread_create(&th_stream, NULL, stream_thread, NULL);
-    }
-#else
     tracker_use_rve(NULL, NULL);    // KLT — OpenCV, без железа платы
-#endif
     // --board: трекер — на плате; ПК только рисует кадры, шлёт их и принимает результат.
     int bfd = -1;
     TrackerState rst = TrackerState();          // результат платы на этом кадре
     std::vector<TrackerDrawPoint> rpts;         // её точки (для рисования)
     double rtt_sum = 0;                         // время «отправить кадр — получить ответ», мс (сумма)
+    int    rt_dropped = 0;                      // «как камера»: сколько кадров пропущено
+    double rt_lat_sum = 0, rt_lat_max = 0;      // …задержка «съёмка → результат», мс
+    int    frame_dropped = 0;                   // этот кадр пропущен (для CSV)
+    float  frame_lat = 0;                       // задержка этого кадра, мс (для CSV)
     if (board_host) {
-        bfd = remote_connect(board_host, REMOTE_PORT);
+        // Плата могла только что запустить vo_synth (переборы запускают его на каждый прогон) — пробуем до 10 с.
+        for (int k = 0; k < 100 && (bfd = remote_connect(board_host, REMOTE_PORT, k < 99)) < 0; k++) usleep(100000);
         if (bfd < 0) { fprintf(stderr, "cannot connect to the board %s:%d (is vo_synth --listen running?)\n", board_host, REMOTE_PORT); return 1; }
         remote_mode = 1;
         // Настройки трекера и поиска — плате: она считает с теми же, что заданы здесь.
@@ -564,9 +404,11 @@ int main(int argc0, char **argv0)
         const TrackerParams *tp = tracker_params();
         RemoteConfig c = { REMOTE_CONFIG_MAGIC, fp->detect_w, fp->quality, fp->cell_quality, fp->min_eig, fp->edge_ratio,
                            tp->rot_max_deg, tp->shift_frac, tp->min_keep, tp->shift_only_guess, tp->fill_async,
-                           tp->auto_tune, rve_mineig };
+                           tp->auto_tune, rve_mineig, realtime, cam_queue, prep_ms };
         if (remote_send(bfd, &c, sizeof(c)) < 0) { fprintf(stderr, "board: cannot send settings\n"); return 1; }
-        say("  KLT: RVE on the board %s (frames over the network), RVE MinEigThr %d\n", board_host, rve_mineig);
+        say("  KLT: RVE on the board %s (frames over the network), RVE MinEigThr %d, %s\n", board_host, rve_mineig,
+            realtime ? cv::format("like a camera (%.0f frames/s, queue %d, prep %.1f ms)", fps, cam_queue, prep_ms).c_str()
+                     : "every frame (lockstep)");
     }
     if (gyro && is_video) { fprintf(stderr, "--gyro works only with a synthetic flight\n"); gyro = 0; }
     if (gyro) {
@@ -608,13 +450,11 @@ int main(int argc0, char **argv0)
 
     for (int i = 0;; i++) {
         double t = i / fps;
-#ifndef VO_BOARD
         if (is_video) {
             if (!cap.read(frame)) break;
             if (frame.channels() == 3) cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
             else gray = frame;
         } else
-#endif
         {
             if (t > dur + 1e-9) break;
             int64 tr0 = cv::getTickCount();
@@ -624,12 +464,6 @@ int main(int argc0, char **argv0)
 
         cv::Mat in = gray;          // кадр для трекера
         int slot = -1;              // его ячейка RVE (-1 — ПК, KLT на OpenCV)
-#ifdef VO_BOARD
-        slot = tracker_next_slot();
-        in = rve_lk_slot_mat(lk, slot);
-        gray.copyTo(in);            // в ячейку RVE, где не лежит опорный кадр
-        rve_lk_slot_written(lk, slot);
-#endif
         ImuSample imu = {};
         if (gyro) {
             SynthImu g = synth_imu(t);
@@ -642,14 +476,26 @@ int main(int argc0, char **argv0)
             RemoteFrame h = { REMOTE_FRAME_MAGIC, in.cols, in.rows, 0, t, gyro ? (float)synth_focal() : 0.0f,
                               imu.valid, (float)imu.roll, (float)imu.pitch, (float)imu.yaw };
             cv::Mat g = in.isContinuous() ? in : in.clone();
-            float ms_board = 0;
+            float ms_board = 0, lat = 0;
+            TrackerState r;
+            std::vector<TrackerDrawPoint> rp;
             if (remote_send(bfd, &h, sizeof(h)) < 0 || remote_send(bfd, g.data, g.total()) < 0 ||
-                remote_recv_result(bfd, rst, ms_board, rpts) < 0) {
+                remote_recv_result(bfd, r, ms_board, rp, &frame_dropped, &lat) < 0) {
                 fprintf(stderr, "board connection lost at frame %d\n", i);
                 break;
             }
             rtt_sum += (cv::getTickCount() - tt0) * 1000.0 / cv::getTickFrequency();
-            tracker_set_snapshot(rst, rpts);
+            if (frame_dropped) {
+                // «Как камера»: кадр пропал — у платы прежний результат (как и было бы в полёте).
+                rt_dropped++;
+            } else {
+                rst = r;
+                rpts.swap(rp);
+                tracker_set_snapshot(rst, rpts);
+                rt_lat_sum += lat;
+                rt_lat_max = std::max(rt_lat_max, (double)lat);
+            }
+            frame_lat = lat;
             tt = ms_board;
         } else {
             if (imu.valid) tracker_update(in, slot, t, &imu);
@@ -746,31 +592,24 @@ int main(int argc0, char **argv0)
                 spd = hypot(truth_path[k2].x - truth_path[k2 - 1].x, truth_path[k2].y - truth_path[k2 - 1].y);
             }
             fprintf(csv, "%d,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%d,%.3f,"
-                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d\n", i, t, pp.x, pp.y,
+                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d,%d,%.1f\n", i, t, pp.x, pp.y,
                     pp.psi * 180 / M_PI, ts->X, ts->Y, ts->psi * 180 / M_PI, err, mode_name[ts->mode],
                     ts->points, ts->tracked, ts->m.inliers, ts->refs, pp.roll * 180 / M_PI, pp.pitch * 180 / M_PI,
                     sx, sy, last_epsi, spd, ts->cells, ts->m.rms, ts->ref_age,
                     ts->ref_age == 0 && ts->ref_why ? ts->ref_why : "-",
                     ts->coarse == 1 ? "ok" : ts->coarse == 2 ? "fail" : "-",
                     ts->guess.dx, ts->guess.dy, ts->guess.theta * 180 / M_PI, ts->m.dx, ts->m.dy, ts->m.theta * 180 / M_PI, ts->imu,
-                    ts->feig, ts->fdw);
+                    ts->feig, ts->fdw, frame_dropped, frame_lat);
             if (i % 10 == 0) fflush(csv);   // CSV читают на ходу (веб-интерфейс рисует путь) — не копить долго
         }
 
-        if (gui || stream) {
+        if (gui) {
             char line0[200];
             if (is_video)
                 snprintf(line0, sizeof(line0), "frame %d  t %.2f s", i, t);
             else
                 snprintf(line0, sizeof(line0), "frame %d  t %.2f s | truth X %+.1f Y %+.1f psi %+.2f roll %+.1f pitch %+.1f | err %.2f px (max %.1f)",
                          i, t, tp.x, tp.y, tp.psi * 180 / M_PI, tp.roll * 180 / M_PI, tp.pitch * 180 / M_PI, err, err_max);
-#ifdef VO_BOARD
-            cv::Mat canvas(enc_h, enc_w, CV_8UC3, cv::Scalar(20, 20, 20)), dbg = draw_debug(gray, line0);
-            dbg.copyTo(canvas(cv::Rect(0, 0, dbg.cols, dbg.rows)));
-            draw_path(truth_path, est_path).copyTo(canvas(cv::Rect(dbg.cols, 0, plot_size, plot_size)));
-            stream_frame(canvas);
-            continue;
-#endif
             cv::imshow("vo_desktop", draw_debug(gray, line0));
             cv::imshow("path", draw_path(truth_path, est_path));
             // Пауза: ждём клавишу; иначе — короткое ожидание, чтобы окно успело обновиться.
@@ -805,6 +644,9 @@ int main(int argc0, char **argv0)
     if (bfd >= 0 && n > 0)
         say("board round trip per frame (send frame + track + reply): %.1f ms avg -> %.1f frames/s\n",
             rtt_sum / n, 1000.0 * n / std::max(rtt_sum, 1.0));
+    if (bfd >= 0 && realtime && n > 0)
+        say("like a camera: %d of %d frames dropped (%.1f %%), latency (capture -> result) %.0f ms avg, %.0f ms max\n",
+            rt_dropped, n, 100.0 * rt_dropped / n, n > rt_dropped ? rt_lat_sum / (n - rt_dropped) : 0, rt_lat_max);
     if (!is_video && n > 1) {
         double fin = hypot(est_path.back().x - truth_path.back().x, est_path.back().y - truth_path.back().y);
         double pct = path_len > 0 ? 100.0 / path_len : 0;
@@ -850,17 +692,5 @@ int main(int argc0, char **argv0)
     }
     if (csv) fclose(csv);
     if (summary_file) fclose(summary_file);
-#ifdef VO_BOARD
-    fflush(stdout);
-    if (stream) {
-        stream_stop = 1;
-        h264enc_stop();
-        pthread_join(th_stream, NULL);
-        h264enc_close();
-    }
-    rve_lk_close(lk_small);
-    rve_lk_close(lk);
-    RK_MPI_SYS_Exit();
-#endif
     return 0;
 }

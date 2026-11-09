@@ -27,13 +27,14 @@
 
 ```
 src/app/vo_main.cpp   программа vo на плате: главный цикл, vo.cfg, отладочное видео   (см. src/vo, src/hw CLAUDE.md)
+src/app/vo_synth_main.cpp  vo_synth на плате: только --listen 9000 (кадры с ПК-стенда, настройки тоже с ПК)
 src/hw/               железо: camera (V4L2), rga_prep (RGA), rve_lk (RVE/KLT), h264enc (кодер) — src/hw/CLAUDE.md
 src/vo/               алгоритм: feature_grid, motion (RANSAC), tracker — src/vo/CLAUDE.md
 src/debug/overlay     пометки на кадре (NV12)
 desktop/              ПК-стенд vo_desktop (синтетика, видео, --board), sweep.py, explore.py — desktop/CLAUDE.md
 tools/webui/          веб-интерфейс (Flask): ./scripts/webui.sh → http://localhost:8080 — tools/webui/CLAUDE.md
 tools/*.cpp|py        утилиты: cam2h264, rve_pyr_test, fill_bench, tcp_bench/tcp_send
-scripts/              build, deploy, run, stream, send_cfg, stop, clean, synth_board, synth_view, synth_usb, webui
+scripts/              build, deploy, run, stream, send_cfg, stop, clean, synth_usb, webui
 vo.cfg                настройки vo на плате (→ /userdata/vo.cfg);  desktop/vo_desktop.cfg — настройки стенда
 third_party/          opencv-mobile 4.13 (static): core imgproc features2d video highgui photo, **нет calib3d**
 ```

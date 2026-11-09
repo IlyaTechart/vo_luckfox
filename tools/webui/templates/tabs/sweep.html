@@ -1,0 +1,12 @@
+<!-- Вкладка «Переборы» — подключается в templates/index.html -->
+<section id="tab-sweep" class="tab">
+  <div class="buttons seg subtabs" id="sw-pages">
+    <button data-page="ex-setup" class="on">1. Настройка и запуск</button>
+    <button data-page="ex-charts">2. Графики</button>
+    <button data-page="ex-classic">Классические переборы</button>
+  </div>
+
+  {% include "tabs/sweep_setup.html" %}
+  {% include "tabs/sweep_charts.html" %}
+  {% include "tabs/sweep_classic.html" %}
+</section>

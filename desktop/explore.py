@@ -13,6 +13,8 @@
    "budget": 300,                             сколько прогонов
    "max_dur": 150,                            прогон — один круг «восьмёрки», но не дольше, с
    "sample_seed": 1,                          от него зависят случайные значения (одинаковый — те же прогоны)
+   "where": "pc" | "board",                   кто считает трекер: ПК (параллельно) или плата по USB (по одному)
+   "twin_of": "explore_…",                    (необязательно) это повтор другого исследования — для сравнения ПК и платы
    "fixed":   {"--fov": "60", ...},           постоянные ключи vo_desktop
    "dynamic": {"--blur": {"min": 0, "max": 0.6}, "--feig": {"min": 2e-5, "max": 2e-4, "log": true},
                "--min-keep": {"min": 30, "max": 80, "int": true}, "--auto-tune": {"choices": ["0", "1"]}, ...}}
@@ -24,14 +26,39 @@
    % пути, "maxe", "final", "drift", "trk": мс/кадр, "pts", "inl", "lost", "refs",
    "series": {"t": [...], "err": [ошибка, px], "len": [пройдено, px]}}  — или {"i", "map", "fail": "причина"}.
 
+Плата ("where": "board"): прогоны строго по одному (на плате — один vo_synth, как в полёте). vo_synth копируется на
+плату один раз, а на каждый прогон запускается заново по ssh (чистое состояние трекера); кадры рисует ПК
+(vo_desktop --board 172.32.0.93), плата считает трекер на RVE. Прогон ≈ длительность полёта (~33 кадра/с).
+Одинаковые sample_seed, снимки и бюджет дают те же прогоны — повтор на ПК («twin_of») сравнивается прогон в прогон.
+
 Запуск: python3 desktop/explore.py ЗАДАНИЕ.json [--out РЕЗУЛЬТАТ.jsonl] [-j 14] [--resume]
 """
-import argparse, concurrent.futures as cf, csv, json, math, os, random, re, subprocess, sys, tempfile, threading
+import argparse, concurrent.futures as cf, csv, json, math, os, random, re, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))           # .../desktop
 EXE = os.path.join(HERE, "build", "vo_desktop")
 MAP_DIR = "/mnt/c/Users/q/Desktop/Visual Odometry/imagenes"
 SERIES_MAX = 120        # точек на кривой «ошибка от времени» (прореживание)
+BOARD_IP = "172.32.0.93"            # плата по USB-сети
+BOARD_SSH = "luckfox-usb"           # ssh-имя платы по USB
+BOARD_DIR = "/userdata/synth"       # где на плате лежит vo_synth
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", BOARD_SSH]
+
+
+def board_prepare():
+    """
+    @brief Плата: свежий vo_synth в BOARD_DIR, старые остановить. Один раз на исследование.
+    @return None — готово, иначе текст ошибки
+    """
+    exe = os.path.join(HERE, "..", "build", "vo_synth")
+    if not os.path.exists(exe):
+        return "no build/vo_synth: BUILD_TYPE=Release ./scripts/build.sh"
+    r = subprocess.run(SSH + ["mkdir -p %s; killall -q vo_synth; true" % BOARD_DIR], capture_output=True, text=True)
+    if r.returncode:
+        return "board is not reachable over USB: " + r.stderr.strip()
+    r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", exe, "%s:%s/" % (BOARD_SSH, BOARD_DIR)],
+                       capture_output=True, text=True)
+    return ("scp failed: " + r.stderr.strip()) if r.returncode else None
 
 
 def sample(spec, rng):
@@ -64,10 +91,11 @@ def keys_list(d):
 def run_one(task, map_path, params, seed, max_dur, tmpdir):
     """
     @brief Один прогон: подобрать период под скорость, пролететь, собрать итог и кривую ошибки.
-    @param task   задание (fixed)
+    @param task   задание (fixed, where)
     @param params значения меняющихся параметров этого прогона
     @return словарь результата (или с ключом "fail")
     """
+    board = task.get("where") == "board"
     keys = dict(task["fixed"])
     keys.update(params)
     speed = float(keys.get("speed", 320))
@@ -83,8 +111,25 @@ def run_one(task, map_path, params, seed, max_dur, tmpdir):
     # 2. Сам прогон.
     fd, csv_path = tempfile.mkstemp(suffix=".csv", dir=tmpdir)
     os.close(fd)
-    out = subprocess.run(base + ["--period", "%.2f" % period, "--dur", "%.2f" % dur, "--csv", csv_path],
-                         capture_output=True, text=True).stdout
+    cmd = base + ["--period", "%.2f" % period, "--dur", "%.2f" % dur, "--csv", csv_path]
+    srv = None
+    if board:
+        # Трекер — на плате: свежий vo_synth на этот прогон (vo_desktop сам дождётся, пока он начнёт слушать).
+        srv = subprocess.Popen(SSH + ["cd %s && ./vo_synth --listen 9000" % BOARD_DIR],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        cmd += ["--board", BOARD_IP]
+    pr = subprocess.run(cmd, capture_output=True, text=True)
+    out = pr.stdout
+    if srv:
+        try:
+            berr = srv.communicate(timeout=10)[1]
+        except subprocess.TimeoutExpired:          # vo_desktop не дошёл до платы — vo_synth всё ещё ждёт
+            subprocess.run(SSH + ["killall -q vo_synth; true"])
+            berr = srv.communicate()[1]
+        if "summary" not in out:
+            tail = [l for l in (pr.stderr + berr).splitlines() if l.strip()]
+            os.remove(csv_path)
+            return {"fail": "board: " + (tail[-1] if tail else "no summary")[:200]}
     r = {"period": round(period, 2), "dur": round(dur, 2)}
     pats = {"ok": r"OK ([\d.]+) %", "lost": r"LOST (\d+)", "refs": r"reference frames (\d+)",
             "len": r"path length (\d+) px", "maxpx": r"max ([\d.]+) px, rms", "rmspx": r"rms ([\d.]+) px\n",
@@ -135,6 +180,13 @@ def main():
     budget = int(task.get("budget", 100))
     max_dur = float(task.get("max_dur", 150))
     rng0 = int(task.get("sample_seed", 1))
+    board = task.get("where") == "board"
+    if board:
+        a.j = 1                         # на плате — один vo_synth, как в полёте
+        err = board_prepare()
+        if err:
+            print("board: " + err, flush=True)
+            return 1
 
     done = set()
     if a.resume and os.path.exists(out):
@@ -150,8 +202,9 @@ def main():
         params = {k: sample(s, rng) for k, s in task.get("dynamic", {}).items()}
         jobs.append((i, maps[i % len(maps)], params, rng.randint(1, 999999)))
     todo = [j for j in jobs if j[0] not in done]
-    print("%d runs (%d maps, %d dynamic parameters), %d to do, %d in parallel" %
-          (budget, len(maps), len(task.get("dynamic", {})), len(todo), a.j), flush=True)
+    print("%d runs (%d maps, %d dynamic parameters), %d to do, %s" %
+          (budget, len(maps), len(task.get("dynamic", {})), len(todo),
+           "tracker on the board, one run at a time" if board else "%d in parallel on the PC" % a.j), flush=True)
     tmpdir = tempfile.mkdtemp(prefix="explore_")
     lock = threading.Lock()
     count = budget - len(todo)

@@ -1,0 +1,48 @@
+<!-- Подстраница «Переборы → 2. Графики» (подключается в tabs/sweep.html) -->
+<div class="page" id="ex-charts">
+  <div class="card">
+    <div class="filters">
+      <label class="field">Исследование<select id="ch-run"></select></label>
+      <label class="field">Местность<select id="ch-terrain"></select></label>
+      <label class="field">Цвет кривых — по параметру<select id="ch-color"></select></label>
+      <label class="field">Ошибка<select id="ch-ymode">
+        <option value="pct">% пройденного пути</option><option value="px">пиксели</option></select></label>
+      <button id="ch-twin" class="hidden" title="те же прогоны (значения, seed, снимки) — трекер на ПК">Повторить на ПК — сравнить</button>
+      <button class="danger" id="ch-delete" title="удалить это исследование">Удалить</button>
+    </div>
+    <div id="ch-tiles" class="tiles"></div>
+  </div>
+
+  <div class="card hidden" id="ch-cmp-card">
+    <h2>Плата против ПК — те же прогоны</h2>
+    <p class="muted small" id="ch-cmp-note"></p>
+    <div id="ch-cmp-tiles" class="tiles"></div>
+    <div class="chart-box" style="height:420px"><canvas id="ch-cmp"></canvas></div>
+  </div>
+
+  <div class="card">
+    <h2>Что сильнее всего влияет на дрейф</h2>
+    <p class="muted small">Сила связи (ранговая корреляция Спирмена) между значением параметра и средней ошибкой прогона.
+      <span class="lg-bad">■ больше значение — больше ошибка</span> · <span class="lg-good">■ больше значение — меньше ошибка</span>.
+      Меньше ~0,15 — влияния почти нет (на фоне остальных параметров).</p>
+    <div class="chart-box" style="height:400px"><canvas id="ch-imp"></canvas></div>
+  </div>
+
+  <div class="card">
+    <h2>Ошибка положения от времени полёта</h2>
+    <p class="muted small" id="ch-time-note"></p>
+    <div class="chart-box" style="height:420px"><canvas id="ch-time"></canvas></div>
+    <div id="ch-ramp" class="ramp"></div>
+  </div>
+
+  <div class="card">
+    <h2>Средняя ошибка прогона от значения параметра</h2>
+    <p class="muted small">Точка — прогон, линия — медиана по интервалам значений. Ось ошибки — логарифмическая.</p>
+    <div id="ch-multi" class="multi"></div>
+  </div>
+
+  <div class="card">
+    <h2>По местностям</h2>
+    <div class="tbl-wrap"><table id="ch-terr" class="tbl"></table></div>
+  </div>
+</div>

@@ -85,36 +85,45 @@
   </section>
   <!-- ===================== Стенд ===================== -->
   <section id="tab-stand" class="tab">
+    <!-- 1. Где считать -->
     <div class="card">
-      <div class="row-between">
-        <h2>Что «пролетаем» <span class="muted small" id="src-sel"></span></h2>
-        <div class="buttons seg">
-          <button data-src="map" class="on">Снимки</button>
-          <button data-src="video">Записи с платы</button>
-        </div>
+      <h2>1. Где считать</h2>
+      <div class="buttons seg" id="where">
+        <button data-where="pc" class="on">На ПК</button>
+        <button data-where="board">На плате (USB)</button>
       </div>
+      <p class="muted small">Кадры пролёта в обоих случаях рисует ПК по одним настройкам (п. 4). «На ПК» — трекер считает
+        ноутбук (OpenCV); «На плате» — каждый кадр уходит по USB на плату, там его считает RVE (~30 кадров/с).</p>
+      <label class="check"><input type="checkbox" id="st-gui"> окна OpenCV на ПК (кадр с точками, пауза — пробел)</label>
+      <div id="st-rt-box" class="hidden">
+        <label class="check"><input type="checkbox" id="st-rt"> как камера: плата получает кадры 30/с и пропускает
+          их, если не успевает (реальное время, задержка)</label>
+        <p class="muted small">Честное время — на полном кадре камеры: кнопка ставит в настройках
+          <code>-w 1920 -h 1080 --scale 0.175 --fdw 480</code> (тот же участок земли) <button id="st-fullframe">кадр как у камеры</button></p>
+      </div>
+    </div>
+
+    <!-- 2. Снимок -->
+    <div class="card">
+      <h2>2. Снимок <span class="muted small" id="src-sel"></span></h2>
       <div id="gallery" class="gallery"></div>
     </div>
 
+    <!-- 3. Запуск и итог -->
     <div class="grid">
       <div class="card">
-        <h2>Запуск</h2>
-        <div class="buttons seg" id="where">
-          <button data-where="pc" class="on">Трекер на ПК</button>
-          <button data-where="board">Трекер на плате (USB)</button>
-        </div>
-        <label class="check"><input type="checkbox" id="st-gui"> окна OpenCV (кадр с точками) на ПК</label>
-        <label class="field">Дополнительные ключи (поверх vo_desktop.cfg)
-          <input id="st-keys" placeholder="например: --dur 30 --rve-mineig 30 --seed 2">
-        </label>
+        <h2>3. Запуск и итог</h2>
         <div class="buttons">
           <button class="primary" id="st-run">▶ Запустить</button>
           <button class="danger" id="st-stop">■ Остановить</button>
         </div>
-        <p class="muted small">Настройки — из vo_desktop.cfg (ниже), снимок — выбранный в галерее. «На плате»: кадры
-          рисует ПК и шлёт по USB, точки ищет и отслеживает RVE платы (~30 кадров/с).</p>
+        <p class="muted small" id="st-what"></p>
         <div id="st-tiles" class="tiles"></div>
         <pre id="st-live" class="status-line"></pre>
+        <details id="st-sum-box">
+          <summary><b>Полный итог</b> <span class="muted small" id="st-sum-state"></span></summary>
+          <pre id="st-sum" class="log"></pre>
+        </details>
       </div>
       <div class="card">
         <h2>Траектория <span class="muted small"><span class="lg-truth">━ истина</span> <span class="lg-vo">━ vo</span>
@@ -123,26 +132,21 @@
       </div>
     </div>
 
+    <!-- 4. Настройки полёта -->
     <div class="card">
-      <details id="st-sum-box">
-        <summary><b>Итог прогона</b> <span class="muted small" id="st-sum-state"></span></summary>
-        <pre id="st-sum" class="log"></pre>
-      </details>
+      <h2>4. Настройки полёта — desktop/vo_desktop.cfg <span class="muted small" id="dcfg-time"></span></h2>
+      <p class="muted small">Единственное место настроек стенда: «Запустить» сам сохраняет изменения и летит ровно с ними.</p>
+      <div class="buttons">
+        <button class="primary" id="dcfg-save">Сохранить</button>
+        <button id="dcfg-reload">Перечитать</button>
+        <button id="dcfg-reset">Вернуть по умолчанию</button>
+      </div>
+      <div id="dcfg-form"></div>
     </div>
 
+    <!-- 5. Лог -->
     <div class="card">
-      <details>
-        <summary><b>Настройки стенда</b> — desktop/vo_desktop.cfg <span class="muted small" id="dcfg-time"></span></summary>
-        <div class="buttons">
-          <button id="dcfg-reload">Перечитать</button>
-          <button class="primary" id="dcfg-save">Сохранить</button>
-        </div>
-        <div id="dcfg-form"></div>
-      </details>
-    </div>
-
-    <div class="card">
-      <h2>Лог <span id="st-job" class="muted small"></span></h2>
+      <h2>5. Лог <span id="st-job" class="muted small"></span></h2>
       <pre id="st-log" class="log"></pre>
     </div>
   </section>
@@ -156,6 +160,15 @@
 
     <!-- ---------- 1. Настройка и запуск ---------- -->
     <div class="page on" id="ex-setup">
+      <div class="card">
+        <h2>Где считать трекер</h2>
+        <div class="buttons seg" id="ex-where">
+          <button data-exwhere="pc" class="on">ПК (параллельно)</button>
+          <button data-exwhere="board">Плата по USB (по одному)</button>
+        </div>
+        <p class="muted small" id="ex-where-note"></p>
+      </div>
+
       <div class="card">
         <div class="row-between">
           <h2>Параметры пролёта <span class="muted small">— постоянные или «от — до» (каждый прогон берёт случайное значение в пределах)</span></h2>
@@ -175,7 +188,7 @@
       <div class="grid">
         <div class="card">
           <h2>Снимки <span class="muted small" id="ex-count"></span></h2>
-          <div class="buttons"><button id="ex-all1080">все 1920×1080</button><button id="ex-none">ни одного</button></div>
+          <div class="buttons"><button id="ex-all1080">все</button><button id="ex-hard">трудные + 2 лёгких</button><button id="ex-none">ни одного</button></div>
           <div id="ex-maps" class="maplist"></div>
           <p class="muted small">Прогоны делятся между снимками поровну. Для снимков 1920×1080 нужен сценарий «самолёт, 1920×1080»
             (иначе снимок мал для камеры).</p>
@@ -184,7 +197,7 @@
           <h2>Запуск</h2>
           <div class="row3">
             <label class="field">прогонов<input id="ex-budget" value="300"></label>
-            <label class="field">параллельно<input id="ex-j" value="14"></label>
+            <label class="field" id="ex-j-box">параллельно<input id="ex-j" value="14"></label>
             <label class="field">не дольше, с<input id="ex-maxdur" value="60"></label>
             <label class="field">seed выборки<input id="ex-sseed" value="1"></label>
           </div>
@@ -216,9 +229,17 @@
           <label class="field">Цвет кривых — по параметру<select id="ch-color"></select></label>
           <label class="field">Ошибка<select id="ch-ymode">
             <option value="pct">% пройденного пути</option><option value="px">пиксели</option></select></label>
+          <button id="ch-twin" class="hidden" title="те же прогоны (значения, seed, снимки) — трекер на ПК">Повторить на ПК — сравнить</button>
           <button class="danger" id="ch-delete" title="удалить это исследование">Удалить</button>
         </div>
         <div id="ch-tiles" class="tiles"></div>
+      </div>
+
+      <div class="card hidden" id="ch-cmp-card">
+        <h2>Плата против ПК — те же прогоны</h2>
+        <p class="muted small" id="ch-cmp-note"></p>
+        <div id="ch-cmp-tiles" class="tiles"></div>
+        <div class="chart-box" style="height:420px"><canvas id="ch-cmp"></canvas></div>
       </div>
 
       <div class="card">

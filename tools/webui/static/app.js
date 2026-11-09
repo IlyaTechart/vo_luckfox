@@ -210,7 +210,8 @@ $("#cfg-raw-toggle").addEventListener("click", () => {
 });
 
 // ---------------- Стенд ----------------
-let standLoaded = false, srcKind = "map", srcList = [], srcSel = "", where = "pc", dcfgOrig = {};
+// Всё, что летит, — из формы vo_desktop.cfg (п. 4); снимок — из галереи (только 1920×1080); режим — ПК или плата.
+let standLoaded = false, srcList = [], srcSel = "", where = "pc", dcfgOrig = {};
 
 /** Галерея и настройки стенда (при первом открытии вкладки и по «Перечитать»). */
 async function loadStand() {
@@ -219,56 +220,93 @@ async function loadStand() {
   const d = await (await fetch("/api/dcfg")).json();
   $("#dcfg-time").textContent = "· изменён " + d.time;
   dcfgOrig = buildForm($("#dcfg-form"), d.sections);
-  if (!srcSel) {     // по умолчанию — снимок из vo_desktop.cfg
+  $("#dcfg-form").querySelectorAll("[data-key]").forEach((i) => i.addEventListener("input", standWhat));
+  if (!srcSel || !srcList.find((x) => x.path === srcSel)) {     // по умолчанию — снимок из vo_desktop.cfg
     const cur = srcList.find((x) => x.name === d.map);
     srcSel = cur ? cur.path : (srcList[0] || {}).path || "";
   }
   drawGallery();
 }
 
-/** Превью снимков или записей; клик — выбрать. */
+/** Значение поля формы настроек стенда (или ""). */
+function dcfgVal(key) {
+  const i = $("#dcfg-form").querySelector(`[data-key="${key}"]`);
+  return i ? i.getValue() : "";
+}
+
+/** Строка «что полетит»: снимок, где считать и главные настройки полёта из формы. */
+function standWhat() {
+  const cur = srcList.find((x) => x.path === srcSel);
+  const name = cur ? cur.name.replace(/^1920x1080_/, "").replace(/\.\w+$/, "") : "—";
+  $("#st-what").textContent = `Полетит: снимок ${name}, ${where === "board" ? "трекер на плате" : "трекер на ПК"}` +
+    (where === "board" && $("#st-rt").checked ? " (как камера)" : "") +
+    ` · кадр ${dcfgVal("-w")}×${dcfgVal("-h")}, scale ${dcfgVal("--scale")}, круг ${dcfgVal("--period")} с,` +
+    ` прогон ${dcfgVal("--dur")} с, ${dcfgVal("--fps")} кадров/с`;
+}
+
+/** Превью снимков; клик — выбрать. */
 function drawGallery() {
   const g = $("#gallery");
   g.innerHTML = "";
-  for (const s of srcList.filter((x) => x.kind === srcKind)) {
+  for (const s of srcList) {
     const el = document.createElement("div");
     el.className = "gal-item" + (s.path === srcSel ? " sel" : "");
     el.innerHTML = `<img loading="lazy" alt=""><div></div>`;
     el.querySelector("img").src = "/thumb/" + s.kind + "/" + encodeURIComponent(s.name);
-    el.querySelector("div").textContent = s.name.replace(/^1920x1080_/, "").replace(/\.(jpg|png|mp4)$/i, "");
+    el.querySelector("div").textContent = s.name.replace(/^1920x1080_/, "").replace(/\.(jpg|png)$/i, "");
     el.title = s.name;
     el.addEventListener("click", () => { srcSel = s.path; drawGallery(); });
     g.appendChild(el);
   }
   const cur = srcList.find((x) => x.path === srcSel);
-  $("#src-sel").textContent = cur ? "· выбрано: " + cur.name + (cur.kind === "video" ? " (запись, без истины)" : "") : "";
+  $("#src-sel").textContent = cur ? "· выбрано: " + cur.name : "";
+  standWhat();
 }
 
-$$("[data-src]").forEach((b) => b.addEventListener("click", () => {
-  srcKind = b.dataset.src;
-  $$("[data-src]").forEach((x) => x.classList.toggle("on", x === b));
-  drawGallery();
-}));
 $$("[data-where]").forEach((b) => b.addEventListener("click", () => {
   where = b.dataset.where;
+  $("#st-rt-box").classList.toggle("hidden", where !== "board");   // «как камера» — только для трекера на плате
   $$("[data-where]").forEach((x) => x.classList.toggle("on", x === b));
+  standWhat();
 }));
+$("#st-rt").addEventListener("change", standWhat);
+
+/** Сохранить изменения формы в vo_desktop.cfg (если есть). @return false — ошибка сохранения */
+async function dcfgSave(quiet) {
+  const values = formChanges($("#dcfg-form"), dcfgOrig);
+  if (!Object.keys(values).length) { if (!quiet) toast("ничего не изменено"); return true; }
+  const d = await post("/api/dcfg", { values });
+  if (d.ok) await loadStand();
+  return d.ok;
+}
 
 $("#st-run").addEventListener("click", async () => {
+  if (!(await dcfgSave(true))) return;     // что в форме — то и летит
   $("#st-log").textContent = "";
   $("#st-sum").textContent = "";
   $("#st-sum-state").textContent = "";
   $("#st-tiles").innerHTML = "";
   stLogSince = 0;
-  await post("/api/stand/run", { source: srcSel, where, gui: $("#st-gui").checked, keys: $("#st-keys").value });
+  await post("/api/stand/run", { source: srcSel, where, gui: $("#st-gui").checked,
+                                 realtime: where === "board" && $("#st-rt").checked });
 });
 $("#st-stop").addEventListener("click", () => post("/api/stand/stop"));
 $("#dcfg-reload").addEventListener("click", loadStand);
-$("#dcfg-save").addEventListener("click", async () => {
-  const values = formChanges($("#dcfg-form"), dcfgOrig);
-  if (!Object.keys(values).length) { toast("ничего не изменено"); return; }
-  const d = await post("/api/dcfg", { values });
+$("#dcfg-save").addEventListener("click", () => dcfgSave(false));
+$("#dcfg-reset").addEventListener("click", async () => {
+  if (!confirm("Вернуть настройки стенда по умолчанию (vo_desktop.default.cfg)? Текущие значения пропадут.")) return;
+  const d = await post("/api/dcfg/reset");
   if (d.ok) loadStand();
+});
+// Полный кадр камеры платы 1920×1080 (тот же участок земли, что 960×540 со scale 0.35) — для честного времени.
+$("#st-fullframe").addEventListener("click", () => {
+  const set = { "-w": "1920", "-h": "1080", "--scale": "0.175", "--fdw": "480" };
+  for (const [k, v] of Object.entries(set)) {
+    const i = $("#dcfg-form").querySelector(`[data-key="${k}"]`);
+    if (i) i.value = v;
+  }
+  standWhat();
+  toast("кадр 1920×1080 — сохранится при запуске");
 });
 
 /** Траектория: истина (зелёная) и vo (красная) в одном масштабе, ось Y вниз (как на кадре). */
@@ -323,7 +361,9 @@ async function pollStand() {
       tiles([[m.ok != null ? m.ok.toFixed(1) + " %" : "—", "OK кадров"],
              [m.rms_pct != null ? m.rms_pct.toFixed(3) + " %" : "—", "средняя ошибка (rms), % пути"],
              [m.final != null ? m.final.toFixed(3) + " %" : "—", "ошибка в конце, % пути"],
-             [m.trk != null ? m.trk.toFixed(1) + " мс" : "—", "трекер на кадр"]]);
+             [m.trk != null ? m.trk.toFixed(1) + " мс" : "—", "трекер на кадр"]].concat(m.drop_pct != null ? [
+             [m.drop_pct.toFixed(1) + " %", "кадров пропущено (как камера)"],
+             [`${m.lat.toFixed(0)} / ${m.lat_max.toFixed(0)} мс`, "задержка съёмка → результат: средняя / наибольшая"]] : []));
       if (!S.running) $("#st-sum-box").open = true;
     }
     const d = await (await fetch("/api/job?kind=stand&since=" + stLogSince)).json();
@@ -341,29 +381,16 @@ async function pollStand() {
   } catch (e) { /* ничего */ }
 }
 
-// ---------------- Сценарии полёта для «Стенда» (кнопки заполняют доп. ключи) ----------------
+// ---------------- Сценарии полёта для «Переборов» (кнопки задают постоянные значения) ----------------
 const PRESETS = {
   "самолёт, снимок 1920×1080": "-w 960 -h 540 --scale 0.35 --fov 60 --yaw-follow 1 --bank 20 --tilt 2 --tilt-hz 0.5 " +
     "--fps 30 --blur 0.3 --noise 2 --shake 2 --shake-rot 0.5 --shake-hz 15 --period 30.6 --dur 30.6 --gyro 1 --gyro-scale 0",
-  "самолёт, снимок 8k": "-w 960 -h 540 --scale 1 --fov 60 --yaw-follow 1 --bank 30 --tilt 1 --tilt-hz 0.2 " +
-    "--fps 30 --blur 0.3 --noise 1 --shake 5 --shake-rot 1 --shake-hz 15 --period 180 --dur 120 --gyro 1 --gyro-scale 1.5",
+  // Полный кадр, как у камеры платы (1920×1080; тот же участок земли, что и 960×540 со --scale 0.35).
+  "самолёт, 1920×1080 полный кадр": "-w 1920 -h 1080 --scale 0.175 --fov 60 --yaw-follow 1 --bank 20 --tilt 2 --tilt-hz 0.5 " +
+    "--fps 30 --blur 0.3 --noise 2 --shake 2 --shake-rot 0.5 --shake-hz 15 --period 30.6 --dur 30.6 --gyro 1 --gyro-scale 0 --fdw 480",
   "простой (без крена)": "-w 960 -h 540 --scale 0.5 --yaw-follow 0 --rot 5 --bank 0 --tilt 1 --fps 30 --blur 0.3 " +
     "--noise 1 --period 30 --dur 30",
-  "из vo_desktop.cfg": "",
 };
-(function addPresets() {
-  const box = document.createElement("div");
-  box.className = "buttons presets";
-  box.innerHTML = '<span class="muted small">Сценарий:</span>';
-  for (const [name, keys] of Object.entries(PRESETS)) {
-    const b = document.createElement("button");
-    b.textContent = name;
-    b.title = keys || "только то, что в vo_desktop.cfg";
-    b.addEventListener("click", () => { $("#st-keys").value = keys; toast("сценарий: " + name); });
-    box.appendChild(b);
-  }
-  $("#st-keys").closest("label").after(box);
-})();
 
 // ---------------- Переборы ----------------
 let sweepLoaded = false, swLogSince = 0, swRep = "";
@@ -625,7 +652,17 @@ const EX_DYN = {
   "--rot-max": { min: 1, max: 5 }, "--min-keep": { min: 30, max: 80, int: true }, "--shift-frac": { min: 0.15, max: 0.35 },
   "--fill-async": { choices: ["0", "1"] }, "--auto-tune": { choices: ["0", "1"] }, "--rve-guess": { choices: ["0", "1"] },
   "speed": { min: 150, max: 500 }, "--bank": { min: 0, max: 30 }, "--tilt": { min: 0, max: 3 },
+  "--rve-mineig": { min: 20, max: 150, int: true },
 };
+// Плата: условия съёмки те же, что на ПК (кадры рисует ПК) и уже изучены — меняются только настройки трекера,
+// которыми плата отличается от ПК (RVE, его порог, поиск точек). Пределы fdw — для кадра стенда 960×540.
+const EX_DYN_BOARD = {
+  "--rve-mineig": { min: 20, max: 150, int: true }, "--feig": { min: 0.00002, max: 0.0002, log: true },
+  "--fdw": { min: 160, max: 480, int: true }, "--auto-tune": { choices: ["0", "1"] },
+};
+// Плата: 6 трудных местностей и 2 лёгкие для контроля (на лёгких любые настройки дают почти 0).
+const EX_HARD = ["desert2", "desert3", "mountain", "mountain_3", "river", "forest4", "town", "pole"].map((x) => "1920x1080_" + x + ".jpg");
+let exWhere = "pc";
 const EX_DYN_GROUPS = /^(Помехи|Поиск точек|Трекер)/;
 const EX_SKIP = new Set(["--nogui", "--nolog", "--csv", "--period", "--dur", "--seed"]);   // их задаёт explore.py
 let exSections = [], exLoaded = false;
@@ -733,9 +770,20 @@ function exDrawForm() {
 }
 
 $("#ex-dyn").addEventListener("click", () => {
+  if (exWhere === "board") {      // плата: только настройки трекера из EX_DYN_BOARD, всё остальное — постоянное
+    for (const s of exSections) for (const it of s.items) {
+      const def = EX_DYN_BOARD[it.key];
+      it.dyn = !!def;
+      if (def && !def.choices) { it.min = def.min; it.max = def.max; it.log = !!def.log; }
+    }
+    exDrawForm();
+    toast("Меняются: " + Object.keys(EX_DYN_BOARD).join(", ") + "; остальное — постоянное");
+    return;
+  }
   for (const s of exSections) {
     if (!EX_DYN_GROUPS.test(s.title)) continue;
     for (const it of s.items) {
+      if (it.key === "--rve-mineig") continue;   // на ПК не влияет (порог RVE платы)
       const def = EX_DYN[it.key];
       if (!def && !it.toggle) continue;          // неизвестный ключ (например, --blur-k) — остаётся постоянным
       it.dyn = true;
@@ -745,6 +793,23 @@ $("#ex-dyn").addEventListener("click", () => {
   exDrawForm();
   toast("Помехи, Поиск точек и Трекер — меняются в пределах по умолчанию");
 });
+
+/** ПК или плата: поле «параллельно», подсказка, оценка времени. */
+function exSetWhere(w) {
+  exWhere = w;
+  $$("[data-exwhere]").forEach((x) => x.classList.toggle("on", x.dataset.exwhere === w));
+  $("#ex-j-box").classList.toggle("hidden", w === "board");
+  $("#ex-where-note").innerHTML = w === "board"
+    ? "Кадры рисует ПК, трекер считает <b>плата</b> (RVE) — по одному прогону, как в полёте (на плате один vo_synth, " +
+      "запускается заново на каждый прогон). Прогон ≈ длительность полёта + ~4 с. «⚡ Динамические параметры» меняет только " +
+      "настройки трекера (<code>" + Object.keys(EX_DYN_BOARD).join(", ") + "</code>) — условия съёмки на ПК и плате одинаковы и уже изучены. " +
+      "Снимки — «трудные + 2 лёгких». На графиках потом — «Повторить на ПК — сравнить»."
+    : "Кадры рисует и трекер считает <b>ПК</b>, прогоны идут параллельно (быстро: сотни прогонов за полчаса).";
+  if (w === "board") { if (+$("#ex-budget").value > 100) $("#ex-budget").value = 60; $("#ex-hard").click(); }
+  exEstimate();
+}
+$$("[data-exwhere]").forEach((b) => b.addEventListener("click", () => exSetWhere(b.dataset.exwhere)));
+exSetWhere("pc");
 $("#ex-fixall").addEventListener("click", () => { for (const s of exSections) for (const it of s.items) it.dyn = false; exDrawForm(); });
 $("#ex-fromcfg").addEventListener("click", () => { exLoad(); toast("значения из vo_desktop.cfg"); });
 
@@ -754,6 +819,7 @@ function exCount() {
   exEstimate();
 }
 $("#ex-all1080").addEventListener("click", () => { $$("#ex-maps input").forEach((i) => (i.checked = i.dataset.name.startsWith("1920x1080_"))); exCount(); });
+$("#ex-hard").addEventListener("click", () => { $$("#ex-maps input").forEach((i) => (i.checked = EX_HARD.includes(i.dataset.name))); exCount(); });
 $("#ex-none").addEventListener("click", () => { $$("#ex-maps input").forEach((i) => (i.checked = false)); exCount(); });
 ["#ex-budget", "#ex-j", "#ex-maxdur"].forEach((id) => $(id).addEventListener("input", exEstimate));
 
@@ -761,9 +827,12 @@ $("#ex-none").addEventListener("click", () => { $$("#ex-maps input").forEach((i)
 function exEstimate() {
   const n = +$("#ex-budget").value || 0, j = Math.max(1, +$("#ex-j").value || 1), md = +$("#ex-maxdur").value || 60;
   const dyn = exSections.flatMap((s) => s.items).filter((it) => it.dyn).map((it) => it.key);
-  const sec = (n * Math.min(md, 35)) / j * 1.3;
+  const board = exWhere === "board";
+  // Плата: прогоны по одному, ~33 кадра/с (почти реальное время) + ~4 с на запуск vo_synth.
+  const sec = board ? n * (Math.min(md, 31) * 1.05 + 4) : (n * Math.min(md, 35)) / j * 1.3;
   $("#ex-estimate").textContent = `Меняются ${dyn.length} параметров: ${dyn.join(", ") || "—"}. ` +
-    `Оценка: ~${Math.max(1, Math.round(sec / 60))} мин (${n} прогонов по ≤${md} с полёта, ${j} одновременно).`;
+    `Оценка: ~${Math.max(1, Math.round(sec / 60))} мин (${n} прогонов по ≤${md} с полёта, ` +
+    `${board ? "на плате по одному" : j + " одновременно"}).`;
 }
 
 /** Собрать задание для explore.py. */
@@ -777,7 +846,7 @@ function exTask() {
   }
   return { maps: [...$$("#ex-maps input")].filter((i) => i.checked).map((i) => i.dataset.name),
            budget: +$("#ex-budget").value || 100, max_dur: +$("#ex-maxdur").value || 60,
-           sample_seed: +$("#ex-sseed").value || 1, fixed, dynamic };
+           sample_seed: +$("#ex-sseed").value || 1, where: exWhere, fixed, dynamic };
 }
 
 $("#ex-run").addEventListener("click", async () => {
@@ -823,17 +892,19 @@ const C_BAD = () => (dark() ? "#e66767" : "#e34948"), C_GOOD = () => (dark() ? "
 const C_TREND = () => (dark() ? "#d95926" : "#eb6834");
 const terrainOf = (m) => m.replace(/\.(jpg|png)$/i, "").replace(/^\d+x\d+_?/, "").replace(/[_\d]+$/, "") || m;
 
+let exList = [];
 async function exLoadList() {
   const list = await (await fetch("/api/explore/list")).json();
+  exList = list;
   const sel = $("#ch-run");
   sel.innerHTML = "";
   for (const r of list) {
     const o = document.createElement("option");
     o.value = r.name;
-    o.textContent = `${r.time} · ${r.done}/${r.budget} прогонов${r.failed ? ` (${r.failed} не удались)` : ""}${r.running ? " · идёт" : ""} · ${r.dynamic.length} пар.`;
+    o.textContent = `${r.where === "board" ? "плата" : "ПК"}${r.twin_of ? " (повтор)" : ""} · ${r.time} · ${r.done}/${r.budget} прогонов${r.failed ? ` (${r.failed} не удались)` : ""}${r.running ? " · идёт" : ""} · ${r.dynamic.length} пар.`;
     sel.appendChild(o);
   }
-  if (!list.length) { $("#ch-tiles").innerHTML = '<p class="muted">Исследований пока нет — запустите на странице «1. Настройка и запуск».</p>'; return; }
+  if (!list.length) { $("#ch-twin").classList.add("hidden"); $("#ch-cmp-card").classList.add("hidden"); $("#ch-tiles").innerHTML = '<p class="muted">Исследований пока нет — запустите на странице «1. Настройка и запуск».</p>'; return; }
   sel.value = list.some((r) => r.name === exCurrent) ? exCurrent : list[0].name;
   exLoadData();
 }
@@ -857,7 +928,55 @@ async function exLoadData() {
   const c = $("#ch-color"), prevC = c.value;
   c.innerHTML = keys.map((k) => `<option>${k}</option>`).join("") + '<option value="__map">местность</option>';
   if ([...c.options].some((o) => o.value === prevC)) c.value = prevC;
+  // Пара «плата — повтор на ПК»: у повтора в задании twin_of, у оригинала — повтор в списке.
+  exTwin = null;
+  const partner = exData.task.twin_of || (exList.find((r) => r.twin_of === exCurrent) || {}).name;
+  if (partner) {
+    const t = await (await fetch("/api/explore/data/" + encodeURIComponent(partner))).json();
+    if (t.ok) exTwin = t;
+  }
+  $("#ch-twin").classList.toggle("hidden", exData.task.where !== "board" || !!exTwin);
   exDraw();
+}
+let exTwin = null;
+$("#ch-twin").addEventListener("click", async () => {
+  const d = await post("/api/explore/run", { twin: exCurrent, j: 14 });
+  if (d.ok) { toast("повтор на ПК запущен — через несколько минут здесь появится сравнение"); exLoadList(); }
+});
+
+/** Плата против ПК: средняя ошибка каждого прогона — по оси X на ПК, по оси Y на плате (одни и те же условия). */
+function exDrawCmp(grid) {
+  const card = $("#ch-cmp-card");
+  card.classList.toggle("hidden", !exTwin);
+  if (!exTwin) return;
+  const boardD = exData.task.where === "board" ? exData : exTwin, pcD = boardD === exData ? exTwin : exData;
+  const terr = $("#ch-terrain").value;
+  const pcBy = new Map(pcD.runs.filter((r) => !r.fail).map((r) => [r.i, r]));
+  const pairs = boardD.runs.filter((r) => !r.fail && pcBy.has(r.i) && (!terr || terrainOf(r.map) === terr))
+    .map((b) => ({ b, p: pcBy.get(b.i) }));
+  const ratio = pairs.map((x) => (x.b.rmse + 1e-4) / (x.p.rmse + 1e-4));
+  tiles2("#ch-cmp-tiles", [[pairs.length, "пар прогонов"], [fmt(median(ratio), 2) + "×", "медиана: ошибка платы / ошибка ПК"],
+    [pairs.length ? Math.round((100 * ratio.filter((v) => v > 2).length) / pairs.length) + " %" : "—", "прогонов, где плата хуже ПК в 2+ раза"],
+    [fmt(median(pairs.map((x) => x.b.ok)), 1) + " / " + fmt(median(pairs.map((x) => x.p.ok)), 1) + " %", "медиана OK: плата / ПК"]]);
+  $("#ch-cmp-note").textContent = "Точка — прогон (одинаковые снимок, помехи и настройки). На диагонали — плата считает как ПК, " +
+    "выше — плата хуже. Отличия: KLT на RVE с подсказкой только сдвигом, порог --rve-mineig. Наведите на точку — значения.";
+  const keys = Object.keys(boardD.task.dynamic || {});
+  const pts = pairs.map((x) => ({ x: Math.max(x.p.rmse, 1e-3), y: Math.max(x.b.rmse, 1e-3), pr: x }));
+  const all = pts.flatMap((q) => [q.x, q.y]), lo = Math.min(...all, 0.01) / 1.5, hi = Math.max(...all, 1) * 1.5;   // запас — точки не на краю
+  exCharts.push(new Chart($("#ch-cmp"), {
+    type: "scatter",
+    data: { datasets: [
+      { data: pts, backgroundColor: C_GOOD() + "aa", pointRadius: 3.5, pointHoverRadius: 6 },
+      { type: "line", data: [{ x: lo, y: lo }, { x: hi, y: hi }], borderColor: css("--muted"), borderDash: [4, 4], borderWidth: 1, pointRadius: 0 }] },
+    options: { maintainAspectRatio: false, animation: false, plugins: { legend: { display: false }, tooltip: {
+      filter: (it) => it.datasetIndex === 0, callbacks: {
+        title: (it) => { const b = it[0].raw.pr.b; return `${b.map.replace(/^1920x1080_/, "")} · прогон ${b.i}`; },
+        label: (c) => { const q = c.raw.pr;
+          return [`ПК ${q.p.rmse.toFixed(3)} % (OK ${q.p.ok} %), плата ${q.b.rmse.toFixed(3)} % (OK ${q.b.ok} %)`]
+            .concat(keys.map((k) => `${k} = ${q.b.params[k]}`)); } } } },
+      scales: { x: { type: "logarithmic", min: lo, max: hi, title: { display: true, text: "средняя ошибка на ПК, % пути" }, ticks: { callback: logTick }, grid: { color: grid } },
+                y: { type: "logarithmic", min: lo, max: hi, title: { display: true, text: "средняя ошибка на плате, % пути" }, ticks: { callback: logTick }, grid: { color: grid } } } },
+  }));
 }
 
 /** Ранговая корреляция Спирмена (устойчива к выбросам и нелинейности). */
@@ -893,6 +1012,7 @@ function exDraw() {
   tiles2("#ch-tiles", [[runs.length, "прогонов" + (all.length - runs.length ? ` (+${all.length - runs.length} не удались)` : "")],
     [fmt(median(errs), 3) + " %", "медианная ошибка, % пути"], [fmt(pct(errs, 0.9), 3) + " %", "худшие 10 % прогонов — хуже, чем"],
     [runs.length ? Math.round((100 * okLow) / runs.length) + " %" : "—", "прогонов с OK < 95 %"]]);
+  exDrawCmp(grid);
   if (runs.length < 3) return;
 
   // 1. Важность параметров.

@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Каркас страницы: шапка, вкладки (templates/tabs/*.html), скрипты (static/js/*.js по порядку).
+     Собирает Flask (render_template); правки видны после Ctrl+F5. -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vo_luckfox</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">vo_luckfox</div>
+  <nav id="tabs">
+    <button data-tab="board" class="active">Плата</button>
+    <button data-tab="cfg">Настройки платы</button>
+    <button data-tab="stand">Стенд</button>
+    <button data-tab="sweep">Переборы</button>
+    <button data-tab="hist">История</button>
+    <button data-tab="docs">Документация</button>
+  </nav>
+  <div class="chips">
+    <span class="chip" id="chip-usb">USB</span>
+    <span class="chip" id="chip-wifi">Wi-Fi</span>
+    <span class="chip" id="chip-vo">vo</span>
+  </div>
+</header>
+
+<main>
+  {% include "tabs/board.html" %}
+  {% include "tabs/cfg.html" %}
+  {% include "tabs/stand.html" %}
+  {% include "tabs/sweep.html" %}
+  {% include "tabs/hist.html" %}
+  {% include "tabs/docs.html" %}
+</main>
+
+<div id="toast"></div>
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/js/common.js"></script>
+<script src="/static/js/board.js"></script>
+<script src="/static/js/cfg.js"></script>
+<script src="/static/js/stand.js"></script>
+<script src="/static/js/explore.js"></script>
+<script src="/static/js/charts.js"></script>
+<script src="/static/js/sweep.js"></script>
+<script src="/static/js/history.js"></script>
+<script src="/static/js/docs.js"></script>
+<script src="/static/js/main.js"></script>
+</body>
+</html>

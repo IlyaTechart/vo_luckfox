@@ -1,0 +1,40 @@
+<!-- Вкладка «Плата» — подключается в templates/index.html -->
+<section id="tab-board" class="tab active">
+  <div class="grid">
+    <div class="card">
+      <h2>Программа</h2>
+      <p class="muted">Собрана: <b id="t-build">—</b> · ПК-стенд: <b id="t-desktop">—</b> · vo.cfg: <b id="t-cfg">—</b></p>
+      <div class="buttons">
+        <button class="primary" data-action="build">Собрать (Release)</button>
+        <button data-action="build_debug">Собрать (Debug)</button>
+        <button data-action="deploy">Залить на плату</button>
+        <button data-action="send_cfg">Отправить vo.cfg</button>
+        <button data-action="build_desktop">Собрать ПК-стенд</button>
+      </div>
+      <h2>Запуск</h2>
+      <label class="field">Дополнительные ключи (поверх vo.cfg)
+        <input id="keys" placeholder="например: -fdw 640 -rve-mineig 30">
+      </label>
+      <label class="check"><input type="checkbox" id="rec"> записать видео в video/
+        <input id="rec-name" placeholder="имя (по умолчанию debug_дата_время)"></label>
+      <div class="buttons">
+        <button class="primary" id="btn-stream">▶ Запустить с видео</button>
+        <button id="btn-run">Запустить без видео</button>
+        <button class="danger" id="btn-stop">■ Остановить</button>
+      </div>
+      <p class="muted small">Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
+        плата там видна (быстрее), иначе Wi-Fi.</p>
+    </div>
+
+    <div class="card video-card">
+      <h2>Видео с платы <span id="v-state" class="muted small"></span></h2>
+      <div class="video-box"><img id="video" alt=""><div id="video-empty">Видео не запущено</div></div>
+      <pre id="v-last" class="status-line"></pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Лог <span id="job-name" class="muted small"></span></h2>
+    <pre id="log" class="log"></pre>
+  </div>
+</section>

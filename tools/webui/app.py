@@ -15,12 +15,13 @@
 
 Запуск: ./scripts/webui.sh   (или tools/webui/.venv/bin/python tools/webui/app.py), потом http://localhost:8080
 """
-import os, re, subprocess, threading, time, datetime, glob
-from flask import Flask, jsonify, request, Response, send_from_directory
+import os, re, subprocess, threading, time, datetime, glob, shutil
+from flask import Flask, jsonify, request, Response, send_from_directory, render_template
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))   # папка проекта
 CFG = os.path.join(ROOT, "vo.cfg")                  # настройки vo на плате
 DCFG = os.path.join(ROOT, "desktop", "vo_desktop.cfg")  # настройки ПК-стенда
+DCFG_DEFAULT = os.path.join(ROOT, "desktop", "vo_desktop.default.cfg")  # те же настройки по умолчанию (кнопка «Вернуть»)
 MAP_DIR = "/mnt/c/Users/q/Desktop/Visual Odometry/imagenes"   # снимки Google Earth для синтетики
 LOG_DIR = os.path.join(ROOT, "desktop", "logs")     # итоги и CSV прогонов стенда
 THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "thumbs")   # превью снимков
@@ -30,7 +31,8 @@ REMOTE_DIR = "/userdata"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
 SCP = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
 
-app = Flask(__name__, static_folder="static")
+app = Flask(__name__, static_folder="static")     # страница — templates/ (каркас + вкладки), скрипты — static/js/
+app.config["TEMPLATES_AUTO_RELOAD"] = True        # правки templates/*.html видны без перезапуска сервера
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -373,7 +375,7 @@ def write_cfg(text, values):
 # ---------------------------------------------------------------------------------------------------------
 @app.route("/")
 def index():
-    return send_from_directory(app.static_folder, "index.html")
+    return render_template("index.html")
 
 
 @app.route("/api/status")
@@ -492,15 +494,14 @@ def api_cfg():
 # ---------------------------------------------------------------------------------------------------------
 def sources():
     """
-    @brief Что можно «пролететь»: снимки из MAP_DIR и записи из video/ (у записей нет истины).
-    @return список {"name", "path", "kind": "map"|"video", "size"}
+    @brief Что можно «пролететь»: только снимки 1920×1080 из MAP_DIR (имя «1920x1080_…»; под них настроен
+           полёт в vo_desktop.cfg — снимки другого размера дали бы другую скорость и масштаб).
+    @return список {"name", "path", "kind": "map"}
     """
     out = []
-    for p in sorted(glob.glob(os.path.join(MAP_DIR, "*"))):
+    for p in sorted(glob.glob(os.path.join(MAP_DIR, "1920x1080_*"))):
         if p.lower().endswith((".jpg", ".jpeg", ".png")):
             out.append({"name": os.path.basename(p), "path": p, "kind": "map"})
-    for p in sorted(glob.glob(os.path.join(ROOT, "video", "*.mp4")), key=os.path.getmtime, reverse=True):
-        out.append({"name": os.path.basename(p), "path": p, "kind": "video"})
     return out
 
 
@@ -545,17 +546,27 @@ def api_dcfg():
     return jsonify(ok=True, msg="vo_desktop.cfg сохранён")
 
 
+@app.route("/api/dcfg/reset", methods=["POST"])
+def api_dcfg_reset():
+    """
+    @brief Вернуть настройки стенда по умолчанию: desktop/vo_desktop.default.cfg → desktop/vo_desktop.cfg.
+    """
+    shutil.copyfile(DCFG_DEFAULT, DCFG)
+    return jsonify(ok=True, msg="настройки стенда — по умолчанию")
+
+
 @app.route("/api/stand/run", methods=["POST"])
 def api_stand_run():
     """
-    @brief Запустить стенд: настройки из vo_desktop.cfg + выбранный снимок/запись + режим.
-    Тело: {"source": путь, "where": "pc"|"board", "gui": bool, "keys": "доп. ключи"}
+    @brief Запустить стенд: ВСЕ настройки — из vo_desktop.cfg, снимок — выбранный в галерее, плюс режим.
+    Тело: {"source": путь, "where": "pc"|"board", "gui": bool, "realtime": bool}
     """
     d = request.json or {}
     src = d.get("source", "")
     if src and not os.path.exists(src):
         return jsonify(ok=False, msg="нет файла " + src)
-    keys = re.sub(r"[;&|`$<>]", "", d.get("keys", ""))
+    # «Как камера» — только для трекера на плате; других ключей поверх файла нет (что в форме — то и летит).
+    keys = "--realtime 1" if d.get("realtime") and d.get("where") == "board" else ""
     gui = "0" if d.get("gui") else "1"
     q = '"%s"' % src if src else ""
     if d.get("where") == "board":
@@ -563,6 +574,8 @@ def api_stand_run():
             return jsonify(ok=False, msg="плата не видна по USB (172.32.0.93)")
         if not os.path.exists(os.path.join(ROOT, "build", "vo_synth")):
             return jsonify(ok=False, msg="нет build/vo_synth — соберите для платы (Release)")
+        if wjob.running() and "(плата)" in wjob.name:
+            return jsonify(ok=False, msg="плата занята исследованием: " + wjob.name)
         cmd = "./scripts/synth_usb.sh desktop/vo_desktop.cfg %s --nogui %s %s" % (q, gui, keys)
         name = "Стенд: трекер на плате (USB)"
     else:
@@ -634,7 +647,11 @@ def summary_numbers(text):
     for pat, key in ((r"OK ([\d.]+) %", "ok"), (r"path length (\d+) px", "len"),
                      (r"position error:.*?rms ([\d.]+) px", "rms"), (r"final [\d.]+ px = ([\d.]+) %", "final"),
                      (r"tracker time per frame: ([\d.]+) ms", "trk"), (r"verdict: drift ([\d.]+) %", "drift"),
-                     (r"LOST (\d+)", "lost"), (r"reference frames (\d+)", "refs")):
+                     (r"LOST (\d+)", "lost"), (r"reference frames (\d+)", "refs"),
+                     # «как камера» (трекер на плате, --realtime 1): пропуски кадров и задержка
+                     (r"frames dropped \(([\d.]+) %\)", "drop_pct"),
+                     (r"latency \(capture -> result\) ([\d.]+) ms avg", "lat"),
+                     (r"latency \(capture -> result\) [\d.]+ ms avg, ([\d.]+) ms max", "lat_max")):
         r = re.search(pat, text)
         if r:
             m[key] = float(r.group(1))
@@ -731,7 +748,7 @@ def api_sweep_report(name):
 # История: все прогоны стенда из desktop/logs/*.txt — таблица с главными числами и ключами.
 # ---------------------------------------------------------------------------------------------------------
 HIST_KEYS = ["-w", "--scale", "--fps", "--bank", "--blur", "--noise", "--gyro-scale", "--fdw", "--feig",
-             "--auto-tune", "--rve-mineig", "--dur"]      # ключи, которые показываются столбцами
+             "--auto-tune", "--rve-mineig", "--realtime", "--dur"]      # ключи, которые показываются столбцами
 
 
 def parse_run(path):
@@ -870,7 +887,9 @@ import json
 @app.route("/api/explore/run", methods=["POST"])
 def api_explore_run():
     """
-    @brief Запустить исследование. Тело: {"task": задание explore.py, "j": параллельно} или {"resume": имя, "j"}.
+    @brief Запустить исследование. Тело: {"task": задание explore.py, "j": параллельно} или {"resume": имя, "j"}
+           или {"twin": имя} — повторить те же прогоны на ПК (для сравнения ПК и платы).
+           Задание с "where": "board" — трекер на плате по USB, прогоны по одному.
     """
     d = request.json or {}
     j = str(int(d.get("j", 14)))
@@ -879,9 +898,18 @@ def api_explore_run():
         path = os.path.join(LOG_DIR, name + ".json")
         if not os.path.exists(path):
             return jsonify(ok=False, msg="нет задания " + name)
+        task = json.load(open(path, encoding="utf-8"))
         cmd = ["python3", "desktop/explore.py", path, "-j", j, "--resume"]
     else:
-        task = d.get("task") or {}
+        if d.get("twin"):
+            src = os.path.join(LOG_DIR, os.path.basename(d["twin"]) + ".json")
+            if not os.path.exists(src):
+                return jsonify(ok=False, msg="нет задания " + d["twin"])
+            task = json.load(open(src, encoding="utf-8"))
+            task["where"] = "pc"                     # те же снимки, бюджет и sample_seed → те же прогоны
+            task["twin_of"] = os.path.basename(d["twin"])
+        else:
+            task = d.get("task") or {}
         if not task.get("maps"):
             return jsonify(ok=False, msg="не выбраны снимки")
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -890,7 +918,16 @@ def api_explore_run():
         with open(path, "w", encoding="utf-8") as f:
             json.dump(task, f, ensure_ascii=False, indent=1)
         cmd = ["python3", "desktop/explore.py", path, "-j", j]
-    ok = wjob.start("Исследование " + name, cmd, kind="sweep")
+    if task.get("where") == "board":
+        if not status["usb"]:
+            return jsonify(ok=False, msg="плата не видна по USB (172.32.0.93)")
+        if status["vo"]:
+            return jsonify(ok=False, msg="на плате работает vo — остановите (RVE нужен vo_synth)")
+        if not os.path.exists(os.path.join(ROOT, "build", "vo_synth")):
+            return jsonify(ok=False, msg="нет build/vo_synth — соберите для платы (Release)")
+        if sjob.running() and "плате" in sjob.name:
+            return jsonify(ok=False, msg="плата занята стендом: " + sjob.name)
+    ok = wjob.start("Исследование " + name + (" (плата)" if task.get("where") == "board" else ""), cmd, kind="sweep")
     return jsonify(ok=ok, name=name, msg="исследование запущено" if ok else "уже идёт: " + wjob.name)
 
 
@@ -914,6 +951,7 @@ def api_explore_list():
             task = {}
         out.append({"name": name, "time": file_time(p), "done": n, "failed": fail, "budget": task.get("budget", 0),
                     "maps": len(task.get("maps", [])), "dynamic": list(task.get("dynamic", {}).keys()),
+                    "where": task.get("where", "pc"), "twin_of": task.get("twin_of", ""),
                     "running": wjob.running() and name in wjob.name})
     return jsonify(out)
 
