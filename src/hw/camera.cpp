@@ -1,0 +1,163 @@
+/**
+ * @file camera.cpp
+ * @brief Реализация захвата кадров: V4L2 (режим DMABUF) + буферы из пула rockit.
+ *
+ * Как это устроено:
+ *  - rockit выделяет NUM_BUFS блоков памяти DMA (RK_MPI_MB_CreatePool);
+ *  - каждый блок имеет dma-buf дескриптор — «номер» памяти, понятный ядру Linux;
+ *  - эти дескрипторы мы отдаём камере (V4L2_MEMORY_DMABUF), и она пишет кадры прямо туда;
+ *  - процессор читает те же блоки по обычному указателю (RK_MPI_MB_Handle2VirAddr).
+ *
+ * Тот же приём используется в cam2h264.cpp, только там кадры читает кодер, а здесь — процессор.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+#include <linux/i2c-dev.h>
+#include "rk_mpi_sys.h"
+#include "rk_mpi_mb.h"
+#include "camera.h"
+
+#define DEV_NAME "/dev/video0"  ///< устройство камеры (драйвер rkcif)
+#define NUM_BUFS 4              ///< число буферов кадров
+#define I2C_DEV  "/dev/i2c-4"   ///< шина I2C, на которой сидит модуль камеры
+#define I2C_ADDR 0x3b           ///< адрес модуля VEYE на шине
+#define REG_DAYNIGHT 0x0002     ///< регистр режима день/ночь модуля VEYE (адрес 16-битный)
+
+static MB_POOL pool = MB_INVALID_POOLID;    ///< пул памяти rockit под кадры
+static MB_BLK  blks[NUM_BUFS];              ///< буферы кадров (камера пишет, процессор читает)
+static int     fd = -1;                     ///< дескриптор /dev/video0 (-1 — не открыт)
+static double  stamps[NUM_BUFS];            ///< время съёмки кадра в каждом буфере, секунды
+
+int camera_open(void)
+{
+    fd = open(DEV_NAME, O_RDWR);
+    if (fd < 0) { perror("open " DEV_NAME); return -1; }
+
+    // Формат кадра: UYVY 1920×1080. Драйвер rkcif понимает только «многоплоскостной»
+    // вариант API (MPLANE), поэтому везде V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE.
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    fmt.fmt.pix_mp.width       = CAM_W;
+    fmt.fmt.pix_mp.height      = CAM_H;
+    fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_UYVY;
+    fmt.fmt.pix_mp.field       = V4L2_FIELD_NONE;
+    fmt.fmt.pix_mp.num_planes  = 1;
+    if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) { perror("VIDIOC_S_FMT"); return -1; }
+    int stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+    // rkcif требует буфер на высоту, округлённую вверх до кратной 16 (1088 строк),
+    // иначе VIDIOC_QBUF вернёт EINVAL.
+    unsigned size = stride * ((CAM_H + 15) & ~15);
+
+    // Пул памяти DMA. CACHED — процессор читает через кэш (быстро), но тогда перед
+    // каждым чтением кэш надо обновлять (см. camera_get).
+    MB_POOL_CONFIG_S pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.u64MBSize   = size;
+    pc.u32MBCnt    = NUM_BUFS;
+    pc.enAllocType = MB_ALLOC_TYPE_DMA;
+    pc.enRemapMode = MB_REMAP_MODE_CACHED;
+    pool = RK_MPI_MB_CreatePool(&pc);
+    if (pool == MB_INVALID_POOLID) { fprintf(stderr, "RK_MPI_MB_CreatePool failed\n"); return -1; }
+
+    // Драйверу камеры говорим: буферы будут чужие (DMABUF), свои выделять не нужно.
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count  = NUM_BUFS;
+    req.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_DMABUF;
+    if (ioctl(fd, VIDIOC_REQBUFS, &req) < 0) { perror("VIDIOC_REQBUFS"); return -1; }
+
+    for (int i = 0; i < NUM_BUFS; i++) {
+        blks[i] = RK_MPI_MB_GetMB(pool, size, RK_TRUE);
+        if (!blks[i]) { fprintf(stderr, "RK_MPI_MB_GetMB failed\n"); return -1; }
+        camera_put(i);      // пустой буфер — в очередь камеры
+    }
+
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (ioctl(fd, VIDIOC_STREAMON, &type) < 0) { perror("VIDIOC_STREAMON"); return -1; }
+    return stride;
+}
+
+int camera_wait(void)
+{
+    // VIDIOC_DQBUF: забрать у камеры заполненный буфер. Если кадра ещё нет — ждём.
+    struct v4l2_buffer buf;
+    struct v4l2_plane  planes[1];
+    memset(&buf, 0, sizeof(buf));
+    memset(planes, 0, sizeof(planes));
+    buf.type     = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory   = V4L2_MEMORY_DMABUF;
+    buf.m.planes = planes;
+    buf.length   = 1;
+    if (ioctl(fd, VIDIOC_DQBUF, &buf) < 0) return -1;
+    // Драйвер ставит каждому кадру метку времени (монотонные часы) — когда кадр был снят.
+    // По ней считаем точное время между кадрами, даже если какой-то кадр пропал.
+    stamps[buf.index] = buf.timestamp.tv_sec + buf.timestamp.tv_usec * 1e-6;
+    return buf.index;
+}
+
+const unsigned char *camera_ptr(int index)
+{
+    // Камера писала в память мимо кэша процессора. В кэше могли остаться старые данные
+    // этого буфера, поэтому обновляем кэш (RK_TRUE = «дальше процессор будет читать»).
+    RK_MPI_SYS_MmzFlushCache(blks[index], RK_TRUE);
+    return (const unsigned char *)RK_MPI_MB_Handle2VirAddr(blks[index]);
+}
+
+double camera_time(int index)
+{
+    return stamps[index];
+}
+
+int camera_fd(int index)
+{
+    return RK_MPI_MB_Handle2Fd(blks[index]);
+}
+
+void camera_put(int index)
+{
+    // VIDIOC_QBUF: отдать буфер камере (её dma-buf дескриптор и размер).
+    struct v4l2_buffer buf;
+    struct v4l2_plane  planes[1];
+    memset(&buf, 0, sizeof(buf));
+    memset(planes, 0, sizeof(planes));
+    buf.type     = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory   = V4L2_MEMORY_DMABUF;
+    buf.index    = index;
+    buf.m.planes = planes;
+    buf.length   = 1;
+    planes[0].m.fd   = RK_MPI_MB_Handle2Fd(blks[index]);
+    planes[0].length = RK_MPI_MB_GetSize(blks[index]);
+    if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) perror("VIDIOC_QBUF");
+}
+
+int camera_set_mono(int mono)
+{
+    // /dev/i2c-4 — шина I2C как файл. Адрес 0x3b уже «занят» драйвером камеры, поэтому
+    // I2C_SLAVE_FORCE: писать мимо драйвера (он сам этот регистр не трогает).
+    int f = open(I2C_DEV, O_RDWR);
+    if (f < 0) { perror(I2C_DEV); return -1; }
+    unsigned char msg[3] = { REG_DAYNIGHT >> 8, REG_DAYNIGHT & 0xff, (unsigned char)(mono ? 0xFE : 0xFF) };
+    int ok = ioctl(f, I2C_SLAVE_FORCE, I2C_ADDR) == 0 && write(f, msg, 3) == 3;
+    close(f);
+    if (!ok) { fprintf(stderr, "camera_set_mono: I2C write failed\n"); return -1; }
+    return 0;
+}
+
+void camera_close(void)
+{
+    if (fd >= 0) {
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        ioctl(fd, VIDIOC_STREAMOFF, &type);
+        close(fd);
+        fd = -1;
+    }
+    for (int i = 0; i < NUM_BUFS; i++)
+        if (blks[i]) { RK_MPI_MB_ReleaseMB(blks[i]); blks[i] = NULL; }
+    if (pool != MB_INVALID_POOLID) { RK_MPI_MB_DestroyPool(pool); pool = MB_INVALID_POOLID; }
+}

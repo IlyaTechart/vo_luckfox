@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 860" width="980" height="860" font-family="Segoe UI, system-ui, sans-serif" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect width="980" height="860" rx="14" fill="#f8fafc"/>
+  <text x="490" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">Что происходит с каждым кадром (30 раз в секунду)</text>
+
+  <g font-size="13" fill="#0f172a">
+    <!-- 1 -->
+    <rect x="40" y="60" width="440" height="58" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="58" y="84" font-weight="700">1. Кадр с камеры → серый</text>
+    <text x="58" y="104" font-size="12" fill="#334155">RGA (аппаратный блок) за ~4 мс, сразу в память RVE</text>
+    <!-- 2 -->
+    <rect x="40" y="140" width="440" height="58" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="58" y="164" font-weight="700">2. Подсказка: где ждать точки</text>
+    <text x="58" y="184" font-size="12" fill="#334155">прошлое движение + скорость; поворот — по гироскопу</text>
+    <!-- 2b -->
+    <rect x="40" y="220" width="440" height="58" rx="10" fill="#fef9c3" stroke="#ca8a04" stroke-dasharray="5 3"/>
+    <text x="58" y="244" font-weight="700">2б. Грубая оценка (только после плохого кадра)</text>
+    <text x="58" y="264" font-size="12" fill="#334155">то же на копии в 6 раз меньше: большой сдвиг там маленький</text>
+    <!-- 3 -->
+    <rect x="40" y="300" width="440" height="58" rx="10" fill="#dcfce7" stroke="#16a34a"/>
+    <text x="58" y="324" font-weight="700">3. KLT: найти точки опорного кадра на новом</text>
+    <text x="58" y="344" font-size="12" fill="#334155">RVE (аппаратный блок), ~20 мс — самый долгий шаг</text>
+    <!-- 4 -->
+    <rect x="40" y="380" width="440" height="58" rx="10" fill="#dcfce7" stroke="#16a34a"/>
+    <text x="58" y="404" font-weight="700">4. RANSAC: общее движение «опорный → новый»</text>
+    <text x="58" y="424" font-size="12" fill="#334155">сдвиг + поворот; несогласные точки (блики, ошибки) — вон</text>
+    <!-- 5 -->
+    <rect x="40" y="460" width="440" height="76" rx="10" fill="#fae8ff" stroke="#a21caf"/>
+    <text x="58" y="482" font-weight="700">5. Верить ли кадру?</text>
+    <text x="58" y="500" font-size="12" fill="#334155">OK — точек хватает и они по всему кадру → путь измерен</text>
+    <text x="58" y="515" font-size="12" fill="#334155">PRED — смаз, но скорость известна → путь по прогнозу</text>
+    <text x="58" y="530" font-size="12" fill="#334155">LOST — верить нечему → путь стоит</text>
+    <!-- 6 -->
+    <rect x="40" y="558" width="440" height="58" rx="10" fill="#fae8ff" stroke="#a21caf"/>
+    <text x="58" y="582" font-weight="700">6. Путь = где был опорный кадр + движение</text>
+    <text x="58" y="602" font-size="12" fill="#334155">X, Y (пиксели) и курс Ψ</text>
+    <!-- 7 -->
+    <rect x="40" y="638" width="440" height="58" rx="10" fill="#ffedd5" stroke="#ea580c"/>
+    <text x="58" y="662" font-weight="700">7. Пора сменить опорный кадр?</text>
+    <text x="58" y="682" font-size="12" fill="#334155">точек мало · ушли в угол · сдвиг &gt; ¼ кадра · поворот &gt; 1,5°</text>
+    <!-- 8 -->
+    <rect x="40" y="718" width="440" height="58" rx="10" fill="#ffedd5" stroke="#ea580c"/>
+    <text x="58" y="742" font-weight="700">8. Добрать точки + подстроить пороги</text>
+    <text x="58" y="762" font-size="12" fill="#334155">в фоновом потоке, пока RVE считает следующий кадр</text>
+
+    <!-- стрелки -->
+    <g stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#a)">
+      <path d="M260,118 L260,140"/><path d="M260,198 L260,220"/><path d="M260,278 L260,300"/>
+      <path d="M260,358 L260,380"/><path d="M260,438 L260,460"/><path d="M260,536 L260,558"/>
+      <path d="M260,616 L260,638"/><path d="M260,696 L260,718"/>
+      <path d="M40,747 C0,747 0,89 36,89"/>
+    </g>
+    <text x="10" y="420" font-size="11" fill="#475569" transform="rotate(-90 10 420)">следующий кадр</text>
+
+    <!-- пояснения справа -->
+    <rect x="520" y="60" width="420" height="250" rx="12" fill="#fff" stroke="#cbd5e1"/>
+    <text x="540" y="86" font-weight="700">Опорный кадр — главная идея</text>
+    <text x="540" y="110" font-size="12" fill="#334155">Каждый новый кадр сравнивается не с прошлым,</text>
+    <text x="540" y="128" font-size="12" fill="#334155">а с одним сохранённым — опорным.</text>
+    <text x="540" y="152" font-size="12" fill="#334155">Камера стоит → движение «опорный → новый» ≈ 0,</text>
+    <text x="540" y="170" font-size="12" fill="#334155">путь стоит, ошибкам не во что копиться.</text>
+    <text x="540" y="194" font-size="12" fill="#334155">Ошибка добавляется только при смене опорного —</text>
+    <text x="540" y="212" font-size="12" fill="#334155">раз в десятки кадров, а не 30 раз в секунду.</text>
+    <text x="540" y="236" font-size="12" fill="#334155">Плохой кадр (смаз) опорный не портит: следующий</text>
+    <text x="540" y="254" font-size="12" fill="#334155">хороший снова сравнится с опорным и вернёт</text>
+    <text x="540" y="272" font-size="12" fill="#334155">всё движение сразу.</text>
+
+    <rect x="520" y="330" width="420" height="200" rx="12" fill="#fff" stroke="#cbd5e1"/>
+    <text x="540" y="356" font-weight="700">Точка — это «угол»</text>
+    <text x="540" y="380" font-size="12" fill="#334155">Место, где яркость меняется сразу в две стороны:</text>
+    <text x="540" y="398" font-size="12" fill="#334155">угол, пятно, камень. Прямая линия не годится —</text>
+    <text x="540" y="416" font-size="12" fill="#334155">вдоль неё точка «скользит». Блики тоже не берём.</text>
+    <text x="540" y="440" font-size="12" fill="#334155">Кадр делится сеткой 10×5, в клетке до 4 точек —</text>
+    <text x="540" y="458" font-size="12" fill="#334155">точки по всему кадру, а не кучкой в одном углу.</text>
+    <text x="540" y="482" font-size="12" fill="#334155">Порог «силы угла» (feig) и подробность поиска</text>
+    <text x="540" y="500" font-size="12" fill="#334155">(fdw) программа подстраивает сама: мало точек —</text>
+    <text x="540" y="518" font-size="12" fill="#334155">ищет смелее, много — экономит время.</text>
+
+    <rect x="520" y="550" width="420" height="146" rx="12" fill="#fff" stroke="#cbd5e1"/>
+    <text x="540" y="576" font-weight="700">Гироскоп (пока только на ПК-стенде)</text>
+    <text x="540" y="600" font-size="12" fill="#334155">Самолёт кренится — картинка уезжает, хотя он</text>
+    <text x="540" y="618" font-size="12" fill="#334155">летит прямо. Зная крен и тангаж, точки «выпрямляем»,</text>
+    <text x="540" y="636" font-size="12" fill="#334155">будто камера смотрит строго вниз. Курс при потере</text>
+    <text x="540" y="654" font-size="12" fill="#334155">слежения берём с гироскопа.</text>
+    <text x="540" y="678" font-size="12" fill="#334155">Без гироскопа на кренах ошибка в десятки раз больше.</text>
+
+    <rect x="520" y="718" width="420" height="58" rx="12" fill="#0f172a"/>
+    <text x="730" y="742" text-anchor="middle" font-weight="700" fill="#f8fafc">Итог за кадр на плате: ~25 мс из 33</text>
+    <text x="730" y="762" text-anchor="middle" font-size="12" fill="#cbd5e1">RGA 4 · KLT на RVE 20 · остальное ~1 · поиск — в фоне</text>
+  </g>
+  <text x="490" y="830" text-anchor="middle" font-size="12" fill="#64748b">Пунктир — шаг, который выполняется не всегда</text>
+</svg>

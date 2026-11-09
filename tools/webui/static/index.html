@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vo_luckfox</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">vo_luckfox</div>
+  <nav id="tabs">
+    <button data-tab="board" class="active">Плата</button>
+    <button data-tab="cfg">Настройки платы</button>
+    <button data-tab="stand">Стенд</button>
+    <button data-tab="sweep">Переборы</button>
+    <button data-tab="hist">История</button>
+    <button data-tab="docs">Документация</button>
+  </nav>
+  <div class="chips">
+    <span class="chip" id="chip-usb">USB</span>
+    <span class="chip" id="chip-wifi">Wi-Fi</span>
+    <span class="chip" id="chip-vo">vo</span>
+  </div>
+</header>
+
+<main>
+  <!-- ===================== Плата ===================== -->
+  <section id="tab-board" class="tab active">
+    <div class="grid">
+      <div class="card">
+        <h2>Программа</h2>
+        <p class="muted">Собрана: <b id="t-build">—</b> · ПК-стенд: <b id="t-desktop">—</b> · vo.cfg: <b id="t-cfg">—</b></p>
+        <div class="buttons">
+          <button class="primary" data-action="build">Собрать (Release)</button>
+          <button data-action="build_debug">Собрать (Debug)</button>
+          <button data-action="deploy">Залить на плату</button>
+          <button data-action="send_cfg">Отправить vo.cfg</button>
+          <button data-action="build_desktop">Собрать ПК-стенд</button>
+        </div>
+        <h2>Запуск</h2>
+        <label class="field">Дополнительные ключи (поверх vo.cfg)
+          <input id="keys" placeholder="например: -fdw 640 -rve-mineig 30">
+        </label>
+        <label class="check"><input type="checkbox" id="rec"> записать видео в video/
+          <input id="rec-name" placeholder="имя (по умолчанию debug_дата_время)"></label>
+        <div class="buttons">
+          <button class="primary" id="btn-stream">▶ Запустить с видео</button>
+          <button id="btn-run">Запустить без видео</button>
+          <button class="danger" id="btn-stop">■ Остановить</button>
+        </div>
+        <p class="muted small">Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
+          плата там видна (быстрее), иначе Wi-Fi.</p>
+      </div>
+
+      <div class="card video-card">
+        <h2>Видео с платы <span id="v-state" class="muted small"></span></h2>
+        <div class="video-box"><img id="video" alt=""><div id="video-empty">Видео не запущено</div></div>
+        <pre id="v-last" class="status-line"></pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Лог <span id="job-name" class="muted small"></span></h2>
+      <pre id="log" class="log"></pre>
+    </div>
+  </section>
+
+  <!-- ===================== Настройки платы ===================== -->
+  <section id="tab-cfg" class="tab">
+    <div class="card">
+      <div class="row-between">
+        <h2>vo.cfg <span class="muted small" id="cfg-time"></span></h2>
+        <div class="buttons">
+          <button id="cfg-reload">Перечитать</button>
+          <button id="cfg-raw-toggle">Текстом</button>
+          <button id="cfg-save">Сохранить</button>
+          <button class="primary" id="cfg-send">Сохранить и отправить на плату</button>
+        </div>
+      </div>
+      <p class="muted small">Значения применяются при следующем запуске vo. Изменённые поля подсвечены.</p>
+      <div id="cfg-form"></div>
+      <textarea id="cfg-raw" class="hidden" spellcheck="false"></textarea>
+    </div>
+  </section>
+  <!-- ===================== Стенд ===================== -->
+  <section id="tab-stand" class="tab">
+    <div class="card">
+      <div class="row-between">
+        <h2>Что «пролетаем» <span class="muted small" id="src-sel"></span></h2>
+        <div class="buttons seg">
+          <button data-src="map" class="on">Снимки</button>
+          <button data-src="video">Записи с платы</button>
+        </div>
+      </div>
+      <div id="gallery" class="gallery"></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Запуск</h2>
+        <div class="buttons seg" id="where">
+          <button data-where="pc" class="on">Трекер на ПК</button>
+          <button data-where="board">Трекер на плате (USB)</button>
+        </div>
+        <label class="check"><input type="checkbox" id="st-gui"> окна OpenCV (кадр с точками) на ПК</label>
+        <label class="field">Дополнительные ключи (поверх vo_desktop.cfg)
+          <input id="st-keys" placeholder="например: --dur 30 --rve-mineig 30 --seed 2">
+        </label>
+        <div class="buttons">
+          <button class="primary" id="st-run">▶ Запустить</button>
+          <button class="danger" id="st-stop">■ Остановить</button>
+        </div>
+        <p class="muted small">Настройки — из vo_desktop.cfg (ниже), снимок — выбранный в галерее. «На плате»: кадры
+          рисует ПК и шлёт по USB, точки ищет и отслеживает RVE платы (~30 кадров/с).</p>
+        <div id="st-tiles" class="tiles"></div>
+        <pre id="st-live" class="status-line"></pre>
+      </div>
+      <div class="card">
+        <h2>Траектория <span class="muted small"><span class="lg-truth">━ истина</span> <span class="lg-vo">━ vo</span>
+          <span id="st-csv"></span></span></h2>
+        <canvas id="plot" width="800" height="520"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <details id="st-sum-box">
+        <summary><b>Итог прогона</b> <span class="muted small" id="st-sum-state"></span></summary>
+        <pre id="st-sum" class="log"></pre>
+      </details>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary><b>Настройки стенда</b> — desktop/vo_desktop.cfg <span class="muted small" id="dcfg-time"></span></summary>
+        <div class="buttons">
+          <button id="dcfg-reload">Перечитать</button>
+          <button class="primary" id="dcfg-save">Сохранить</button>
+        </div>
+        <div id="dcfg-form"></div>
+      </details>
+    </div>
+
+    <div class="card">
+      <h2>Лог <span id="st-job" class="muted small"></span></h2>
+      <pre id="st-log" class="log"></pre>
+    </div>
+  </section>
+  <!-- ===================== Переборы ===================== -->
+  <section id="tab-sweep" class="tab">
+    <div class="buttons seg subtabs" id="sw-pages">
+      <button data-page="ex-setup" class="on">1. Настройка и запуск</button>
+      <button data-page="ex-charts">2. Графики</button>
+      <button data-page="ex-classic">Классические переборы</button>
+    </div>
+
+    <!-- ---------- 1. Настройка и запуск ---------- -->
+    <div class="page on" id="ex-setup">
+      <div class="card">
+        <div class="row-between">
+          <h2>Параметры пролёта <span class="muted small">— постоянные или «от — до» (каждый прогон берёт случайное значение в пределах)</span></h2>
+        </div>
+        <div class="buttons">
+          <button class="primary" id="ex-dyn">⚡ Динамические параметры</button>
+          <button id="ex-fixall">Всё постоянное</button>
+          <button id="ex-fromcfg">Взять из vo_desktop.cfg</button>
+          <span class="muted small" style="align-self:center">Сценарий полёта:</span>
+          <span id="ex-presets" class="buttons" style="margin:0"></span>
+        </div>
+        <p class="muted small">«Динамические параметры» делают меняющимися группы <b>Помехи</b>, <b>Поиск точек</b> и <b>Трекер</b> в
+          разумных пределах. Пределы можно поправить. seed помех у каждого прогона свой, случайный; --period подбирается под скорость.</p>
+        <div id="ex-form"></div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h2>Снимки <span class="muted small" id="ex-count"></span></h2>
+          <div class="buttons"><button id="ex-all1080">все 1920×1080</button><button id="ex-none">ни одного</button></div>
+          <div id="ex-maps" class="maplist"></div>
+          <p class="muted small">Прогоны делятся между снимками поровну. Для снимков 1920×1080 нужен сценарий «самолёт, 1920×1080»
+            (иначе снимок мал для камеры).</p>
+        </div>
+        <div class="card">
+          <h2>Запуск</h2>
+          <div class="row3">
+            <label class="field">прогонов<input id="ex-budget" value="300"></label>
+            <label class="field">параллельно<input id="ex-j" value="14"></label>
+            <label class="field">не дольше, с<input id="ex-maxdur" value="60"></label>
+            <label class="field">seed выборки<input id="ex-sseed" value="1"></label>
+          </div>
+          <p class="muted small" id="ex-estimate"></p>
+          <div class="buttons">
+            <button class="primary" id="ex-run">▶ Запустить исследование</button>
+            <button class="danger" id="ex-stop">■ Остановить</button>
+          </div>
+          <div class="progress"><div id="ex-bar"></div></div>
+          <p class="muted small" id="ex-prog">—</p>
+          <label class="field">Продолжить прерванное
+            <select id="ex-resume"><option value="">—</option></select>
+          </label>
+          <button id="ex-resume-btn">Продолжить</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Лог</h2>
+        <pre id="ex-log" class="log"></pre>
+      </div>
+    </div>
+
+    <!-- ---------- 2. Графики ---------- -->
+    <div class="page" id="ex-charts">
+      <div class="card">
+        <div class="filters">
+          <label class="field">Исследование<select id="ch-run"></select></label>
+          <label class="field">Местность<select id="ch-terrain"></select></label>
+          <label class="field">Цвет кривых — по параметру<select id="ch-color"></select></label>
+          <label class="field">Ошибка<select id="ch-ymode">
+            <option value="pct">% пройденного пути</option><option value="px">пиксели</option></select></label>
+          <button class="danger" id="ch-delete" title="удалить это исследование">Удалить</button>
+        </div>
+        <div id="ch-tiles" class="tiles"></div>
+      </div>
+
+      <div class="card">
+        <h2>Что сильнее всего влияет на дрейф</h2>
+        <p class="muted small">Сила связи (ранговая корреляция Спирмена) между значением параметра и средней ошибкой прогона.
+          <span class="lg-bad">■ больше значение — больше ошибка</span> · <span class="lg-good">■ больше значение — меньше ошибка</span>.
+          Меньше ~0,15 — влияния почти нет (на фоне остальных параметров).</p>
+        <div class="chart-box" style="height:400px"><canvas id="ch-imp"></canvas></div>
+      </div>
+
+      <div class="card">
+        <h2>Ошибка положения от времени полёта</h2>
+        <p class="muted small" id="ch-time-note"></p>
+        <div class="chart-box" style="height:420px"><canvas id="ch-time"></canvas></div>
+        <div id="ch-ramp" class="ramp"></div>
+      </div>
+
+      <div class="card">
+        <h2>Средняя ошибка прогона от значения параметра</h2>
+        <p class="muted small">Точка — прогон, линия — медиана по интервалам значений. Ось ошибки — логарифмическая.</p>
+        <div id="ch-multi" class="multi"></div>
+      </div>
+
+      <div class="card">
+        <h2>По местностям</h2>
+        <div class="tbl-wrap"><table id="ch-terr" class="tbl"></table></div>
+      </div>
+    </div>
+
+    <!-- ---------- Классические переборы (sweep.py) ---------- -->
+    <div class="page" id="ex-classic">
+    <div class="grid">
+      <div class="card">
+        <h2>Новый перебор <span class="muted small">(desktop/sweep.py, на ПК)</span></h2>
+        <label class="field">Что сравниваем
+          <select id="sw-mode">
+            <option value="auto">постоянные пороги против автоподстройки (4 варианта)</option>
+            <option value="grid">сетка fdw × feig (20 вариантов)</option>
+            <option value="oat">по одному коэффициенту от базы (18 вариантов)</option>
+          </select>
+        </label>
+        <label class="field">Полёт
+          <select id="sw-scenario">
+            <option value="plane">как маленький самолёт (развороты, крен 20°, болтанка, вибрация)</option>
+            <option value="simple">простой (без разворотов и крена)</option>
+          </select>
+        </label>
+        <div class="row3">
+          <label class="field">seed (через пробел)<input id="sw-seeds" value="1 2"></label>
+          <label class="field">скорость, px/с<input id="sw-speed" value="320"></label>
+          <label class="field">не дольше, с<input id="sw-maxdur" value="150"></label>
+          <label class="field">параллельно<input id="sw-j" value="14"></label>
+        </div>
+        <div class="row-between">
+          <span class="muted small">Снимки: <span id="sw-count"></span></span>
+          <span class="buttons" style="margin:0">
+            <button id="sw-all1080">все 1920×1080</button><button id="sw-none">ни одного</button>
+          </span>
+        </div>
+        <div id="sw-maps" class="maplist"></div>
+        <label class="field">Продолжить прерванный (тот же режим и снимки)
+          <select id="sw-resume"><option value="">— новый перебор —</option></select>
+        </label>
+        <div class="buttons">
+          <button class="primary" id="sw-run">▶ Запустить перебор</button>
+          <button class="danger" id="sw-stop">■ Остановить</button>
+        </div>
+        <div class="progress"><div id="sw-bar"></div></div>
+        <p class="muted small" id="sw-prog">—</p>
+      </div>
+      <div class="card">
+        <h2>Отчёты</h2>
+        <div id="sw-list" class="list"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Отчёт <span class="muted small" id="sw-rep-name"></span></h2>
+      <div id="sw-report" class="report"><p class="muted">Выберите отчёт справа вверху.</p></div>
+    </div>
+    <div class="card">
+      <h2>Лог перебора</h2>
+      <pre id="sw-log" class="log"></pre>
+    </div>
+  
+    </div>
+  </section>
+
+  <!-- ===================== История ===================== -->
+  <section id="tab-hist" class="tab">
+    <div class="card">
+      <div class="row-between">
+        <h2>Прогоны стенда <span class="muted small" id="h-count"></span></h2>
+        <div class="buttons" style="margin:0">
+          <input id="h-filter" placeholder="фильтр: снимок, ПК/плата…">
+          <button id="h-reload">Обновить</button>
+          <button class="primary" id="h-compare" disabled>Сравнить отмеченные (2)</button>
+          <button class="danger" id="h-delete" disabled>Удалить отмеченные (0)</button>
+        </div>
+      </div>
+      <p class="muted small">Клик по строке — полный итог; клик по заголовку — сортировка; галочки — сравнить два прогона или удалить отмеченные (галочка в заголовке — отметить все).
+        Ошибка — средняя ошибка положения за полёт (rms), % пути.</p>
+      <div class="tbl-wrap"><table id="h-table" class="tbl"></table></div>
+    </div>
+    <div class="card">
+      <h2 id="h-detail-title">Подробно</h2>
+      <div id="h-diff"></div>
+      <pre id="h-detail" class="log"></pre>
+    </div>
+  </section>
+  <!-- ===================== Документация ===================== -->
+  <section id="tab-docs" class="tab">
+    <div class="docs-grid">
+      <div class="card"><h2>Документы</h2><div id="doc-list" class="list"></div></div>
+      <div class="card"><div id="doc-body" class="report doc"><p class="muted">Выберите документ слева.</p></div></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

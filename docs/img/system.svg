@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 700" width="1060" height="700" font-family="Segoe UI, system-ui, sans-serif" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#16a34a"/>
+    </marker>
+    <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/>
+    </marker>
+  </defs>
+  <rect width="1060" height="700" rx="14" fill="#f8fafc"/>
+  <text x="530" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">Как всё связано: браузер — ноутбук (WSL) — плата</text>
+
+  <!-- ===== Браузер ===== -->
+  <rect x="20" y="60" width="200" height="300" rx="12" fill="#eef2ff" stroke="#6366f1"/>
+  <text x="120" y="84" text-anchor="middle" font-weight="700" fill="#312e81">Браузер Windows</text>
+  <text x="120" y="102" text-anchor="middle" font-size="12" fill="#4338ca">http://localhost:8080</text>
+  <g font-size="12" fill="#1e1b4b">
+    <rect x="36" y="118" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="138" text-anchor="middle">Плата · видео</text>
+    <rect x="36" y="154" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="174" text-anchor="middle">Настройки платы</text>
+    <rect x="36" y="190" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="210" text-anchor="middle">Стенд</text>
+    <rect x="36" y="226" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="246" text-anchor="middle">Переборы</text>
+    <rect x="36" y="262" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="282" text-anchor="middle">История</text>
+    <rect x="36" y="298" width="168" height="30" rx="7" fill="#fff" stroke="#a5b4fc"/><text x="120" y="318" text-anchor="middle">Документация</text>
+  </g>
+
+  <!-- ===== Ноутбук / WSL ===== -->
+  <rect x="250" y="60" width="440" height="620" rx="12" fill="#f1f5f9" stroke="#64748b"/>
+  <text x="470" y="84" text-anchor="middle" font-weight="700" fill="#0f172a">Ноутбук · WSL (Linux)</text>
+
+  <rect x="270" y="100" width="400" height="74" rx="10" fill="#fff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="470" y="122" text-anchor="middle" font-weight="700" fill="#1e3a8a">Веб-сервер  tools/webui/app.py (Flask)</text>
+  <text x="470" y="142" text-anchor="middle" font-size="12" fill="#334155">ничего не считает сам: запускает программы и скрипты,</text>
+  <text x="470" y="159" text-anchor="middle" font-size="12" fill="#334155">читает их вывод, логи и CSV и показывает на странице</text>
+
+  <g font-size="12" fill="#0f172a">
+    <rect x="270" y="200" width="190" height="64" rx="9" fill="#fff" stroke="#94a3b8"/>
+    <text x="365" y="222" text-anchor="middle" font-weight="600">scripts/*.sh</text>
+    <text x="365" y="240" text-anchor="middle" fill="#475569">build · deploy · send_cfg</text>
+    <text x="365" y="256" text-anchor="middle" fill="#475569">synth_usb · stream</text>
+
+    <rect x="480" y="200" width="190" height="64" rx="9" fill="#fff" stroke="#94a3b8"/>
+    <text x="575" y="222" text-anchor="middle" font-weight="600">ffmpeg</text>
+    <text x="575" y="240" text-anchor="middle" fill="#475569">H.264 с платы → JPEG-кадры</text>
+    <text x="575" y="256" text-anchor="middle" fill="#475569">(MJPEG) для браузера</text>
+
+    <rect x="270" y="290" width="190" height="96" rx="9" fill="#fff" stroke="#94a3b8"/>
+    <text x="365" y="312" text-anchor="middle" font-weight="600">desktop/sweep.py</text>
+    <text x="365" y="330" text-anchor="middle" fill="#475569">перебор: сотни прогонов,</text>
+    <text x="365" y="346" text-anchor="middle" fill="#475569">много vo_desktop сразу,</text>
+    <text x="365" y="362" text-anchor="middle" fill="#475569">отчёт sweep_*.md</text>
+
+    <rect x="480" y="290" width="190" height="96" rx="9" fill="#fff" stroke="#94a3b8"/>
+    <text x="575" y="312" text-anchor="middle" font-weight="600">vo_desktop (стенд)</text>
+    <text x="575" y="330" text-anchor="middle" fill="#475569">рисует пролёт над снимком,</text>
+    <text x="575" y="346" text-anchor="middle" fill="#475569">знает истину → ошибка;</text>
+    <text x="575" y="362" text-anchor="middle" fill="#475569">трекер свой (OpenCV)</text>
+    <text x="575" y="378" text-anchor="middle" fill="#475569">или на плате (--board)</text>
+
+    <rect x="270" y="412" width="400" height="76" rx="9" fill="#fff" stroke="#94a3b8"/>
+    <text x="470" y="434" text-anchor="middle" font-weight="600">Компилятор платы (тулчейн SDK)</text>
+    <text x="470" y="452" text-anchor="middle" fill="#475569">build/vo, build/vo_synth, утилиты — программы для ARM:</text>
+    <text x="470" y="468" text-anchor="middle" fill="#475569">на ноутбуке не запускаются, только копируются на плату</text>
+
+    <rect x="270" y="514" width="400" height="150" rx="9" fill="#fffbeb" stroke="#d97706"/>
+    <text x="470" y="536" text-anchor="middle" font-weight="600" fill="#92400e">Файлы</text>
+    <text x="286" y="558" fill="#78350f">vo.cfg — настройки vo на плате</text>
+    <text x="286" y="578" fill="#78350f">desktop/vo_desktop.cfg — настройки стенда</text>
+    <text x="286" y="598" fill="#78350f">desktop/logs/ — итоги (.txt), пути (.csv), переборы (.md)</text>
+    <text x="286" y="618" fill="#78350f">video/ — записи с платы (.mp4)</text>
+    <text x="286" y="638" fill="#78350f">imagenes/ (рабочий стол Windows) — снимки земли</text>
+    <text x="286" y="656" fill="#78350f">docs/ — эти документы</text>
+  </g>
+
+  <!-- ===== Плата ===== -->
+  <rect x="790" y="60" width="250" height="620" rx="12" fill="#f0fdf4" stroke="#16a34a"/>
+  <text x="915" y="84" text-anchor="middle" font-weight="700" fill="#14532d">Плата Luckfox Pico Zero</text>
+  <text x="915" y="102" text-anchor="middle" font-size="12" fill="#166534">/userdata: vo, vo.cfg, synth/</text>
+
+  <g font-size="12" fill="#052e16">
+    <rect x="806" y="118" width="218" height="220" rx="10" fill="#fff" stroke="#16a34a"/>
+    <text x="915" y="140" text-anchor="middle" font-weight="700">vo — одометрия с камеры</text>
+    <text x="820" y="164">камера: 1920×1080, 30 к/с</text>
+    <text x="820" y="184">↓ RGA: кадр → серый (4 мс)</text>
+    <text x="820" y="204">↓ RVE: KLT — точки (20 мс)</text>
+    <text x="820" y="224">↓ процессор: RANSAC, путь,</text>
+    <text x="820" y="240">   новые точки (в фоне)</text>
+    <text x="820" y="264" font-weight="600">→ путь X, Y и курс Ψ</text>
+    <text x="820" y="288" fill="#166534">ключ -s: отладочное видео</text>
+    <text x="820" y="304" fill="#166534">960×540 → H.264 → stdout</text>
+    <text x="820" y="324" fill="#166534">настройки: /userdata/vo.cfg</text>
+
+    <rect x="806" y="364" width="218" height="140" rx="10" fill="#fff" stroke="#16a34a"/>
+    <text x="915" y="386" text-anchor="middle" font-weight="700">vo_synth --listen 9000</text>
+    <text x="820" y="410">тот же трекер, но кадры</text>
+    <text x="820" y="426">не с камеры, а от ноутбука:</text>
+    <text x="820" y="446">кадр → ячейка RVE → KLT</text>
+    <text x="820" y="462">на RVE → ответ: путь,</text>
+    <text x="820" y="478">точки, время (~30 к/с)</text>
+
+    <rect x="806" y="530" width="218" height="134" rx="10" fill="#fff" stroke="#16a34a"/>
+    <text x="915" y="552" text-anchor="middle" font-weight="700">Связь с ноутбуком</text>
+    <text x="820" y="576">USB-сеть: 172.32.0.93</text>
+    <text x="820" y="592" fill="#475569">ssh luckfox-usb, ~230 Мбит/с</text>
+    <text x="820" y="614">Wi-Fi: 192.168.10.141</text>
+    <text x="820" y="630" fill="#475569">ssh luckfox, ~30 Мбит/с</text>
+    <text x="820" y="652" fill="#475569">сервер выбирает USB</text>
+  </g>
+
+  <!-- ===== Стрелки ===== -->
+  <path d="M220,180 L270,140" stroke="#2563eb" stroke-width="2" fill="none" marker-end="url(#ab)" marker-start="url(#ab)"/>
+  <text x="222" y="150" font-size="11" fill="#1d4ed8">HTTP</text>
+  <g stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M365,174 L365,200"/>
+    <path d="M575,200 L575,174"/>
+    <path d="M460,338 L480,338"/>
+  </g>
+  <text x="586" y="190" font-size="11" fill="#475569">MJPEG</text>
+  <path d="M670,128 L806,150" stroke="#c2410c" stroke-width="2" fill="none" marker-end="url(#ao)"/>
+  <text x="694" y="122" font-size="11" fill="#c2410c">ssh/scp: залить,</text>
+  <text x="694" y="135" font-size="11" fill="#c2410c">запустить, стоп</text>
+  <path d="M806,296 L670,236" stroke="#16a34a" stroke-width="2.2" fill="none" marker-end="url(#ag)"/>
+  <text x="696" y="286" font-size="11" fill="#15803d">видео H.264</text>
+  <text x="696" y="299" font-size="11" fill="#15803d">(vo -s)</text>
+  <path d="M670,350 L806,420" stroke="#16a34a" stroke-width="2.2" fill="none" marker-end="url(#ag)" marker-start="url(#ag)"/>
+  <text x="694" y="402" font-size="11" fill="#15803d">TCP 9000:</text>
+  <text x="694" y="415" font-size="11" fill="#15803d">кадры → ← путь</text>
+</svg>

@@ -1,0 +1,35 @@
+# tools/webui — веб-интерфейс (Flask)
+
+Запуск: `./scripts/webui.sh` → http://localhost:8080 (создаёт `.venv` с flask, markdown; там же numpy для анализа).
+Описание для пользователя — `docs/system.md`. Сервер ничего не считает сам: запускает скрипты/программы, читает вывод,
+логи и CSV.
+
+## Устройство
+
+- `app.py` — всё серверное: опрос платы (поток `monitor`, раз в 3 с: ping USB/Wi-Fi, `pidof vo` по ssh; USB в приоритете),
+  **три слота команд** `jobs = {action, stand, sweep}` (`Job.start/stop`, своя группа процессов, `/api/job?kind=`),
+  видео `Stream` (ssh `vo -s` → ffmpeg H.264→MJPEG → `/video.mjpg`, запись в `video/`), разбор/запись cfg
+  (`parse_cfg`/`write_cfg`: разделы `# ---- … ----`, подсказки из комментариев, 0/1 с «1 —» = переключатель).
+- `static/index.html` — вкладки (`#tab-…`); `static/app.js` — вся логика (разделы по вкладкам); `static/style.css`;
+  `static/vendor/chart.umd.min.js` — Chart.js 4.4.1 (локально, без интернета).
+- Ссылки: `#вкладка`, `#docs/имя`, `#sweep/setup|charts|classic`.
+
+## API (кратко)
+
+`/api/status`, `/api/action/<build|build_debug|build_desktop|deploy|send_cfg|run|stop_board>`, `/api/stream/start|stop|info`,
+`/api/cfg` (vo.cfg), `/api/dcfg` (vo_desktop.cfg), `/api/sources`, `/thumb/<kind>/<name>`, `/api/stand/run|stop|live|summary`,
+`/api/sweep/run|stop|progress`, `/api/sweeps`, `/api/sweep/report/<name>`, `/api/explore/run|list|data/<name>|delete`,
+`/api/history`, `/api/history/<name>`, `/api/history/delete`, `/api/docs`, `/api/doc/<name>`, `/docs/img/<file>`.
+
+## Правила и грабли
+
+- **После правки `app.py` сервер надо перезапустить** (иначе страница зовёт несуществующие адреса → «ошибка сервера»);
+  после правки static — Ctrl+F5.
+- Проверять на **отдельном порту**: `WEBUI_PORT=8091 setsid tools/webui/.venv/bin/python tools/webui/app.py &`, потом
+  остановить по PID (не `pkill -f` широким шаблоном — может убить сервер пользователя на 8080). Скриншот страницы —
+  headless Chrome Windows: `chrome.exe --headless=new --screenshot='C:\…\x.png' 'http://localhost:8091/#вкладка'`.
+- Большие правки app.js/app.py — скриптом-патчем в scratchpad (`python3 patch.py`), длинные heredoc блокируются проверкой.
+- Удаление файлов из интерфейса — только по строгому шаблону имени (`^\d{8}_\d{6}_…`, `^explore_\d{8}_\d{6}$`).
+- Графики: эталонная палитра навыка dataviz (последовательная синяя, красный/синий для знака), подписи лог-осей — только
+  степени 10 (`logTick`), иначе русская локаль показывает «10,000» вместо 10.
+- Python-Markdown склеивает список с предыдущим абзацем — `md_fix_lists` вставляет пустую строку.
