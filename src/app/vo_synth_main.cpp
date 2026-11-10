@@ -9,12 +9,14 @@
  *
  * Запуск (на плате, обычно сам через ./scripts/synth_usb.sh или веб-интерфейс):
  *   /userdata/synth/vo_synth [--listen ПОРТ]     — ждать ноутбук (порт по умолчанию 9000), посчитать прогон, выйти
+ *   VO_DEBUG=1 ./vo_synth …                      — проверка воспроизводимости RVE (debug_frame)
  */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <opencv2/core.hpp>
 #include "rk_mpi_sys.h"
@@ -22,6 +24,76 @@
 #include "tracker.h"
 #include "feature_grid.h"
 #include "remote.h"
+#include "rga_prep.h"
+
+/**
+ * @brief Контрольная сумма блока байт (FNV-1a, 32 бита): одинаковые данные — одинаковая сумма.
+ */
+static uint32_t fnv(const unsigned char *p, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+/**
+ * @brief Отладка воспроизводимости (VO_DEBUG=1): что видит RVE и одинаково ли он отвечает.
+ *
+ * Каждый кадр: контрольная сумма кадра в ячейке RVE (то, что принято от ПК). Кадр 1 (опорный — кадр 0 в
+ * ячейке 1 − slot): 10 раз KLT на RVE по одним и тем же точкам (сетка), подсказки A и B по очереди — сумма
+ * ответа и отличие от первого ответа той же подсказки; 5 раз уменьшение RGA ×1/6 — сумма копии. Разные
+ * ответы при одинаковых данных — случайность в железе/памяти (так нашли ошибку кэша 09.11.2026).
+ * @param lk, lk_small экземпляры RVE (полный кадр и копии ×1/6)
+ * @param slot ячейка с только что принятым кадром
+ * @param n    номер кадра (сколько уже обработано)
+ */
+static void debug_frame(RveLk *lk, RveLk *lk_small, int slot, int n)
+{
+    cv::Mat m = rve_lk_slot_mat(lk, slot);
+    fprintf(stderr, "dbg frame %d slot %d sum %08x\n", n, slot, fnv(m.data, m.total()));
+    if (n != 1) return;
+    std::vector<cv::Point2f> pts;
+    for (int y = 40; y < m.rows - 40; y += 40)
+        for (int x = 40; x < m.cols - 40; x += 40) pts.push_back(cv::Point2f((float)x + 0.3f, (float)y + 0.6f));
+    // Подсказки чередуются (A, B, A, B…): если ответ RVE читается раньше, чем он записан, в нём остаётся
+    // часть прошлого (другого!) ответа — суммы одной и той же подсказки начнут различаться.
+    std::vector<cv::Point2f> first[2];              // первый ответ для подсказки A и B — с ним сравниваем
+    std::vector<unsigned char> first_st[2];
+    for (int r = 0; r < 10; r++) {
+        std::vector<cv::Point2f> q;
+        std::vector<unsigned char> st;
+        static int al = getenv("VO_DEBUG_ALIGN") != NULL;     // подсказки, кратные 16 (адрес окна выровнен)
+        cv::Point g = al ? (r % 2 ? cv::Point(-16, 16) : cv::Point(0, 0)) : (r % 2 ? cv::Point(-8, 3) : cv::Point(-11, 0));
+        rve_lk_track(lk, 1 - slot, slot, pts, g, q, st);
+        int found = 0;
+        for (size_t i = 0; i < st.size(); i++) found += st[i];
+        fprintf(stderr, "dbg klt try %d (guess %c): found %d of %zu, result sum %08x\n", r, r % 2 ? 'B' : 'A', found,
+                pts.size(), fnv((const unsigned char *)q.data(), q.size() * sizeof(cv::Point2f)));
+        int ab = r % 2;
+        if (first[ab].empty()) { first[ab] = q; first_st[ab] = st; continue; }
+        // Сколько точек отличается от первого ответа той же подсказки, насколько, и где они в списке.
+        int nd = 0, nst = 0;
+        float dmax = 0;
+        std::string where;
+        for (size_t i = 0; i < q.size(); i++) {
+            float d = (float)cv::norm(q[i] - first[ab][i]);
+            if (st[i] != first_st[ab][i]) nst++;
+            if (d > 1e-4f) {
+                nd++;
+                dmax = std::max(dmax, d);
+                if (nd <= 6) where += cv::format(" #%zu(%.2f)", i, d);
+            }
+        }
+        fprintf(stderr, "dbg   vs first %c: %d points differ (max %.3f px), %d status differ:%s\n",
+                ab ? 'B' : 'A', nd, dmax, nst, where.c_str());
+    }
+    if (!lk_small) return;
+    for (int r = 0; r < 5; r++) {
+        rga_scale_gray(rve_lk_slot_fd(lk, slot), m.cols, m.rows, rve_lk_slot_fd(lk_small, 1), m.cols / 6, m.rows / 6);
+        cv::Mat s = rve_lk_slot_mat(lk_small, 1);
+        fprintf(stderr, "dbg rga try %d: small sum %08x\n", r, fnv(s.data, s.total()));
+    }
+}
 
 /**
  * @brief Режим платы «--listen ПОРТ»: ждать ноутбук, принимать кадры прямо в ячейку RVE, считать
@@ -58,6 +130,7 @@ static int board_serve(int port)
     RveLk *lk = NULL, *lk_small = NULL;
     int n = 0, focal_set = 0;
     double ms_sum = 0, ms_max = 0;
+    int dbg = getenv("VO_DEBUG") != NULL;  // отладка воспроизводимости (debug_frame)
     // «Как камера» (c.realtime): виртуальное время. Кадр k «снят» в момент t_k (из заголовка). Плата обрабатывает
     // кадры по одному: начало = max(съёмка, конец прошлого), длительность = измеренное время трекера + prep_ms
     // (подготовка кадра RGA в vo). Пока плата занята, кадры ждут в очереди (буферы драйвера камеры); если в очереди
@@ -82,6 +155,7 @@ static int board_serve(int port)
         cv::Mat in = rve_lk_slot_mat(lk, slot);
         if (remote_recv(fd, in.data, (size_t)h.w * h.h) < 0) break;
         rve_lk_slot_written(lk, slot);
+        if (dbg) debug_frame(lk, lk_small, slot, n);
         if (h.focal > 0 && !focal_set) { tracker_set_focal(h.focal); focal_set = 1; }
         double arrive = h.t * 1000.0;       // когда кадр «снят», мс
         if (t_first < 0) t_first = arrive;

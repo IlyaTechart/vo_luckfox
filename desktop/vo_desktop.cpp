@@ -267,6 +267,7 @@ int main(int argc0, char **argv0)
     int gui = 1;
     const char *board_host = NULL;  // ПК: трекер — на плате по этому адресу (кадры по сети, scripts/synth_usb.sh)
     int rve_mineig = 100;           // порог «цепкости» RVE (на ПК — передаётся плате при --board)
+    int prefilter = 0;              // >= 3 — сгладить кадр фильтром Гаусса K×K до трекера (против шума камеры)
     int realtime = 0;               // --board: 1 — «как камера» (плата моделирует камеру 30 к/с с пропусками кадров)
     int cam_queue = 4;              // …очередь камеры, кадров
     float prep_ms = 4;              // …время подготовки кадра в vo (RGA), мс
@@ -284,6 +285,7 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--size")) { sp.size = atof(v); i++; }
         else if (!strcmp(a, "--blur")) { sp.blur = atof(v); i++; }
         else if (!strcmp(a, "--blur-k")) { sp.blur_k = atoi(v); i++; }
+        else if (!strcmp(a, "--prefilter")) { prefilter = atoi(v); i++; }
         else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); i++; }   // только для платы (--board)
         else if (!strcmp(a, "--noise")) { sp.noise = atof(v); i++; }
         else if (!strcmp(a, "--shake")) { sp.shake = atof(v); i++; }
@@ -430,7 +432,7 @@ int main(int argc0, char **argv0)
     double last_epsi = 0;                   // ошибка курса за последний шаг, ° (для CSV)
     // Разбор дрейфа: ошибки шагов по группам кадров (их векторная сумма по всем группам = итоговая ошибка).
     enum { G_OK, G_SWITCH, G_PRED, G_LOST, G_RESET, G_N };
-    static const char *grp_name[G_N] = { "OK", "OK + new reference", "PRED (prediction)", "LOST (path stands)",
+    static const char *grp_name[G_N] = { "OK", "OK + new reference", "PRED (coarse/prediction)", "LOST (dead reckoning)",
                                          "LOST + reference reset" };
     cv::Point2d grp_err[G_N];               // сумма ошибок шагов (вектор), px
     double grp_abs[G_N] = { 0 }, grp_psi[G_N] = { 0 };  // сумма модулей ошибок шагов, px; сумма ошибок курса, °
@@ -461,6 +463,10 @@ int main(int argc0, char **argv0)
             synth_render(t, gray);
             t_render_sum += (cv::getTickCount() - tr0) * 1000.0 / cv::getTickFrequency();
         }
+        // Сглаживание против шума: шум сенсора даёт ложные перепады яркости, KLT цепляется за них и
+        // «дрожит» (особенно RVE). Лёгкое размытие убирает шум сильнее, чем полезную текстуру.
+        // При --board кадр сглаживается здесь, до отправки, — так плата видит уже сглаженный кадр.
+        if (prefilter >= 3) cv::GaussianBlur(gray, gray, cv::Size(prefilter | 1, prefilter | 1), 0);
 
         cv::Mat in = gray;          // кадр для трекера
         int slot = -1;              // его ячейка RVE (-1 — ПК, KLT на OpenCV)

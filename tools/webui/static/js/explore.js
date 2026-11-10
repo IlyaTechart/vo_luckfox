@@ -183,6 +183,7 @@ function exSetWhere(w) {
   exWhere = w;
   $$("[data-exwhere]").forEach((x) => x.classList.toggle("on", x.dataset.exwhere === w));
   $("#ex-j-box").classList.toggle("hidden", w === "board");
+  $("#ex-gui-box").classList.toggle("hidden", w !== "board");     // окна — только когда прогоны идут по одному
   $("#ex-where-note").innerHTML = w === "board"
     ? "Кадры рисует ПК, трекер считает <b>плата</b> (RVE) — по одному прогону, как в полёте (на плате один vo_synth, " +
       "запускается заново на каждый прогон). Прогон ≈ длительность полёта + ~4 с. «⚡ Динамические параметры» меняет только " +
@@ -230,7 +231,8 @@ function exTask() {
   }
   return { maps: [...$$("#ex-maps input")].filter((i) => i.checked).map((i) => i.dataset.name),
            budget: +$("#ex-budget").value || 100, max_dur: +$("#ex-maxdur").value || 60,
-           sample_seed: +$("#ex-sseed").value || 1, where: exWhere, fixed, dynamic };
+           sample_seed: +$("#ex-sseed").value || 1, where: exWhere,
+           gui: exWhere === "board" && $("#ex-gui").checked, fixed, dynamic };
 }
 
 $("#ex-run").addEventListener("click", async () => {

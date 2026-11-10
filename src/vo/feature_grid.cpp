@@ -129,7 +129,7 @@ void features_reset(void)
     for (int c = 0; c < GRID_COLS * GRID_ROWS; c++) cooldown[c] = 0;
 }
 
-int features_fill(const cv::Mat &gray, std::vector<cv::Point2f> &pts, const unsigned char *allow)
+int features_fill(const cv::Mat &gray, std::vector<cv::Point2f> &pts, const unsigned char *allow, int all)
 {
     // Во сколько раз копия для поиска меньше кадра (целое): 6 для 1920 → 320, 3 для 1920 → 640.
     int f = (int)(gray.cols / (float)fp.detect_w + 0.5f);
@@ -156,7 +156,7 @@ int features_fill(const cv::Mat &gray, std::vector<cv::Point2f> &pts, const unsi
     std::vector<cv::Point2f> added;
     int sw = gray.cols / f, sh = gray.rows / f;             // размер копии
     int ncells = GRID_COLS * GRID_ROWS;
-    int budget = pts.empty() ? ncells : CELLS_PER_CALL;
+    int budget = pts.empty() || all ? ncells : CELLS_PER_CALL;
     for (int k = 0; k < ncells && budget > 0; k++) {
         {
             int c = (next_cell + k) % ncells;

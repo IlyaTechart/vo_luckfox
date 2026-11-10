@@ -14,6 +14,7 @@
    "max_dur": 150,                            прогон — один круг «восьмёрки», но не дольше, с
    "sample_seed": 1,                          от него зависят случайные значения (одинаковый — те же прогоны)
    "where": "pc" | "board",                   кто считает трекер: ПК (параллельно) или плата по USB (по одному)
+   "gui": true,                               (только плата) показывать окна OpenCV каждого прогона на ПК
    "twin_of": "explore_…",                    (необязательно) это повтор другого исследования — для сравнения ПК и платы
    "fixed":   {"--fov": "60", ...},           постоянные ключи vo_desktop
    "dynamic": {"--blur": {"min": 0, "max": 0.6}, "--feig": {"min": 2e-5, "max": 2e-4, "log": true},
@@ -118,6 +119,8 @@ def run_one(task, map_path, params, seed, max_dur, tmpdir):
         srv = subprocess.Popen(SSH + ["cd %s && ./vo_synth --listen 9000" % BOARD_DIR],
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         cmd += ["--board", BOARD_IP]
+        if task.get("gui"):
+            cmd += ["--nogui", "0"]     # окна OpenCV (кадр с точками, путь) — смотреть прогон; последний ключ побеждает
     pr = subprocess.run(cmd, capture_output=True, text=True)
     out = pr.stdout
     if srv:
@@ -125,7 +128,11 @@ def run_one(task, map_path, params, seed, max_dur, tmpdir):
             berr = srv.communicate(timeout=10)[1]
         except subprocess.TimeoutExpired:          # vo_desktop не дошёл до платы — vo_synth всё ещё ждёт
             subprocess.run(SSH + ["killall -q vo_synth; true"])
-            berr = srv.communicate()[1]
+            try:
+                berr = srv.communicate(timeout=5)[1]
+            except subprocess.TimeoutExpired:      # ssh-сессия иногда не закрывается и без vo_synth — не ждать вечно
+                srv.kill()
+                berr = srv.communicate()[1]
         if "summary" not in out:
             tail = [l for l in (pr.stderr + berr).splitlines() if l.strip()]
             os.remove(csv_path)

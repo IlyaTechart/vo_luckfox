@@ -52,9 +52,11 @@ int features_cell(cv::Point2f p, cv::Size size);
  * @param gray серый кадр
  * @param[in,out] pts точки: имеющиеся остаются, новые добавляются в конец
  * @param allow маска ячеек (GRID_COLS·GRID_ROWS): 0 — ячейку не пополнять; NULL — все ячейки
+ * @param all   1 — обойти все ячейки сразу (как на первом кадре), а не CELLS_PER_CALL за вызов
+ *              (аварийный поиск: точек почти нет, ждать несколько кадров нельзя)
  * @return сколько точек добавлено
  */
-int features_fill(const cv::Mat &gray, std::vector<cv::Point2f> &pts, const unsigned char *allow = NULL);
+int features_fill(const cv::Mat &gray, std::vector<cv::Point2f> &pts, const unsigned char *allow = NULL, int all = 0);
 
 /**
  * @brief Дать ячейке «отдых» (не искать в ней COOLDOWN кадров) — например, если поставленная там

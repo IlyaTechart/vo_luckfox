@@ -62,7 +62,7 @@ static int n_open = 0;                              ///< сколько экзе
  * @brief Выделить блок памяти CMA и обнулить его.
  * @param m      куда записать описание блока
  * @param size   размер, байт
- * @param cached 1 — кэшируемая память (кадры), 0 — некэшируемая (точки, результат)
+ * @param cached 1 — кэшируемая память, кэш сбрасывается явно (кадры, точки, ответ); 0 — «некэшируемая» (пирамида)
  * @return 0 — успех, -1 — ошибка
  */
 static int cma_alloc(CmaMem &m, RK_U32 size, int cached = 0)
@@ -127,8 +127,8 @@ RveLk *rve_lk_open(int w, int h)
 
     // Ячейки — с запасом под NV12 (w×h×1,5): RGA может выдать NV12 вместо Y400 (см. rga_prep.cpp).
     if (cma_alloc(lk->m_slot[0], w * h * 3 / 2, 1) || cma_alloc(lk->m_slot[1], w * h * 3 / 2, 1) ||
-        cma_alloc(lk->m_pts, sizeof(IVE_POINT_S25Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM) ||
-        cma_alloc(lk->m_mv,  sizeof(IVE_MV_S9Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM) ||
+        cma_alloc(lk->m_pts, sizeof(IVE_POINT_S25Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM, 1) ||   // кэш — явно
+        cma_alloc(lk->m_mv,  sizeof(IVE_MV_S9Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM, 1) ||       // (см. rve_lk_track)
         cma_alloc(lk->m_pyr, pyr_size * 2)) {
         rve_lk_close(lk);
         return NULL;
@@ -240,12 +240,31 @@ int rve_lk_track(RveLk *lk, int prev_slot, int cur_slot, const std::vector<cv::P
     if (idx.empty()) return 0;
     lk->ctrl.u16PtsNum = (RK_U16)idx.size();
 
-    // 3. Запуск. true (bInstant) — ждать, пока RVE закончит.
+    // 3. Кэш (найдено 09.11.2026): память «без кэша» от MMZ на деле кэшируется — RVE иногда читал строки
+    //    (по 64 байта = 8 точек) от ПРОШЛОГО вызова, и результат на одних и тех же кадрах каждый раз был
+    //    разным (сдвиг до нескольких пикселей у групп по 8 точек). Поэтому память точек и ответа — кэшируемая,
+    //    и кэш сбрасывается явно, как у кадров: точки — вытолкнуть в память, ответ — убрать из кэша старое.
+    RK_U32 n_bytes_pts = (RK_U32)(idx.size() * sizeof(IVE_POINT_S25Q7_S));
+    RK_U32 n_bytes_mv = (RK_U32)(idx.size() * sizeof(IVE_MV_S9Q7_S));
+    RK_MPI_MMZ_FlushCacheStart(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW);
+    RK_MPI_MMZ_FlushCacheEnd(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW);
+    RK_MPI_MMZ_FlushCacheStart(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_RW);     // ни одной «грязной» строки поверх ответа
+    RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_RW);
+
+    // 4. Запуск и ожидание конца: bInstant = true — «blocks the next operation», а дождаться — RK_MPI_IVE_Query.
     IVE_HANDLE handle;
     int ret = RK_MPI_IVE_LKOpticalFlow(&handle, &win_prev, &win_cur, &lk->i_pts, &lk->i_mv, &lk->ctrl, true);
     if (ret != 0) { fprintf(stderr, "rve_lk: LKOpticalFlow failed 0x%x\n", ret); return -1; }
+    bool done = false;
+    for (int k = 0; !done && k < 1000; k++) {
+        ret = RK_MPI_IVE_Query(handle, &done, true);
+        if (ret != 0) { fprintf(stderr, "rve_lk: IVE_Query failed 0x%x\n", ret); return -1; }
+    }
+    if (!done) { fprintf(stderr, "rve_lk: LKOpticalFlow did not finish\n"); return -1; }
+    RK_MPI_MMZ_FlushCacheStart(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);   // читать ответ из памяти
+    RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);
 
-    // 4. Результат: новое место = старое + сдвиг окон (подсказка) + найденный остаток MV (× 128).
+    // 5. Результат: новое место = старое + сдвиг окон (подсказка) + найденный остаток MV (× 128).
     const IVE_MV_S9Q7_S *mv = (const IVE_MV_S9Q7_S *)lk->m_mv.vir;
     for (int k = 0; k < (int)idx.size(); k++) {
         int i = idx[k];

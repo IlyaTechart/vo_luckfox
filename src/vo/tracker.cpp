@@ -40,6 +40,15 @@
  * Автоподстройка порогов поиска (auto_tune): раз в AT_EVERY кадров по числу согласных точек меняются
  * feig (нижний порог силы угла) и detect_w (ширина копии для поиска) — мало точек: искать смелее,
  * много: вернуться к дешёвым настройкам; новые точки не приживаются — порог в шуме, feig вверх.
+ * Аварийная подстройка (emergency_fill): если на опорном кадре после поиска меньше AT_EMERG точек
+ * (старт над водой, песок), ждать десятки кадров нельзя — сразу feig до нижнего предела, при нужде
+ * detect_w до верхнего, и поиск заново по всем ячейкам в этом же кадре.
+ *
+ * Не терять движение при потере. Плохой кадр, на котором грубая оценка (ниже) получилась, —
+ * это измерение, хоть и грубее: путь идёт по ней (PRED), а не по прогнозу. Когда прогноз
+ * исчерпан (PRED_MAX) и кадр LOST, путь не стоит, а идёт по последней надёжной скорости (и курсу
+ * гироскопа) ещё DR_MAX кадров — «счисление»: самолёт не останавливается, а при сбросе опорного
+ * кадра (BAD_MAX) новый начинается с этого счислимого места, и пройденное за потерю не пропадает.
  *
  * Прогноз — ещё и подсказка для KLT: ищем точки там, где они должны оказаться (M прошлого кадра
  * + скорость × время кадра). KLT остаётся найти только ошибку прогноза.
@@ -92,6 +101,9 @@
 #define AT_FEIG_STEP 0.8f   ///< шаг feig (умножение)
 #define AT_FDW_MUL  2       ///< detect_w не больше заданного × AT_FDW_MUL
 #define AT_UNSEEN   0.5f    ///< больше этой доли новых точек «не прижилась» — порог в шуме, feig выше
+#define AT_EMERG    30      ///< аварийная подстройка: на опорном кадре точек меньше — сразу пороги до предела
+#define AT_EMERG_EVERY 15   ///< …и не чаще раза в столько кадров (полный поиск дорогой)
+#define DR_MAX      60      ///< при потере путь идёт по последней скорости не дольше стольких кадров (2 с), потом стоит
 
 /**
  * @brief Точка опорного кадра.
@@ -127,6 +139,9 @@ static int          have_v = 0;             ///< 1 — скорость посч
 static int          ok_run = 0;             ///< сколько надёжных кадров подряд
 static int          v_trusted = 0;          ///< 1 — скорости можно верить (было ≥ OK_RUN_MIN надёжных кадров подряд):
                                             ///<     только тогда прогноз идёт в путь и в подсказку KLT
+static int          dr_on = 0;             ///< 1 — идёт счисление: кадры LOST, путь по скорости до потери
+static int          dr_run = 0;             ///< сколько кадров уже идёт счисление
+static double       dr_vx, dr_vy, dr_vth;   ///< скорость картинки на момент потери (px/с, рад/с)
 static TrackerParams tp_ = { 1.5f, 50, 0.25f, 0, 1, 1 };    ///< настройки (см. TrackerParams): поворот 1,5°,
                                                         ///<     50 точек, ¼ ширины, поиск в фоне, автоподстройка
 static double       focal = 0;              ///< фокусное расстояние камеры, пикселей кадра алгоритма (0 — неизвестно)
@@ -321,8 +336,9 @@ static void new_ref(const cv::Mat &gray, int slot, double t, const std::vector<R
  * @brief Добавить точки на опорном кадре в ячейках, где их не хватает и которые ещё видны.
  * @param size размер кадра
  * @param b    отступ от края
+ * @param all  1 — сразу все ячейки (аварийный поиск), 0 — как обычно, несколько ячеек за кадр
  */
-static void fill_ref(cv::Size size, float b)
+static void fill_ref(cv::Size size, float b, int all = 0)
 {
     // Ячейка опорного кадра «видна», если её центр по оценке движения попадает в текущий кадр.
     unsigned char allow[GRID_COLS * GRID_ROWS];
@@ -333,7 +349,7 @@ static void fill_ref(cv::Size size, float b)
     }
     std::vector<cv::Point2f> p(rp.size());
     for (size_t i = 0; i < rp.size(); i++) p[i] = rp[i].p;
-    st.added += features_fill(ref, p, allow);
+    st.added += features_fill(ref, p, allow, all);
     for (size_t i = rp.size(); i < p.size(); i++) {
         RefPoint r;
         r.p = p[i];
@@ -681,6 +697,45 @@ static void auto_tune(int w)
     at_frames = at_inl_sum = at_ok = at_added = at_unseen = 0;
 }
 
+static int at_emerg_wait = 0;    ///< кадров до следующей возможной аварийной подстройки
+
+/**
+ * @brief Аварийная автоподстройка: на опорном кадре точек меньше AT_EMERG — сразу искать «до упора».
+ *
+ * Обычная автоподстройка двигает feig на 20 % раз в AT_EVERY кадров: от заданного до нижнего предела —
+ * десятки кадров. На старте над водой или песком это полсекунды-секунда без точек (LOST), а после
+ * BAD_MAX плохих кадров опорный сбрасывается и путь за это время теряется. Здесь — в том же кадре:
+ * feig сразу до нижнего предела, и поиск заново по всем ячейкам (отдых ячеек сброшен); точек всё ещё
+ * мало — detect_w до верхнего предела и ещё раз. Потом обычная автоподстройка вернёт пороги назад,
+ * когда точек станет много. Вызывать, только когда фоновый поиск не идёт.
+ * @param size размер кадра
+ * @param b    отступ от края
+ */
+static void emergency_fill(cv::Size size, float b)
+{
+    if (at_emerg_wait > 0) at_emerg_wait--;
+    if (!tp_.auto_tune || (int)rp.size() >= AT_EMERG || at_emerg_wait > 0) return;
+    FeatureParams *fp = features_params();
+    if (at_feig0 == 0) { at_feig0 = fp->min_eig; at_fdw0 = fp->detect_w; }
+    float feig_min = at_feig0 / AT_FEIG_DIV;
+    int f_min = std::max(1, (int)(size.width / (float)(at_fdw0 * AT_FDW_MUL) + 0.5f));
+    int fdw_max = size.width / f_min;
+    if (fp->min_eig <= feig_min * 1.001f && fp->detect_w >= fdw_max) return;     // и так «до упора»
+    at_emerg_wait = AT_EMERG_EVERY;
+    if (fp->min_eig > feig_min * 1.001f) {
+        fp->min_eig = feig_min;
+        features_reset();                   // ячейки, где углов «не было», проверить снова — порог другой
+        fill_ref(size, b, 1);
+    }
+    if ((int)rp.size() < AT_EMERG && fp->detect_w < fdw_max) {
+        fp->detect_w = fdw_max;             // мелкие детали: копия для поиска крупнее
+        features_reset();
+        fill_ref(size, b, 1);
+    }
+    st.tune = "emergency";
+    at_frames = at_inl_sum = at_ok = at_added = at_unseen = 0;     // обычная подстройка — с чистого счёта
+}
+
 void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *imu)
 {
     float k = gray.cols / (float)BASE_W;            // 1 для 320×180, 6 для 1920×1080
@@ -714,6 +769,7 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
         new_ref(gray, slot, t, std::vector<RefPoint>());
         int64 t1 = cv::getTickCount();
         fill_ref(gray.size(), b);
+        emergency_fill(gray.size(), b);     // бедная сцена с первого кадра — пороги сразу вниз
         st.ms_fill = ms_since(t1);
         st.points = (int)rp.size();
         return;
@@ -728,6 +784,14 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
         step.dx = (float)(st.vx * st.dt);
         step.dy = (float)(st.vy * st.dt);
         step.theta = (float)(st.vth * st.dt);
+        g = compose(m_rc, step);
+    }
+    // Идёт счисление (потеря) — точки ищем там, куда их унесла бы скорость до потери.
+    if (dr_on && dr_run < DR_MAX && st.dt > 0 && st.dt < DT_MAX) {
+        Motion step = {};
+        step.dx = (float)(dr_vx * st.dt);
+        step.dy = (float)(dr_vy * st.dt);
+        step.theta = (float)(dr_vth * st.dt);
         g = compose(m_rc, step);
     }
     // С гироскопом поворот известен точнее, чем по скорости: курс от опорного кадра — по IMU
@@ -795,6 +859,7 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
         update_velocity(t);
         st.mode = TM_OK;
         bad_run = 0;
+        dr_on = 0;                  // измерили — счисление больше не нужно
         // Запас прогноза восстанавливается только после серии надёжных кадров.
         if (++ok_run >= OK_RUN_MIN) {
             v_trusted = 1;
@@ -804,7 +869,14 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     } else {
         bad_run++;
         ok_run = 0;
-        if (v_trusted && st.pred_run < PRED_MAX && st.dt > 0 && st.dt < DT_MAX) {
+        if (st.coarse == 1) {
+            // Точный KLT не справился, но грубая оценка по маленьким копиям получилась — это всё же
+            // измерение (точность ~пиксель копии), лучше прогноза: путь по ней. Запас прогноза не тратим.
+            m_rc = g;
+            pose_from_ref(m_rc);
+            st.mode = TM_PRED;
+            st.frames_pred++;
+        } else if (v_trusted && st.pred_run < PRED_MAX && st.dt > 0 && st.dt < DT_MAX) {
             // Не измерено: путь по прогнозу «та же скорость». Опорный кадр не трогаем —
             // следующий хороший кадр даст всё движение от опорного сразу.
             m_rc = g;
@@ -813,13 +885,28 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
             st.pred_run++;
             st.frames_pred++;
         } else {
-            // Верить нечему: путь стоит, скорость забываем. Опорный пока держим — вдруг
-            // смаз пройдёт и точки найдутся снова.
+            // Измерить нечем и прогноз исчерпан. Скорость до потери запоминаем для счисления
+            // (если ей верили), сама скорость забывается. Опорный пока держим — вдруг смаз пройдёт
+            // и точки найдутся снова (тогда путь сразу встанет на измеренное место).
             st.mode = TM_LOST;
+            if (v_trusted && !dr_on) {
+                dr_on = 1;
+                dr_run = 0;
+                dr_vx = st.vx; dr_vy = st.vy; dr_vth = st.vth;
+            }
             forget_velocity();
             st.frames_lost++;
-            // С гироскопом курс не «застывает»: самолёт продолжает разворот, и это известно.
-            if (imu_on) st.psi = ref_psi + (imu_cur.yaw - imu_ref.yaw);
+            if (dr_on && dr_run < DR_MAX && st.dt > 0 && st.dt < DT_MAX) {
+                // Счисление: самолёт не останавливается — путь идёт по скорости до потери (курс — по
+                // гироскопу, если есть). Не дольше DR_MAX кадров: дальше скорость уже не та, путь стоит.
+                m_rc = g;
+                if (imu_on) m_rc.theta = (float)-(imu_cur.yaw - imu_ref.yaw);
+                pose_from_ref(m_rc);
+                dr_run++;
+            } else if (imu_on) {
+                // С гироскопом курс не «застывает»: самолёт продолжает разворот, и это известно.
+                st.psi = ref_psi + (imu_cur.yaw - imu_ref.yaw);
+            }
         }
     }
 
@@ -895,8 +982,9 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
             st.ref_why = why;
         }
     } else if (bad_run >= BAD_MAX) {
-        // Слишком долго не удаётся сравнить с опорным — начинаем заново с этого кадра.
-        // Движение за время потери теряется (путь стоял).
+        // Слишком долго не удаётся сравнить с опорным — начинаем заново с этого кадра. Путь новый
+        // опорный начинает с текущего места: при счислении — с места по скорости (движение за потерю
+        // сохраняется приближённо), без него — с места, где путь стоял.
         new_ref(gray, slot, t, std::vector<RefPoint>());
         st.ref_why = "lost";
         bad_run = 0;
@@ -909,6 +997,7 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
         return;
     int64 t1 = cv::getTickCount();
     fill_ref(gray.size(), b);
+    emergency_fill(gray.size(), b);         // точек всё равно почти нет — пороги сразу вниз, искать снова
     st.ms_fill += ms_since(t1);
 }
 
