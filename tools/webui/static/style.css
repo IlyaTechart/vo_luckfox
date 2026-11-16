@@ -175,3 +175,19 @@ select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid 
 .ex-row .ex-val input.mn, .ex-row .ex-val input.mx { width: 90px; flex: none; }
 .ex-row .ex-val input[type=checkbox] { width: auto; flex: none; margin: 0; }
 .ex-row .ex-val label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--muted); }
+
+/* Вкладка «Плата»: живые показания контроллера — авиагоризонт слева, плитки справа */
+.mav-live { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+#mv-horizon { border-radius: 50%; background: var(--line); max-width: 100%; }
+@media (max-width: 700px) { .mav-live { grid-template-columns: 1fr; } }
+/* Поля исследования полёта: компактная сетка с подписями над значениями. */
+.rs-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+.rs-fields label { display:flex; flex-direction:column; gap:5px; }
+.rs-fields input[type=checkbox] { align-self:flex-start; }
+#tab-research fieldset { border:1px solid #bac6d4; border-radius:8px; padding:16px; min-width:0; }
+#rs-result a { font-size:14px; margin-left:16px; }
+#rs-image { display:block; width:100%; height:auto; background:#101214; border-radius:8px; }
+.rs-playback { align-items:center; }
+.rs-playback label { display:flex; align-items:center; gap:6px; }
+.rs-playback select { min-width:76px; margin-top:0; }
+#rs-phase-detail { white-space:pre-wrap; }

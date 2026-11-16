@@ -28,6 +28,7 @@ struct __attribute__((packed)) WireState {
     float    ms_klt, ms_ransac, ms_fill, ms_fill_bg, ms_coarse, ms_total, feig;
     int32_t  dropped;               ///< 1 — кадр пропущен (режим «как камера»), остальные поля не заполнены
     float    latency_ms;            ///< от съёмки кадра до начала обработки, мс
+    float    noise;                 ///< шум кадра σ (анализатор условий), -1 — ещё нет
     char     ref_why[12];           ///< причина последней смены опорного кадра
     char     tune[16];              ///< последнее действие автоподстройки
 };
@@ -121,7 +122,7 @@ int remote_send_result(int fd, const TrackerState &s, float ms_total, const std:
     w.g_dx = s.guess.dx; w.g_dy = s.guess.dy; w.g_theta = s.guess.theta;
     w.X = s.X; w.Y = s.Y; w.psi = s.psi; w.vx = s.vx; w.vy = s.vy; w.vth = s.vth; w.dt = s.dt;
     w.ms_klt = s.ms_klt; w.ms_ransac = s.ms_ransac; w.ms_fill = s.ms_fill; w.ms_fill_bg = s.ms_fill_bg;
-    w.ms_coarse = s.ms_coarse; w.ms_total = ms_total; w.feig = s.feig;
+    w.ms_coarse = s.ms_coarse; w.ms_total = ms_total; w.feig = s.feig; w.noise = s.noise;
     snprintf(w.ref_why, sizeof(w.ref_why), "%s", s.ref_why ? s.ref_why : "-");
     snprintf(w.tune, sizeof(w.tune), "%s", s.tune ? s.tune : "-");
 
@@ -157,7 +158,7 @@ int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<Tra
     s.guess.dx = w.g_dx; s.guess.dy = w.g_dy; s.guess.theta = w.g_theta;
     s.X = w.X; s.Y = w.Y; s.psi = w.psi; s.vx = w.vx; s.vy = w.vy; s.vth = w.vth; s.dt = w.dt;
     s.ms_klt = w.ms_klt; s.ms_ransac = w.ms_ransac; s.ms_fill = w.ms_fill; s.ms_fill_bg = w.ms_fill_bg;
-    s.ms_coarse = w.ms_coarse; s.feig = w.feig;
+    s.ms_coarse = w.ms_coarse; s.feig = w.feig; s.noise = w.noise;
     memcpy(why, w.ref_why, sizeof(why)); why[sizeof(why) - 1] = 0;
     memcpy(tune, w.tune, sizeof(tune)); tune[sizeof(tune) - 1] = 0;
     s.ref_why = why;
@@ -167,6 +168,7 @@ int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<Tra
     for (uint32_t i = 0; i < w.n_pts; i++) {
         WirePoint p;
         if (remote_recv(fd, &p, sizeof(p)) < 0) return -1;
+        pts[i].id = 0;                      // номер точки по сети не передаётся (рисованию не нужен)
         pts[i].q = cv::Point2f(p.x, p.y);
         pts[i].found = p.found;
         pts[i].inl = p.inl;

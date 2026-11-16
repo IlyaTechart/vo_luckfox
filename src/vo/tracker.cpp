@@ -75,6 +75,7 @@
 #include <opencv2/video.hpp>
 #include "tracker.h"
 #include "feature_grid.h"
+#include "conditions.h"
 #include "rve_lk.h"
 #include "rga_prep.h"
 
@@ -109,6 +110,7 @@
  * @brief Точка опорного кадра.
  */
 struct RefPoint {
+    int         id;                 ///< постоянный номер точки (растёт с каждой новой; для журнала points.bin)
     cv::Point2f p;                  ///< где точка на опорном кадре (не меняется)
     cv::Point2f q;                  ///< где она на текущем кадре (найдена или по оценке движения)
     int         miss;               ///< промахов подряд (не найдена или несогласна)
@@ -125,6 +127,7 @@ static cv::Mat      ref_small_cpu;          ///< маленькая копия �
 static cv::Mat      ref;                    ///< опорный кадр (ссылка на ячейку RVE или копия)
 static int          ref_slot = -1;          ///< ячейка RVE с опорным кадром (-1 — нет)
 static std::vector<RefPoint> rp;            ///< точки опорного кадра
+static int          next_pt_id = 0;         ///< номер для следующей новой точки (RefPoint.id)
 static int          ref_n_max = 0;          ///< больше всего СОГЛАСНЫХ точек, какое было у этого опорного кадра
                                             ///<     (новые, ещё не найденные точки не считаются)
 static int          ref_cells_max = 0;      ///< больше всего покрытых ячеек у этого опорного кадра
@@ -142,7 +145,7 @@ static int          v_trusted = 0;          ///< 1 — скорости можн
 static int          dr_on = 0;             ///< 1 — идёт счисление: кадры LOST, путь по скорости до потери
 static int          dr_run = 0;             ///< сколько кадров уже идёт счисление
 static double       dr_vx, dr_vy, dr_vth;   ///< скорость картинки на момент потери (px/с, рад/с)
-static TrackerParams tp_ = { 1.5f, 50, 0.25f, 0, 1, 1 };    ///< настройки (см. TrackerParams): поворот 1,5°,
+static TrackerParams tp_ = { 1.5f, 50, 0.25f, 0, 1, 1, 0 };    ///< настройки (см. TrackerParams): поворот 1,5°,
                                                         ///<     50 точек, ¼ ширины, поиск в фоне, автоподстройка
 static double       focal = 0;              ///< фокусное расстояние камеры, пикселей кадра алгоритма (0 — неизвестно)
 static cv::Point2f  ctr;                    ///< центр кадра (вокруг него поворот; главная точка камеры)
@@ -251,7 +254,10 @@ static cv::Point shift_guess(const Motion &g, float div)
  */
 static void pose_from_ref(const Motion &m)
 {
-    st.psi = ref_psi - m.theta;
+    // Курс: по картинке (курс опорного − поворот картинки) или, если включено heading_imu и есть IMU, — по
+    // гироскопу / полётному контроллеру: его курс не накапливает ошибку от смены к смене опорного кадра.
+    // Смещение по-прежнему меряет камера, а поворачивается оно на этот курс.
+    st.psi = tp_.heading_imu && imu_on ? ref_psi + (imu_cur.yaw - imu_ref.yaw) : ref_psi - m.theta;
     double cs = cos(st.psi), sn = sin(st.psi);
     st.X = ref_X - (cs * m.dx - sn * m.dy);
     st.Y = ref_Y - (sn * m.dx + cs * m.dy);
@@ -352,6 +358,7 @@ static void fill_ref(cv::Size size, float b, int all = 0)
     st.added += features_fill(ref, p, allow, all);
     for (size_t i = rp.size(); i < p.size(); i++) {
         RefPoint r;
+        r.id = ++next_pt_id;
         r.p = p[i];
         r.q = predict(m_rc, p[i]);          // где новая точка сейчас — по оценке движения
         r.miss = 0;
@@ -464,6 +471,7 @@ static void fill_finish(void)
     if (fill_gen == st.refs) {
         for (size_t i = fill_old; i < fill_pts.size(); i++) {
             RefPoint r;
+            r.id = ++next_pt_id;
             r.p = fill_pts[i];
             r.q = predict(m_rc, fill_pts[i]);   // где новая точка сейчас — по оценке движения
             r.miss = 0;
@@ -756,6 +764,7 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     st.imu = imu_on;
 
     if (!st.tune) st.tune = "-";
+    st.noise = cond_state()->noise;                 // -1, пока анализатор ещё ничего не измерил
     st.points = (int)rp.size();
     st.tracked = 0;
     st.ok = 0;
@@ -815,6 +824,8 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     st.guess = g;
     std::vector<cv::Point2f> q;
     std::vector<unsigned char> status;
+    // Анализатор условий считает в своём потоке, пока этот ждёт RVE (кадр до cond_finish не меняется).
+    cond_start(gray);
     int64 t0 = cv::getTickCount();
     klt(gray, slot, center, g, q, status);
     st.ms_klt = ms_since(t0);
@@ -947,6 +958,8 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     // Точки, которые фоновый поток нашёл за время KLT (задание отдано в конце прошлого кадра).
     int64 tw = cv::getTickCount();
     fill_finish();
+    cond_finish();                                  // оценка условий — всегда здесь (повторяемость)
+    st.noise = cond_state()->noise;
     st.ms_fill = ms_since(tw);
     for (size_t i = 0; i < rest_cells.size(); i++)     // фоновый поиск закончен — feature_grid снова наш
         features_rest(rest_cells[i]);
@@ -1020,6 +1033,7 @@ void tracker_get_snapshot(TrackerState &s, std::vector<TrackerDrawPoint> &pts)
     s = snap_st;
     pts.resize(snap_rp.size());
     for (size_t i = 0; i < snap_rp.size(); i++) {
+        pts[i].id = snap_rp[i].id;
         pts[i].q = snap_rp[i].q;
         pts[i].found = snap_rp[i].found;
         pts[i].inl = snap_rp[i].inl;
@@ -1034,6 +1048,7 @@ void tracker_set_snapshot(const TrackerState &s, const std::vector<TrackerDrawPo
     snap_st = s;
     snap_rp.resize(pts.size());
     for (size_t i = 0; i < pts.size(); i++) {
+        snap_rp[i].id = pts[i].id;
         snap_rp[i].q = pts[i].q;
         snap_rp[i].found = pts[i].found;
         snap_rp[i].inl = pts[i].inl;
@@ -1094,6 +1109,7 @@ void tracker_text(Overlay &ov, int first)
              st.refs, st.ref_age, st.ref_why ? st.ref_why : "-", st.ms_klt, st.ms_ransac, st.ms_fill, st.ms_fill_bg,
              st.added);
     ov_text(ov, first + 3, text, OV_WHITE);
-    snprintf(text, sizeof(text), "points search: feig %.2g  fdw %d  (auto: %s)", st.feig, st.fdw, st.tune);
+    snprintf(text, sizeof(text), "points search: feig %.2g  fdw %d  (auto: %s) | noise %.1f",
+             st.feig, st.fdw, st.tune, st.noise);
     ov_text(ov, first + 4, text, OV_WHITE);
 }

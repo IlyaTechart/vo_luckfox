@@ -308,6 +308,7 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--rve-guess")) tracker_params()->shift_only_guess = onoff(argv, argc, i);
         else if (!strcmp(a, "--fill-async")) tracker_params()->fill_async = onoff(argv, argc, i);
         else if (!strcmp(a, "--auto-tune")) tracker_params()->auto_tune = onoff(argv, argc, i);
+        else if (!strcmp(a, "--heading-imu")) tracker_params()->heading_imu = onoff(argv, argc, i);
         else if (!strcmp(a, "--fdw")) { features_params()->detect_w = atoi(v); i++; }
         else if (!strcmp(a, "--fq")) { features_params()->quality = (float)atof(v); i++; }
         else if (!strcmp(a, "--fcq")) { features_params()->cell_quality = (float)atof(v); i++; }
@@ -383,7 +384,7 @@ int main(int argc0, char **argv0)
         if (!csv) { perror(csv_path); return 1; }
         fprintf(csv, "frame,t,true_x,true_y,true_psi_deg,vo_x,vo_y,vo_psi_deg,err_px,mode,points,tracked,inliers,refs,"
                      "true_roll_deg,true_pitch_deg,step_err_x,step_err_y,step_err_psi_deg,true_speed_px,cells,rms,"
-                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms\n");
+                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms,noise\n");
     }
 
     tracker_use_rve(NULL, NULL);    // KLT — OpenCV, без железа платы
@@ -447,6 +448,8 @@ int main(int argc0, char **argv0)
     // Время трекера (без рисования кадра пролёта): всего, наибольшее и по частям, мс.
     double t_trk_sum = 0, t_trk_max = 0, t_klt_sum = 0, t_fill_sum = 0, t_bg_sum = 0, t_coarse_sum = 0;
     double t_render_sum = 0;        // время рисования кадров пролёта, мс (в итоге — среднее)
+    double noise_sum = 0;           // сумма оценок шума анализатора условий (для среднего в итоге)
+    int    noise_n = 0;
     cv::Mat gray, frame;
     static const char *mode_name[] = { "OK", "PRED", "LOST" };
 
@@ -515,6 +518,7 @@ int main(int argc0, char **argv0)
         t_fill_sum += tsn->ms_fill;
         t_bg_sum += tsn->ms_fill_bg;
         t_coarse_sum += tsn->ms_coarse;
+        if (tsn->noise >= 0) { noise_sum += tsn->noise; noise_n++; }
         const TrackerState *ts = tsn;
         est_path.push_back(cv::Point2d(ts->X, ts->Y));
 
@@ -598,14 +602,14 @@ int main(int argc0, char **argv0)
                 spd = hypot(truth_path[k2].x - truth_path[k2 - 1].x, truth_path[k2].y - truth_path[k2 - 1].y);
             }
             fprintf(csv, "%d,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%d,%.3f,"
-                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d,%d,%.1f\n", i, t, pp.x, pp.y,
+                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d,%d,%.1f,%.2f\n", i, t, pp.x, pp.y,
                     pp.psi * 180 / M_PI, ts->X, ts->Y, ts->psi * 180 / M_PI, err, mode_name[ts->mode],
                     ts->points, ts->tracked, ts->m.inliers, ts->refs, pp.roll * 180 / M_PI, pp.pitch * 180 / M_PI,
                     sx, sy, last_epsi, spd, ts->cells, ts->m.rms, ts->ref_age,
                     ts->ref_age == 0 && ts->ref_why ? ts->ref_why : "-",
                     ts->coarse == 1 ? "ok" : ts->coarse == 2 ? "fail" : "-",
                     ts->guess.dx, ts->guess.dy, ts->guess.theta * 180 / M_PI, ts->m.dx, ts->m.dy, ts->m.theta * 180 / M_PI, ts->imu,
-                    ts->feig, ts->fdw, frame_dropped, frame_lat);
+                    ts->feig, ts->fdw, frame_dropped, frame_lat, ts->noise);
             if (i % 10 == 0) fflush(csv);   // CSV читают на ходу (веб-интерфейс рисует путь) — не копить долго
         }
 
@@ -647,6 +651,9 @@ int main(int argc0, char **argv0)
         say("tracker time per frame: %.1f ms avg, %.1f ms max (klt %.1f, coarse %.1f, fill %.1f, fill in background %.1f); "
             "rendering the synthetic frame %.1f ms\n", t_trk_sum / n, t_trk_max, t_klt_sum / n, t_coarse_sum / n,
             t_fill_sum / n, t_bg_sum / n, t_render_sum / n);
+    if (noise_n > 0)
+        say("noise estimate (conditions analyzer, MAD): %.2f avg, %.2f last%s\n", noise_sum / noise_n, ts->noise,
+            is_video ? "" : cv::format(" (synthetic noise is %.2f)", sp.noise).c_str());
     if (bfd >= 0 && n > 0)
         say("board round trip per frame (send frame + track + reply): %.1f ms avg -> %.1f frames/s\n",
             rtt_sum / n, 1000.0 * n / std::max(rtt_sum, 1.0));

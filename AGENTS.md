@@ -29,12 +29,12 @@
 src/app/vo_main.cpp   программа vo на плате: главный цикл, vo.cfg, отладочное видео   (см. src/vo, src/hw CLAUDE.md)
 src/app/vo_synth_main.cpp  vo_synth на плате: только --listen 9000 (кадры с ПК-стенда, настройки тоже с ПК)
 src/hw/               железо: camera (V4L2), rga_prep (RGA), rve_lk (RVE/KLT), h264enc (кодер) — src/hw/CLAUDE.md
-src/vo/               алгоритм: feature_grid, motion (RANSAC), tracker — src/vo/CLAUDE.md
+src/vo/               алгоритм: feature_grid, motion (RANSAC), tracker, conditions (анализатор: шум) — src/vo/CLAUDE.md
 src/debug/overlay     пометки на кадре (NV12)
 desktop/              ПК-стенд vo_desktop (синтетика, видео, --board), sweep.py, explore.py — desktop/CLAUDE.md
 tools/webui/          веб-интерфейс (Flask): ./scripts/webui.sh → http://localhost:8080 — tools/webui/CLAUDE.md
-tools/*.cpp|py        утилиты: cam2h264, rve_pyr_test, fill_bench, tcp_bench/tcp_send
-scripts/              build, deploy, run, stream, send_cfg, stop, clean, synth_usb, webui
+tools/*.cpp|py        утилиты: mav_test (MAVLink с контроллера), track_compare.py (трекер vo ↔ GPS из .bin контроллера → HTML), cam2h264, rve_pyr_test, fill_bench, tcp_bench/tcp_send
+scripts/              build, deploy, run, stream, send_cfg, stop, clean, synth_usb, webui, flight (+ board/: запись полёта на плате)
 vo.cfg                настройки vo на плате (→ /userdata/vo.cfg);  desktop/vo_desktop.cfg — настройки стенда
 third_party/          opencv-mobile 4.13 (static): core imgproc features2d video highgui photo, **нет calib3d**
 ```
@@ -45,6 +45,7 @@ third_party/          opencv-mobile 4.13 (static): core imgproc features2d video
 |---|---|
 | `docs/findings.md` | **перед** выбором настроек, переборов, следующих шагов: действующие выводы экспериментов |
 | `docs/journal.md` | история этапов: что делали, замеры, грабли по датам (большой — искать по слову) |
+| `docs/flight.md` | **полёт**: автономная запись на плате (`vo -rec`, автозапуск, светодиод), памятка, `scripts/flight.sh` |
 | `docs/board.md` | плата, UART, Wi-Fi, камера VEYE (выдержка, ч/б), SDK и прошивка, связанный проект, литература |
 | `docs/algorithm.md` | точное описание алгоритма vo (обновлять при изменениях обработки) |
 | `docs/vo_simple.md`, `docs/system.md` | для пользователя: алгоритм простыми словами; как устроена система и веб-интерфейс |
@@ -59,6 +60,7 @@ BUILD_TYPE=Release ./scripts/build.sh   # сборка для платы (vo, vo
 ./desktop/build.sh                      # ПК-стенд;  ./desktop/build/vo_desktop [файл.cfg|снимок] [ключи]
 ./scripts/synth_usb.sh [снимок|cfg] [ключи]   # стенд, но трекер — на плате по USB (~30 кадров/с)
 ./scripts/webui.sh                      # веб-интерфейс http://localhost:8080 (после правки app.py — перезапустить)
+./scripts/flight.sh install|on|off|status|list|get N   # запись полёта на плате (docs/flight.md)
 ```
 
 ## Плата: доступ

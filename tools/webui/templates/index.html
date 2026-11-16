@@ -17,11 +17,13 @@
     <button data-tab="stand">Стенд</button>
     <button data-tab="sweep">Переборы</button>
     <button data-tab="hist">История</button>
+    <button data-tab="flight">Полёт</button>
+    <button data-tab="research">Исследование полёта</button>
     <button data-tab="docs">Документация</button>
   </nav>
   <div class="chips">
-    <span class="chip" id="chip-usb">USB</span>
-    <span class="chip" id="chip-wifi">Wi-Fi</span>
+    <span class="chip" id="chip-usb">USB 172.32.0.93</span>
+    <span class="chip" id="chip-wifi">Wi-Fi 192.168.10.141</span>
     <span class="chip" id="chip-vo">vo</span>
   </div>
 </header>
@@ -32,6 +34,8 @@
   {% include "tabs/stand.html" %}
   {% include "tabs/sweep.html" %}
   {% include "tabs/hist.html" %}
+  {% include "tabs/flight.html" %}
+  {% include "tabs/research.html" %}
   {% include "tabs/docs.html" %}
 </main>
 
@@ -45,6 +49,8 @@
 <script src="/static/js/charts.js"></script>
 <script src="/static/js/sweep.js"></script>
 <script src="/static/js/history.js"></script>
+<script src="/static/js/flight.js"></script>
+<script src="/static/js/research.js"></script>
 <script src="/static/js/docs.js"></script>
 <script src="/static/js/main.js"></script>
 </body>

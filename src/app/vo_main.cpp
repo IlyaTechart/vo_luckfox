@@ -31,6 +31,22 @@
  *
  * С ключом `-s` в stdout идёт только видео, а все сообщения программы — в stderr.
  * Остановка: Ctrl+C (или закрыть окно ffplay).
+ *
+ * Запись полёта: `./vo -rec ПАПКА` (без -s, -small, -cpu) — в папку пишутся
+ *  - `video.h264` — СЫРОЕ видео камеры (серый кадр алгоритма 1920×1080 без пометок, H.264 аппаратным кодером,
+ *    -rec-kbps, по умолчанию 4000 кбит/с): потом его можно сколько угодно раз прогонять на стенде (vo_desktop);
+ *  - `frames.csv` — по строке на кадр: время кадра, режим, путь, точки, шум, попал ли кадр в видео;
+ *  - `points.bin` — снимок трекера на каждый кадр (точки, состояние, метры, контроллер; snaplog.h): по нему
+ *    ПК (`flight_render`) собирает отладочное видео «как в вебе» из сырого видео;
+ *  - `track.csv` — **трекер в метрах**, 10 строк/с: смещение от точки включения по X (вправо по кадру) и Y
+ *    (к верхнему краю кадра), пройденный путь, высота. Метры = приращение пути vo в пикселях × H / f, где
+ *    H — высота от контроллера (+ -track-h0) или -track-alt, f — фокусное в пикселях из угла обзора -cam-hfov.
+ * Оба файла раз в секунду принудительно сбрасываются на диск (fsync): при выключении питания теряется не
+ * больше ~1 с. «Голый» H.264 (не MP4) не портится от обрыва. Запускает обычно scripts/board/flight_run.sh.
+ *
+ * Полётный контроллер: `-mav /dev/ttyS0 -mav-baud 115200` — приём MAVLink (mavlink_rx.cpp): крен, тангаж, курс,
+ * высота, GPS. При записи полёта — `mav.csv` (все сообщения) и углы/высота в каждой строке frames.csv. Пока только
+ * записываются (трекеру не передаются). Порт не открылся — vo работает дальше без контроллера.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +56,8 @@
 #include <time.h>
 #include <pthread.h>
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <string>
 #include <vector>
 #include <opencv2/core.hpp>
@@ -49,9 +67,11 @@
 #include "h264enc.h"
 #include "overlay.h"
 #include "tracker.h"
+#include "snaplog.h"
 #include "rga_prep.h"
 #include "rve_lk.h"
 #include "feature_grid.h"
+#include "mavlink_rx.h"
 
 #define SMALL_W  320    ///< ширина кадра алгоритма с ключом -small (1920 / 6)
 #define SMALL_H  180    ///< высота кадра алгоритма с ключом -small (1080 / 6)
@@ -63,6 +83,96 @@
 static volatile int running = 1;    ///< 1 — работаем, 0 — пора выходить
 static FILE        *stream_out = NULL;  ///< настоящий stdout — сюда идёт видео (ключ -s)
 static int          dbg_kbps = 8000;    ///< битрейт отладочного видео, кбит/с (ключ -dbg-kbps)
+static std::string  rec_dir;            ///< папка записи полёта (ключ -rec), пусто — не писать
+static int          rec_kbps = 4000;    ///< битрейт записи полёта, кбит/с (ключ -rec-kbps)
+static int          rec_points = 1;     ///< 1 — писать points.bin (снимки трекера для отладочного видео; ключ -rec-points)
+static FILE        *rec_csv = NULL;     ///< покадровый журнал полёта (frames.csv)
+static int          rec_uv_ready[2] = { 0, 0 };  ///< 1 — в буфере кодера цвет уже нейтральный (UV = 128)
+static std::string  mav_dev;            ///< порт полётного контроллера (ключ -mav), пусто — без контроллера
+static int          mav_baud = 115200;  ///< его скорость, бод (ключ -mav-baud)
+static int          mav_yaw = 0;        ///< 1 — курс контроллера в трекер как гироскоп: подсказка KLT, курс при LOST (ключ -mav-yaw)
+static int          mav_yaw_sign = 1;   ///< знак курса контроллера относительно курса vo (ключ -mav-yaw-sign, ±1)
+static int          mav_heading = 0;    ///< 1 — и курс ВСЕГО пути от контроллера (ключ -mav-heading; нужен -mav-yaw 1)
+static int          mav_roll_sign = 1;  ///< знак крена контроллера (ключ -mav-roll-sign, ±1): +1 — крен вправо положителен
+static int          mav_pitch_sign = 1; ///< знак тангажа контроллера (ключ -mav-pitch-sign, ±1): +1 — нос вверх положителен
+
+static float        cam_hfov = 90.0f;   ///< угол обзора объектива по ширине кадра, градусы (ключ -cam-hfov) — для метров
+static float        track_h0 = 0.3f;    ///< высота камеры над землёй на стоянке, м (ключ -track-h0): + к высоте контроллера
+static float        track_alt = 100.0f; ///< высота, если от контроллера её нет, м (ключ -track-alt)
+static FILE        *track_csv = NULL;   ///< трекер в метрах (track.csv в папке полёта)
+
+static double now_sec(void);            // время, с (определена ниже)
+
+/// Трекер в метрах: что накоплено к текущему кадру.
+static struct {
+    int    have;        ///< 1 — прошлый кадр уже был (есть от чего считать приращение)
+    double px, py;      ///< путь vo на прошлом кадре, пиксели
+    double x, y;        ///< смещение от точки старта, м (X — вправо по кадру, Y — к верхнему краю кадра)
+    double dist;        ///< пройденный путь, м
+    double h;           ///< высота, по которой считался последний кадр, м
+    const char *src;    ///< откуда высота: "mav" — контроллер, "cfg" — -track-alt
+} tk = { 0, 0, 0, 0, 0, 0, 0, "cfg" };
+
+/**
+ * @brief Трекер в метрах: приращение пути vo за кадр (пиксели) × масштаб H / f → смещение от точки старта.
+ *
+ * Масштаб берётся на КАЖДОМ кадре по текущей высоте: самолёт набирает высоту — тот же сдвиг картинки
+ * означает больше метров. Поэтому копим приращения, а не умножаем весь путь на одну высоту.
+ * Наклоны (крен, тангаж) пока не учитываются — считаем, что камера смотрит прямо вниз, а земля ровная.
+ * @param tr      состояние трекера после кадра (путь X, Y в пикселях, режим)
+ * @param t       время кадра, с
+ * @param frame   номер кадра (в файл — каждый 3-й, ~10 строк/с)
+ * @param out_w   ширина кадра алгоритма, пикселей (для фокусного)
+ * @param mav_on  1 — контроллер подключён (брать высоту от него)
+ */
+static void track_update(const TrackerState *tr, double t, int frame, int out_w, int mav_on)
+{
+    // Фокусное в пикселях: половина ширины кадра / tg(половины угла обзора).
+    double f = out_w / 2.0 / tan(cam_hfov * M_PI / 360.0);
+    // Высота камеры над землёй: от контроллера (над точкой взлёта, если свежая — моложе 2 с) или из настроек.
+    tk.h = track_alt;
+    tk.src = "cfg";
+    if (mav_on) {
+        MavState s;
+        mav_get(&s);
+        if (s.t_pos > 0 && now_sec() - s.t_pos < 2.0) {
+            tk.h = s.alt_rel + track_h0;
+            tk.src = "mav";
+        }
+    }
+    if (tk.h < 0.1) tk.h = 0.1;             // барометр на земле может дать «минус» — не даём масштабу стать ≤ 0
+    double k = tk.h / f;                    // метров на пиксель на этой высоте
+    if (!tk.have) { tk.px = tr->X; tk.py = tr->Y; tk.have = 1; }
+    // Ось Y кадра смотрит вниз, а «вперёд» удобнее вверх — поэтому у Y знак минус.
+    double dx = (tr->X - tk.px) * k, dy = -(tr->Y - tk.py) * k;
+    tk.px = tr->X;
+    tk.py = tr->Y;
+    tk.x += dx;
+    tk.y += dy;
+    tk.dist += sqrt(dx * dx + dy * dy);
+    if (track_csv && frame % 3 == 0) {
+        static const char *mn[] = { "OK", "PRED", "LOST" };
+        fprintf(track_csv, "%.3f,%s,%.2f,%.2f,%.1f,%.2f,%s\n", t, mn[tr->mode], tk.x, tk.y, tk.dist, tk.h, tk.src);
+    }
+}
+
+/**
+ * @brief Курс контроллера без скачков через ±180°: копим приращения, каждое приводим к (−π, π].
+ * @param yaw курс из ATTITUDE, рад (−π…π)
+ * @return непрерывный курс, рад
+ */
+static double unwrap_yaw(double yaw)
+{
+    static int have = 0;
+    static double last = 0, acc = 0;
+    if (!have) { have = 1; last = yaw; acc = yaw; return acc; }
+    double d = yaw - last;
+    while (d > M_PI) d -= 2 * M_PI;
+    while (d <= -M_PI) d += 2 * M_PI;
+    last = yaw;
+    acc += d;
+    return acc;
+}
 
 /**
  * @brief Обработчик SIGINT (Ctrl+C), SIGTERM и SIGPIPE (ПК закрыл соединение).
@@ -98,12 +208,18 @@ static double now_sec(void)
 static void *stream_thread(void *arg)
 {
     (void)arg;
+    double t_sync = now_sec();
     while (running) {
         int r = h264enc_run_once(stream_out);
         if (r == 1) break;              // h264enc_stop(): программа завершается
         if (r < 0) {
             fprintf(stderr, "stream: write failed, stopping\n");
             running = 0;
+        }
+        // Запись полёта: раз в секунду — на диск (fsync), чтобы при выключении питания терять ≤ 1 с.
+        if (!rec_dir.empty() && now_sec() - t_sync >= 1.0) {
+            fsync(fileno(stream_out));
+            t_sync = now_sec();
         }
     }
     return NULL;
@@ -243,6 +359,30 @@ static void send_debug_frame(const cv::Mat &gray, int gray_fd, int frame, double
 }
 
 /**
+ * @brief Запись полёта: отдать кодеру сырой кадр алгоритма (без пометок) — RGA копирует яркость прямо из
+ *        ячейки RVE в буфер кодера, процессор кадр не трогает.
+ * @param gray_fd dma-buf ячейки RVE с кадром
+ * @param w, h    размер кадра
+ * @return 1 — кадр ушёл в видео, 0 — пропущен (кодер занят)
+ */
+static int record_frame(int gray_fd, int w, int h)
+{
+    cv::Mat y, uv;
+    int buf = h264enc_begin(y, uv);
+    if (buf < 0) return 0;
+    if (!rec_uv_ready[buf & 1]) {       // цвет не нужен: один раз на буфер — нейтральный серый
+        uv.setTo(cv::Scalar(128, 128));
+        rec_uv_ready[buf & 1] = 1;
+    }
+    if (rga_scale_gray(gray_fd, w, h, h264enc_buf_fd(buf), y.cols, y.rows) < 0) {
+        h264enc_commit(buf);            // буфер вернуть (кадр уйдёт старым — редкий случай ошибки RGA)
+        return 0;
+    }
+    h264enc_commit(buf);
+    return 1;
+}
+
+/**
  * @brief Это имя файла настроек (оканчивается на .cfg)?
  * @param a слово из командной строки
  * @return 1 — да, 0 — нет
@@ -343,6 +483,19 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
         else if (k == "minkeep" || k == "min-keep")     tp->min_keep = atoi(v);
         else if (k == "shiftfrac" || k == "shift-frac") tp->shift_frac = (float)atof(v);
         else if (k == "dbg-kbps")  dbg_kbps = atoi(v);
+        else if (k == "rec")       rec_dir = v;
+        else if (k == "rec-kbps")  rec_kbps = atoi(v);
+        else if (k == "rec-points") rec_points = atoi(v);
+        else if (k == "mav")       mav_dev = v;
+        else if (k == "mav-baud")  mav_baud = atoi(v);
+        else if (k == "mav-yaw")   mav_yaw = atoi(v);
+        else if (k == "mav-yaw-sign") mav_yaw_sign = atoi(v) < 0 ? -1 : 1;
+        else if (k == "mav-heading") mav_heading = atoi(v);
+        else if (k == "mav-roll-sign")  mav_roll_sign = atoi(v) < 0 ? -1 : 1;
+        else if (k == "mav-pitch-sign") mav_pitch_sign = atoi(v) < 0 ? -1 : 1;
+        else if (k == "cam-hfov")  cam_hfov = (float)atof(v);
+        else if (k == "track-h0")  track_h0 = (float)atof(v);
+        else if (k == "track-alt") track_alt = (float)atof(v);
         else if (k == "fill-async") tp->fill_async = atoi(v);
         else if (k == "auto-tune") tp->auto_tune = atoi(v);
         else if (k == "rve-mineig") rve_lk_set_min_eig(atoi(v));
@@ -380,6 +533,37 @@ int main(int argc, char **argv)
     int out_w = small ? SMALL_W : CAM_W;    // размер кадра, который получает алгоритм
     int out_h = small ? SMALL_H : CAM_H;
     int dbg_w = DBG_W, dbg_h = DBG_H;       // размер отладочного видео
+    FILE *rec_video = NULL;
+    if (!rec_dir.empty()) {
+        // Запись полёта — сырой полный кадр из ячейки RVE; с -s кодер занят отладочным видео.
+        if (stream || small || use_cpu) {
+            fprintf(stderr, "vo: -rec works only without -s, -small, -cpu\n");
+            return 1;
+        }
+        std::string vpath = rec_dir + "/video.h264", cpath = rec_dir + "/frames.csv";
+        rec_video = fopen(vpath.c_str(), "wb");
+        rec_csv = fopen(cpath.c_str(), "w");
+        if (!rec_video || !rec_csv) {
+            fprintf(stderr, "vo: cannot write to %s: %s\n", rec_dir.c_str(), strerror(errno));
+            return 1;
+        }
+        fprintf(rec_csv, "frame,t,rec,mode,x,y,psi_deg,points,tracked,inliers,cells,refs,ref_why,noise,feig,fdw,ms_prep,ms_vo,"
+                         "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms\n");
+        // Трекер в метрах — отдельный маленький файл: по нему веб-интерфейс строит маршрут.
+        track_csv = fopen((rec_dir + "/track.csv").c_str(), "w");
+        if (track_csv) {
+            fprintf(track_csv, "# hfov_deg=%.1f h0_m=%.2f alt_default_m=%.1f frame_w=%d\n",
+                    cam_hfov, track_h0, track_alt, small ? SMALL_W : CAM_W);
+            fprintf(track_csv, "t,mode,x_m,y_m,dist_m,h_m,h_src\n");
+        }
+        // Снимки трекера (точки и состояние) — для отладочного видео, которое потом собирает ПК.
+        if (rec_points && snaplog_open((rec_dir + "/points.bin").c_str(), out_w, out_h) < 0)
+            fprintf(stderr, "vo: cannot write points.bin, going on without it\n");
+        stream_out = rec_video;             // поток кодера пишет в файл, а не в stdout
+        dbg_w = out_w;                      // кодер — на полный кадр
+        dbg_h = out_h;
+        dbg_kbps = rec_kbps;
+    }
 
     signal(SIGINT, on_signal);      // Ctrl+C
     signal(SIGTERM, on_signal);     // kill / killall
@@ -395,9 +579,35 @@ int main(int argc, char **argv)
         stream_out = fdopen(dup(STDOUT_FILENO), "wb");
         dup2(STDERR_FILENO, STDOUT_FILENO);
     }
-    printf("vo: OpenCV %s, frame %dx%d, prep on %s, KLT on %s, debug video %s\n", CV_VERSION,
+    printf("vo: OpenCV %s, frame %dx%d, prep on %s, KLT on %s, debug video %s%s%s\n", CV_VERSION,
            out_w, out_h, use_cpu ? "CPU" : "RGA", use_cpu ? "CPU" : "RVE",
-           stream ? "on" : "off");
+           stream ? "on" : "off", rec_dir.empty() ? "" : ", recording to ", rec_dir.c_str());
+    int encode = stream || !rec_dir.empty();    // кодер нужен: отладочное видео или запись полёта
+
+    // Полётный контроллер (MAVLink): не открылся — не беда, летим без него (видео важнее).
+    int mav_on = 0;
+    FILE *mav_log = NULL;
+    if (!mav_dev.empty()) {
+        mav_set_signs(mav_roll_sign, mav_pitch_sign);     // знаки — до приёма, чтобы все записи были уже исправлены
+        mav_on = mav_open(mav_dev.c_str(), mav_baud) == 0;
+        if (!mav_on) fprintf(stderr, "vo: flight controller port %s not opened, going on without it\n", mav_dev.c_str());
+        else printf("vo: flight controller (MAVLink) on %s at %d baud\n", mav_dev.c_str(), mav_baud);
+        if (mav_on && mav_yaw) {
+            // Курс контроллера — трекеру как гироскоп: подсказка KLT на поворотах, курс при потере (LOST); с
+            // -mav-heading 1 — ещё и курс всего пути (иначе курс пути — по картинке: на коротких отрезках он точнее,
+            // стенд 11.11: гироскоп с ошибкой масштаба 1 % дал ×5–20 хуже). Крен/тангаж пока не даём (0): для них
+            // нужно знать, как камера повёрнута относительно контроллера. Фокус нужен, чтобы IMU включился; при
+            // нулевых крене и тангаже «выравнивание» тождественное, и от значения фокуса ничего не зависит.
+            tracker_params()->heading_imu = mav_heading;
+            tracker_set_focal(1000);
+            printf("vo: flight controller yaw -> tracker (sign %+d), path heading from %s\n", mav_yaw_sign,
+                   mav_heading ? "the flight controller" : "the image");
+        }
+        if (mav_on && !rec_dir.empty()) {
+            mav_log = fopen((rec_dir + "/mav.csv").c_str(), "w");
+            mav_set_log(mav_log);
+        }
+    }
 
     if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
 
@@ -414,7 +624,7 @@ int main(int argc, char **argv)
         if (out_w >= 960) lk_small = rve_lk_open(out_w / 6, out_h / 6);
     }
     if (stride < 0 || !lk || (out_w >= 960 && !lk_small) ||
-        (stream && h264enc_open(dbg_w, dbg_h, dbg_kbps) < 0)) {
+        (encode && h264enc_open(dbg_w, dbg_h, dbg_kbps) < 0)) {
         h264enc_close();
         rve_lk_close(lk_small);
         rve_lk_close(lk);
@@ -430,10 +640,8 @@ int main(int argc, char **argv)
         tracker_use_rve(lk, lk_small);
 
     pthread_t th, th_draw;
-    if (stream) {
-        pthread_create(&th, NULL, stream_thread, NULL);     // сжатие и отправка видео
-        pthread_create(&th_draw, NULL, draw_thread, NULL);  // рисование пометок
-    }
+    if (encode) pthread_create(&th, NULL, stream_thread, NULL);    // сжатие и отправка/запись видео
+    if (stream) pthread_create(&th_draw, NULL, draw_thread, NULL); // рисование пометок (только -s)
 
     cv::Mat y_full(CAM_H, CAM_W, CV_8UC1);  // яркость полного кадра 1920×1080 (только для -cpu)
     cv::Mat cpu_gray(out_h, out_w, CV_8UC1);// кадр алгоритма в режиме -cpu
@@ -484,12 +692,62 @@ int main(int argc, char **argv)
 
         // 3. Алгоритм: точки, KLT, RANSAC, путь.
         double t1 = now_sec();
-        tracker_update(gray, gray_slot, t_frame);
+        // Курс контроллера (если включён -mav-yaw и данные свежие, < 0,2 с) — в трекер как IMU с одним курсом.
+        ImuSample imu = {};
+        if (mav_on && mav_yaw) {
+            MavState s;
+            mav_get(&s);
+            if (s.t_att > 0) {
+                double yaw = unwrap_yaw(s.yaw);     // разворачиваем каждый раз, иначе пропустим переход через ±180°
+                if (now_sec() - s.t_att < 0.2) imu = { 1, 0.0, 0.0, mav_yaw_sign * yaw };
+            }
+        }
+        if (imu.valid) tracker_update(gray, gray_slot, t_frame, &imu);
+        else tracker_update(gray, gray_slot, t_frame);
         t_klt += now_sec() - t1;
+        track_update(tracker_state(), t_frame, frame, out_w, mav_on);     // путь в метрах (и строка в track.csv)
+        // Показания контроллера для веб-интерфейса (вкладка «Плата»), 5 раз в секунду — файл в ОЗУ.
+        if (mav_on && frame % 6 == 0) mav_write_live(MAV_LIVE_PATH, "vo");
 
         // 4. Отладочное видео (не ждёт кодер).
         if (stream)
             send_debug_frame(gray, gray_slot >= 0 ? rve_lk_slot_fd(lk, gray_slot) : -1, frame, fps, ms);
+
+        // 4б. Запись полёта: сырой кадр в видео и строка журнала (на диск — раз в секунду, ниже).
+        if (rec_csv) {
+            int recorded = record_frame(rve_lk_slot_fd(lk, gray_slot), out_w, out_h);
+            const TrackerState *tr = tracker_state();
+            static const char *mn[] = { "OK", "PRED", "LOST" };
+            // Углы и высота контроллера на момент кадра (и насколько они свежие) — пусто, если их нет.
+            char mv[96] = ",,,,";
+            if (mav_on) {
+                MavState s;
+                mav_get(&s);
+                if (s.t_att > 0)
+                    snprintf(mv, sizeof(mv), "%.2f,%.2f,%.2f,%s,%.0f", s.roll * 57.29578f, s.pitch * 57.29578f,
+                             s.yaw * 57.29578f, s.t_pos > 0 ? cv::format("%.2f", s.alt_rel).c_str() : "",
+                             (now_sec() - s.t_att) * 1000);
+            }
+            fprintf(rec_csv, "%d,%.4f,%d,%s,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,%s,%.2f,%.3g,%d,%.1f,%.1f,%s\n",
+                    frame, t_frame, recorded, mn[tr->mode], tr->X, tr->Y, tr->psi * 180 / 3.14159265,
+                    tr->points, tr->tracked, tr->m.inliers, tr->cells, tr->refs,
+                    tr->ref_age == 0 && tr->ref_why ? tr->ref_why : "-", tr->noise, tr->feig, tr->fdw,
+                    (t1 - t0) * 1000, (now_sec() - t1) * 1000, mv);
+            // Снимок трекера для отладочного видео (ПК нарисует его поверх сырого видео тем же кодом, что в вебе).
+            SnapExtra ex;
+            ex.fps = (float)fps;
+            ex.ms_prep = (float)((t1 - t0) * 1000);
+            ex.ms_vo = (float)((now_sec() - t1) * 1000);
+            ex.tk_x = (float)tk.x; ex.tk_y = (float)tk.y; ex.tk_dist = (float)tk.dist; ex.tk_h = (float)tk.h;
+            ex.roll = ex.pitch = ex.alt_rel = NAN;
+            if (mav_on) {
+                MavState s;
+                mav_get(&s);
+                if (s.t_att > 0) { ex.roll = s.roll * 57.29578f; ex.pitch = s.pitch * 57.29578f; }
+                if (s.t_pos > 0) ex.alt_rel = s.alt_rel;
+            }
+            snaplog_write(frame, recorded, t_frame, ex);
+        }
 
         // Раз в секунду — статистика.
         frame++;
@@ -502,12 +760,30 @@ int main(int argc, char **argv)
             ms[1] = t_klt * 1000 / frames_in_sec;
             static const char *mode_name[] = { "OK", "PRED", "LOST" };
             printf("frame %d: %.1f fps, prep %.1f ms, vo %.2f ms (klt %.1f ransac %.1f fill %.1f bg %.1f) | "
-                   "pts %d klt %d inl %d new %d feig %.2g fdw %d %s | path X %+.1f Y %+.1f psi %+.2f deg | pred %d lost %d | ref #%d age %d %s\n",
+                   "pts %d klt %d inl %d new %d feig %.2g fdw %d noise %.1f %s | path X %+.1f Y %+.1f psi %+.2f deg | pred %d lost %d | ref #%d age %d %s\n",
                    frame, fps, ms[0], ms[1], ts->ms_klt, ts->ms_ransac, ts->ms_fill, ts->ms_fill_bg,
-                   ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, mode_name[ts->mode],
+                   ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, ts->noise, mode_name[ts->mode],
                    ts->X, ts->Y, ts->psi * 180 / 3.14159265, ts->frames_pred, ts->frames_lost,
                    ts->refs, ts->ref_age, ts->ref_why ? ts->ref_why : "-");
+            if (mav_on) {       // контроллер: углы, высота, сколько пакетов (видно, жива ли связь)
+                MavState s;
+                mav_get(&s);
+                printf("     mav: msgs %u crc err %u att %u | roll %+.1f pitch %+.1f yaw %+.1f deg | alt %.1f m | "
+                       "gps fix %d sats %d\n", s.n_msgs, s.n_crc_err, s.n_att, s.roll * 57.29578f, s.pitch * 57.29578f,
+                       s.yaw * 57.29578f, s.alt_rel, s.fix, s.sats);
+            }
+            printf("     track: X %+.1f m Y %+.1f m | from start %.1f m | path %.1f m | H %.1f m (%s)\n",
+                   tk.x, tk.y, sqrt(tk.x * tk.x + tk.y * tk.y), tk.dist, tk.h, tk.src);
             fflush(stdout);     // сразу вывести строку (по ssh вывод иначе копится в буфере)
+            if (rec_csv) {      // журнал полёта — на диск раз в секунду (обрыв питания — потеря ≤ 1 с)
+                fflush(rec_csv);
+                fsync(fileno(rec_csv));
+            }
+            if (track_csv) {
+                fflush(track_csv);
+                fsync(fileno(track_csv));
+            }
+            snaplog_sync();     // points.bin — тоже раз в секунду
             frames_in_sec = 0;
             t_work = 0;
             t_klt = 0;
@@ -522,10 +798,18 @@ int main(int argc, char **argv)
         pthread_cond_signal(&dbg_cv);       // разбудить поток рисования — он увидит running = 0
         pthread_mutex_unlock(&dbg_mtx);
         pthread_join(th_draw, NULL);
+    }
+    if (encode) {
         h264enc_stop();
         pthread_join(th, NULL);
         h264enc_close();
     }
+    if (mav_on) { mav_close(); unlink(MAV_LIVE_PATH); }    // vo вышла — показаний больше нет
+    if (mav_log) fclose(mav_log);
+    if (rec_csv) { fflush(rec_csv); fsync(fileno(rec_csv)); fclose(rec_csv); }
+    if (track_csv) { fflush(track_csv); fsync(fileno(track_csv)); fclose(track_csv); }
+    snaplog_close();
+    if (rec_video) { fflush(rec_video); fsync(fileno(rec_video)); fclose(rec_video); }
     rve_lk_close(lk_small);
     rve_lk_close(lk);
     rga_prep_close();

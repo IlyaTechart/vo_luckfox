@@ -10,7 +10,8 @@
 | `camera.cpp` | V4L2 **MPLANE**, 4 буфера DMABUF из пула rockit, метки времени, ч/б режим | `camera_open/wait/ptr/fd/time/put/close`, `camera_set_mono` |
 | `rga_prep.cpp` | RGA: UYVY 1920×1080 → серый Y400 прямо в ячейку RVE; Y400→Y400 масштаб | `rga_prep_open/run/close`, `rga_scale_gray` |
 | `rve_lk.cpp` | KLT на RVE: экземпляр `RveLk` = 2 ячейки кадров + точки + пирамида в CMA | `rve_lk_open/track/close`, `rve_lk_slot_mat/fd/written`, `rve_lk_set_min_eig` |
-| `h264enc.cpp` | отладочное видео: rockit VENC, 2 буфера NV12, поток сжатия | `h264enc_open/begin/commit/run_once/stop/close`, `h264enc_buf_fd/for_cpu` |
+| `h264enc.cpp` | отладочное видео и запись полёта (`vo -rec`): rockit VENC, 2 буфера NV12, поток сжатия | `h264enc_open/begin/commit/run_once/stop/close`, `h264enc_buf_fd/for_cpu` |
+| `mavlink_rx.cpp` | приём MAVLink v2/v1 с полётного контроллера по UART: свой поток, CRC_EXTRA, журнал `mav.csv`, запрос `SET_MESSAGE_INTERVAL`; без кода Rockchip (собирается и на ПК) | `mav_open/get/set_log/feed/close`, `MavState`; проверка — `tools/mav_test` |
 
 ## Грабли
 

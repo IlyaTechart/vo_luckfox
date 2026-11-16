@@ -1,0 +1,134 @@
+<!-- Повторная обработка реальных кадров и телеметрии на ПК. -->
+<section id="tab-research" class="tab">
+  <div class="card">
+    <h2>Исследование полёта</h2>
+    <p id="rs-full-report" hidden><a href="/research-report/full-flight" target="_blank" rel="noopener">Полное видео: сравнение траекторий и ошибки с GPS</a></p>
+    <p class="muted">Реальная запись + данные контроллера. Задайте промежуток исследования в секундах видео.
+      Алгоритмы обработают все кадры этого промежутка последовательно, без прореживания.
+      Время берётся из журнала платы с учётом пропусков при записи. Плата: KLT RVE и фаза на её CPU; ПК: KLT OpenCV и фаза.
+      Сжатое видео может давать ложный нулевой сдвиг фазовой корреляции — результат требует проверки на плате.</p>
+    <form id="rs-form">
+      <div class="rs-fields">
+        <label>Запись <select name="name" id="rs-source" required></select></label>
+        <label>Вычисления <select name="where"><option value="board">Плата по USB (KLT RVE + фаза)</option><option value="pc">ПК (KLT OpenCV + фаза)</option></select></label>
+        <label>Начало видео, с <input name="start_sec" type="number" min="0" step="0.001" value="0" required></label>
+        <label>Конец видео, с <input name="end_sec" type="number" min="0" step="0.001" value="10" required></label>
+      </div>
+      <p id="rs-source-info" class="muted"></p>
+      <p><label><input type="checkbox" name="board_video" checked> Декодировать MP4 на ПК, передавать кадры плате по USB и показывать сразу</label></p>
+      <p class="muted small">MP4 читается на ПК. Одометрия выполняется на плате; отладку ПК рисует по её результатам, как во «Стенде». Несжатый файл на диске не создаётся.
+        Скорость и отставание измеряются во время просмотра; замедленное воспроизведение не считается работой в реальном времени.</p>
+      <p id="rs-range-info" class="muted" role="status"></p>
+      <video id="rs-video" controls preload="metadata" style="width:100%;max-width:720px"></video>
+      <p><button type="button" id="rs-from-video">Начало = позиция плеера</button>
+        <button type="button" id="rs-to-video">Конец = позиция плеера</button>
+        <span class="muted small">Время в полях совпадает со шкалой плеера.</span></p>
+      <div class="grid">
+        <fieldset><legend>Алгоритмы</legend>
+          <div class="rs-fields">
+            <label>Режим <select name="mode"><option value="klt">KLT</option><option value="phase">Фазовая корреляция</option><option value="height">Переключение по высоте</option></select></label>
+            <label>Порог высоты, м <input name="height" type="number" min="0" max="10000" step="0.1" value="5" required></label>
+            <label>Ниже порога <select name="low_algo"><option value="phase">Фазовая корреляция</option><option value="klt">KLT</option></select></label>
+            <label>Начиная с порога <select name="high_algo"><option value="klt">KLT</option><option value="phase">Фазовая корреляция</option></select></label>
+            <label>Ширина копии для фазы, px <input name="phase_w" type="number" min="32" max="512" step="1" value="128" required></label>
+            <label>Минимальная уверенность фазы <input name="response" type="number" min="0" max="1" step="0.01" value="0.2" required></label>
+            <label>Поиск углов: ширина, px <input name="fdw" type="number" min="80" max="960" step="1" value="320" required></label>
+            <label>Минимальная сила угла <input name="feig" type="number" min="0.0000001" max="0.1" step="any" value="0.0001" required></label>
+            <label>Смена опорного: поворот, ° <input name="rot_max" type="number" min="0.1" max="90" step="0.1" value="1.5" required></label>
+            <label><input name="auto_tune" type="checkbox"> Автоподстройка поиска точек</label>
+          </div>
+          <p class="muted small">Обе оценки вычисляются для сравнения. Выбранный режим задаёт приращение пути.
+            Переключение по высоте всегда с гистерезисом ±1 м: вниз — ниже порога −1 м, вверх — выше порога +1 м;
+            внутри зоны сохраняется текущий режим.
+            При отсутствии высоты режим «По высоте» останавливает накопление пути. Каждый фрагмент начинает трекер заново.</p>
+        </fieldset>
+        <fieldset><legend>Контроллер и камера</legend>
+          <div class="rs-fields">
+            <label><input name="roll" type="checkbox"> Учитывать крен</label>
+            <label>Знак крена <select name="roll_sign"><option>1</option><option>-1</option></select></label>
+            <label><input name="pitch" type="checkbox"> Учитывать тангаж</label>
+            <label>Знак тангажа <select name="pitch_sign"><option>1</option><option>-1</option></select></label>
+            <label><input name="yaw" type="checkbox"> Подсказка по курсу</label>
+            <label>Знак курса <select name="yaw_sign"><option>1</option><option>-1</option></select></label>
+            <label><input name="heading" type="checkbox"> Курс пути KLT от контроллера</label>
+            <label>Поправка времени, с <input name="offset" type="number" min="-60" max="60" step="0.01" value="0" required></label>
+            <label>Угол обзора по ширине, ° <input name="hfov" type="number" min="1" max="170" step="0.1" value="20.6" required></label>
+            <label>Высота на стоянке, м <input name="h0" type="number" min="0" max="100" step="0.01" value="0.3" required></label>
+            <label>Лог .bin для гироскопа и акселерометра <select name="log" id="rs-log"><option value="">Не подключён</option></select></label>
+            <label><input name="still" type="checkbox"> Проверка покоя по IMU и картинке</label>
+            <label>Допуск |a| относительно g, м/с² <input name="acc_tol" type="number" min="0.01" max="10" step="0.01" value="0.3" required></label>
+            <label>Порог угловой скорости, рад/с <input name="gyro_tol" type="number" min="0.001" max="3" step="0.001" value="0.03" required></label>
+          </div>
+          <p class="muted small">Углы и высота — из frames.csv. Данные IMU — из выбранного .bin, время связывается через TIME/GPS;
+            GPS не участвует в вычислении пути. Поправка +1 с берёт показания на секунду позже кадра.
+            Акселерометр используется для проверки покоя, интегрирование ускорений пока не применяется.
+            Оси контроллера должны соответствовать осям камеры; одних знаков для повёрнутой установки может быть недостаточно.</p>
+        </fieldset>
+      </div>
+      <p><button class="primary" id="rs-run" type="submit">Исследовать фрагмент</button>
+        <button id="rs-refresh" type="button">Обновить список</button>
+        <button id="rs-cache-clear" class="danger" type="button">Очистить весь кэш исследований</button>
+        <span id="rs-state" role="status"></span></p>
+    </form>
+  </div>
+  <div class="card">
+    <h2>Дополнительно: покадровая разбивка</h2>
+    <p class="muted">Отдельный просмотр N последовательных кадров выбранной записи, начиная с указанного времени.
+      Эти настройки не изменяют промежуток исследования и работу алгоритмов.</p>
+    <form id="rs-break-form" class="rs-fields">
+      <label>Начало разбивки, с <input name="start_sec" type="number" min="0" step="0.001" value="0" required></label>
+      <label>N последовательных кадров <input name="count" type="number" min="2" step="1" value="30" required></label>
+      <button type="button" id="rs-break-position">Начало = позиция плеера</button>
+      <button type="submit" id="rs-break-run">Разбить на кадры</button>
+    </form>
+    <p id="rs-break-state" role="status"></p>
+    <div id="rs-break-result" hidden>
+      <p><button id="rs-break-clear" class="danger">Удалить эту разбивку из кэша</button></p>
+      <div class="buttons"><button id="rs-break-prev">← Предыдущий</button><button id="rs-break-next">Следующий →</button></div>
+      <input id="rs-break-slider" type="range" min="0" value="0" style="width:100%">
+      <p id="rs-break-detail"></p>
+      <img id="rs-break-image" alt="Кадр покадровой разбивки" style="width:100%;max-width:960px">
+    </div>
+  </div>
+  <div class="card" id="rs-live" hidden>
+    <h2>Обработка на плате — прямой просмотр</h2>
+    <button type="button" id="rs-live-stop">Остановить просмотр</button>
+    <p id="rs-live-status">Ожидание первого кадра…</p>
+    <img id="rs-live-image" alt="Текущий отладочный кадр с платы" style="width:100%;height:auto">
+    <pre id="rs-live-gps" class="status-line"></pre>
+    <p id="rs-live-distance"></p>
+    <p class="muted small">GPS связан с кадром по времени журнала платы, не по времени его получения браузером.
+      Путь GPS/VO сравнивается на общих секундных интервалах. При пропусках GPS сравнение исключает эти участки.
+      Показатели скорости и отставания отсчитываются от первого готового кадра.</p>
+  </div>
+  <div class="card" id="rs-result" hidden>
+    <button id="rs-result-clear" class="danger">Удалить результат из кэша</button>
+    <h2>Видео-дебаг <a id="rs-csv">Скачать CSV</a></h2>
+    <p id="rs-summary"></p>
+    <img id="rs-image" alt="Отладочный кадр: KLT, фазовая корреляция, маска и корреляционный пик">
+    <div class="buttons rs-playback">
+      <button id="rs-play" class="primary">Воспроизвести</button>
+      <button id="rs-prev">← Кадр назад</button><button id="rs-next">Кадр вперёд →</button>
+      <label>Скорость <select id="rs-speed"><option value="0.5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+      <label><input type="checkbox" id="rs-overlay" checked> Отладочные пометки</label>
+    </div>
+    <input id="rs-slider" type="range" min="0" value="0" style="width:100%">
+    <h3>Пройденный путь за исследуемый промежуток</h3>
+    <pre id="rs-distance" class="status-line"></pre>
+    <p class="muted small">GPS/POS контроллера и алгоритм сравниваются на одних и тех же интервалах с шагом 1 с
+      по часам платы, без подгонки масштаба. Участки с пропусками GPS более 0,5 с или неизвестной высотой VO исключены.
+      Процент — разница длин относительно GPS. Это сравнение длины пути, а не ошибка положения:
+      одинаковая длина не означает совпадение маршрутов. Шум GPS влияет на результат, особенно на стоянке.</p>
+    <p id="rs-detail"></p>
+    <pre id="rs-phase-detail" class="status-line"></pre>
+    <details><summary>Показания контроллера на этом кадре</summary><pre id="rs-telemetry"></pre></details>
+    <div class="chart-box" style="height:260px"><canvas id="rs-chart"></canvas></div>
+    <p class="muted small">KLT: штатная отладка vo — сетка, зелёные согласные точки, красные несогласные,
+      белые ненайденные точки и жёлтые хвосты; сверху — состояние трекера.
+      Фаза: стрелка движения камеры в компенсированных осях (1 пиксель стрелки = 1 пиксель измерения),
+      жёлтая — принято, красная — не использовано. Это общее движение изображения, не отдельная точка зацепления.
+      dx/dy сверху — принятый шаг пути, raw — измеренный сдвиг. overlap, crop и PSR показаны с порогами.
+      Новая отладка появляется после повторного исследования фрагмента; старые картинки в кэше не меняются.
+      INIT — первый кадр, LOST — измерение отклонено, PRED — прогноз KLT, NO_HEIGHT — высота неизвестна.</p>
+  </div>
+</section>

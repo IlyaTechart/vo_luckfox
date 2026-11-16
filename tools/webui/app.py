@@ -15,7 +15,7 @@
 
 Запуск: ./scripts/webui.sh   (или tools/webui/.venv/bin/python tools/webui/app.py), потом http://localhost:8080
 """
-import os, re, subprocess, threading, time, datetime, glob, shutil
+import os, re, subprocess, threading, time, datetime, glob, shutil, csv, io, math
 from flask import Flask, jsonify, request, Response, send_from_directory, render_template
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))   # папка проекта
@@ -28,17 +28,22 @@ THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "
 BOARD = {"wifi": ("luckfox", "192.168.10.141"),     # ssh-имя и адрес платы по Wi-Fi
          "usb": ("luckfox-usb", "172.32.0.93")}     # …и по USB-сети (быстрее)
 REMOTE_DIR = "/userdata"
-SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+# ServerAlive: если плату выдернули посреди команды, ssh сам оборвётся через ~4 с, а не будет ждать минутами
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2"]
 SCP = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
 
 app = Flask(__name__, static_folder="static")     # страница — templates/ (каркас + вкладки), скрипты — static/js/
 app.config["TEMPLATES_AUTO_RELOAD"] = True        # правки templates/*.html видны без перезапуска сервера
 
+from research import bp as research_bp, STATE as research_state
+app.register_blueprint(research_bp)
+
 
 # ---------------------------------------------------------------------------------------------------------
 # Состояние платы: опрашивается в фоне раз в 3 секунды (страница только читает готовое).
 # ---------------------------------------------------------------------------------------------------------
-status = {"wifi": False, "usb": False, "vo": False, "checked": 0}
+status = {"wifi": False, "usb": False, "vo": False, "checked": 0,
+          "usb_ip": BOARD['usb'][1], "wifi_ip": BOARD['wifi'][1]}
 
 
 def ping(ip):
@@ -66,14 +71,24 @@ def monitor():
     @brief Фоновый поток: раз в 3 с проверить связь с платой и запущена ли на ней vo.
     """
     while True:
-        status["usb"] = ping(BOARD["usb"][1])
-        status["wifi"] = ping(BOARD["wifi"][1])
-        host = board_host()
-        vo = False
-        if host:
-            r = subprocess.run(SSH + [host, "pidof vo"], capture_output=True, text=True)
-            vo = r.returncode == 0 and r.stdout.strip() != ""
-        status["vo"] = vo
+        try:
+            status["usb"] = ping(BOARD["usb"][1])
+            status["wifi"] = ping(BOARD["wifi"][1])
+            host = board_host()
+            vo = False
+            if host:
+                # timeout — плату могли выдернуть посреди проверки; без него поток висел, а значки застывали
+                r = subprocess.run(SSH + [host, "pidof vo; ip -4 addr show usb0; ip -4 addr show wlan0"],
+                                   capture_output=True, text=True, timeout=6)
+                lines = r.stdout.splitlines()
+                vo = bool(lines) and all(p.isdigit() for p in lines[0].split())
+                for interface,key in [('usb0','usb_ip'),('wlan0','wifi_ip')]:
+                    match = re.search(interface+r':[^\n]*\n(?:.*\n)*?\s+inet ([0-9.]+)',r.stdout)
+                    if match:
+                        status[key] = match.group(1)
+            status["vo"] = vo
+        except (subprocess.TimeoutExpired, OSError):
+            status["vo"] = False
         status["checked"] = time.time()
         time.sleep(3)
 
@@ -167,6 +182,12 @@ ACTIONS = {     # кнопка → (подпись, команда)
     "build_desktop": ("Сборка ПК-стенда", "./desktop/build.sh"),
     "deploy": ("Заливка vo и vo.cfg на плату", "./scripts/deploy.sh"),
     "send_cfg": ("Отправка vo.cfg на плату", "./scripts/send_cfg.sh"),
+    # Запись полёта (вкладка «Полёт», scripts/flight.sh, docs/flight.md)
+    "flight_install": ("Установка записи полёта на плату", "./scripts/flight.sh install"),
+    "flight_on": ("Автозапуск записи: ВКЛ", "./scripts/flight.sh on"),
+    "flight_off": ("Автозапуск записи: выкл, запись остановлена", "./scripts/flight.sh off"),
+    "flight_start": ("Запись полёта: старт сейчас (через 30 с)", "./scripts/flight.sh start"),
+    "flight_stop": ("Запись полёта: стоп", "./scripts/flight.sh stop"),
 }
 
 
@@ -378,6 +399,128 @@ def index():
     return render_template("index.html")
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Полётный контроллер в реальном времени (вкладка «Плата»): vo или mav_test пишут на плате /tmp/mav_live.txt
+# 5 раз в секунду; сервер держит ОДНО ssh-соединение, которое читает этот файл, пока страница спрашивает.
+# ---------------------------------------------------------------------------------------------------------
+MAV_LIVE_SH = "while :; do cat /tmp/mav_live.txt 2>/dev/null || echo none; sleep 0.2; done"
+
+
+class MavLive:
+    """
+    @brief Чтение живых показаний контроллера с платы: ssh-процесс, последняя строка, когда менялся seq.
+    """
+    def __init__(self):
+        self.proc = None        ##< ssh-процесс с циклом cat (None — не запущен)
+        self.host = ""          ##< через что подключён (luckfox-usb / luckfox)
+        self.data = {}          ##< последняя разобранная строка (ключ → значение)
+        self.seq_t = 0          ##< когда последний раз сменился seq (писатель жив), time.time()
+        self.asked = 0          ##< когда страница спрашивала последний раз (через 15 с без вопросов — стоп)
+        self.lock = threading.Lock()
+
+    def ensure(self):
+        """
+        @brief Запустить чтение, если не запущено (или плата переключилась USB ↔ Wi-Fi).
+        """
+        self.asked = time.time()
+        host = board_host()
+        with self.lock:
+            if self.proc and self.proc.poll() is None and self.host == host:
+                return
+            self.stop_locked()
+            if not host:
+                return
+            self.host = host
+            self.proc = subprocess.Popen(SSH + [host, MAV_LIVE_SH], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True)
+            threading.Thread(target=self.reader, args=(self.proc,), daemon=True).start()
+
+    def reader(self, proc):
+        """
+        @brief Поток: читать строки ssh-процесса; «none» — файла нет (ни vo с контроллером, ни mav_test не идут).
+        """
+        for line in proc.stdout:
+            line = line.strip()
+            if line == "none":
+                self.data = {}
+                continue
+            d = dict(p.split("=", 1) for p in line.split() if "=" in p)
+            if d.get("seq") != self.data.get("seq"):
+                self.seq_t = time.time()
+            self.data = d
+            if time.time() - self.asked > 15:   # страница больше не спрашивает — закрыть соединение
+                break
+        proc.kill()
+
+    def stop_locked(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        self.proc = None
+        self.data = {}
+
+    def get(self):
+        """
+        @brief Последние показания для страницы.
+        @return словарь: ok, source (vo / mav_test / ""), stale (писатель молчит > 2 с) и числа
+        """
+        self.ensure()
+        d = dict(self.data)
+        out = {"ok": bool(d), "host": self.host, "source": d.get("who", ""),
+               "stale": bool(d) and time.time() - self.seq_t > 2.0}
+        for k, v in d.items():
+            if k != "who":
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    out[k] = v
+        return out
+
+
+mav_live = MavLive()
+
+
+def cfg_str(key, default):
+    """
+    @brief Строковое значение «-ключ значение» из vo.cfg (незакомментированная строка), иначе default.
+    """
+    try:
+        m = re.search(r"^-%s\s+(\S+)" % re.escape(key), open(os.path.join(ROOT, "vo.cfg"), encoding="utf-8").read(), re.M)
+        return m.group(1) if m else default
+    except OSError:
+        return default
+
+
+@app.route("/api/mav/live")
+def api_mav_live():
+    """
+    @brief Живые показания контроллера (крен, тангаж, курс, высота, GPS, счётчики) — см. MavLive.
+    """
+    if not board_host():
+        return jsonify(ok=False, msg="плата не видна")
+    return jsonify(mav_live.get())
+
+
+@app.route("/api/mav/listen", methods=["POST"])
+def api_mav_listen():
+    """
+    @brief Слушать контроллер 2 минуты без vo: на плате запускается mav_test (порт и скорость — из vo.cfg).
+    Если vo уже работает, порт у неё — mav_test сам откажется, показания и так идут от vo.
+    """
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="плата не видна")
+    dev, baud = cfg_str("mav", "/dev/ttyS0"), cfg_str("mav-baud", "115200")
+    if not re.match(r"^/dev/tty\w+$", dev) or not baud.isdigit():
+        return jsonify(ok=False, msg="странные -mav / -mav-baud в vo.cfg")
+    cmd = ("pidof vo > /dev/null && echo vo || { pidof mav_test > /dev/null && echo again || "
+           "{ /userdata/mav_test %s %s 120 > /dev/null 2>&1 & echo started; }; }" % (dev, baud))
+    r = subprocess.run(SSH + [host, cmd], capture_output=True, text=True, timeout=15)
+    ans = r.stdout.strip()
+    msg = {"vo": "vo работает — показания идут от неё", "again": "mav_test уже слушает",
+           "started": "mav_test слушает контроллер 2 мин (%s, %s бод)" % (dev, baud)}.get(ans, "ошибка: " + (r.stderr or ans))
+    return jsonify(ok=ans in ("vo", "again", "started"), msg=msg)
+
+
 @app.route("/api/status")
 def api_status():
     s = dict(status)
@@ -386,6 +529,8 @@ def api_status():
     s["build_desktop"] = file_time(os.path.join(ROOT, "desktop", "build", "vo_desktop"))
     s["cfg"] = file_time(CFG)
     s["job"] = {"name": job.name, "running": job.running(), "code": job.code}
+    if research_state.get('running') and research_state.get('where') == 'board':
+        s['job']['running'] = True
     s["jobs"] = {k: {"name": j.name, "running": j.running()} for k, j in jobs.items()}
     s["stream"] = {"running": stream.running(), "host": stream.host,
                    "seconds": int(time.time() - stream.started) if stream.running() else 0,
@@ -396,6 +541,8 @@ def api_status():
 
 @app.route("/api/action/<name>", methods=["POST"])
 def api_action(name):
+    if research_state.get('running') and research_state.get('where') == 'board':
+        return jsonify(ok=False,msg='Плата занята исследованием записи — дождитесь завершения'),409
     if name == "stop_board":        # остановить vo на плате (и видео, если идёт)
         if stream.running():
             return jsonify(ok=True, msg=stream.stop())
@@ -419,6 +566,341 @@ def api_action(name):
     return jsonify(ok=ok, msg="запущено" if ok else "уже выполняется: " + job.name)
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Вкладка «Полёт»: запись полёта на плате (/flights/NNN_ММДД_ЧЧММ: video.h264, frames.csv, mav.csv, vo.log).
+# ---------------------------------------------------------------------------------------------------------
+FLIGHT_RE = re.compile(r"^\d{3}_\d{4}_\d{4}$")         # имя папки полёта — только такое (защита путей)
+FLIGHTS_LOCAL = os.path.join(ROOT, "video", "flights")  # скачанные на ПК полёты
+# логи полётного контроллера (.bin, скачанные в QGroundControl) — для сравнения трекера vo с GPS
+FC_LOGS = os.environ.get("FC_LOGS", "/mnt/c/Users/q/Desktop/Visual Odometry/Logs_controller")
+FC_LOG_RE = re.compile(r"^[\w.-]+\.bin$")                # имя лога контроллера (защита путей)
+
+# Одним ssh-запросом: автозапуск, идёт ли запись, место, и по полёту — кадры, OK, размер видео, есть ли mav.csv.
+FLIGHT_INFO_SH = r"""
+echo "AUTO $([ -f /userdata/flight.enable ] && echo 1 || echo 0)"
+echo "REC $(ps | grep -q [f]light_run.sh && echo 1 || echo 0)"
+echo "VO $(pidof vo > /dev/null && echo 1 || echo 0)"
+echo "FREE $(df -m / | awk 'NR==2 {print $4}')"
+for d in /flights/[0-9][0-9][0-9]_*; do
+    [ -d "$d" ] || continue
+    st=$(awk -F, 'NR==2 {t0=$2} NR>1 {n++; t1=$2; if ($4=="OK") k++} END {printf "%d %d %.1f", n, k, t1-t0}' $d/frames.csv 2>/dev/null)
+    sz=$(ls -l $d/video.h264 2>/dev/null | awk '{print $5}')
+    mv=$([ -s $d/mav.csv ] && wc -l < $d/mav.csv || echo 0)
+    hf=$(head -1 $d/track.csv 2>/dev/null | sed -n 's/.*hfov_deg=\([0-9.]*\).*/\1/p')
+    tk=$(tail -1 $d/track.csv 2>/dev/null | awk -F, -v hf="${hf:-0}" 'NF>=5 && $3+0==$3 {printf "%.1f %.1f %.1f %s", $3, $4, $5, hf}')
+    echo "F $(basename $d) ${st:-0 0 0} ${sz:-0} $mv ${tk:--}"
+done
+tail -6 /flights/flight_run.log 2>/dev/null | tr -d '\000' | sed 's/^/L /'
+"""
+
+
+@app.route("/api/flight/info")
+def api_flight_info():
+    """
+    @brief Состояние записи полёта на плате и список полётов на ней.
+    """
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="плата не видна (ни USB, ни Wi-Fi)")
+    r = subprocess.run(SSH + [host, "sh -s"], input=FLIGHT_INFO_SH, capture_output=True, text=True, timeout=30)
+    out = {"ok": True, "host": host, "flights": [], "log": []}
+    for line in r.stdout.splitlines():
+        p = line.split(" ", 1)
+        if len(p) < 2:
+            continue
+        if p[0] in ("AUTO", "REC", "VO"):
+            out[p[0].lower()] = p[1].strip() == "1"
+        elif p[0] == "FREE":
+            out["free_mb"] = int(p[1]) if p[1].strip().isdigit() else 0
+        elif p[0] == "F":
+            f = p[1].split()
+            if len(f) >= 6 and FLIGHT_RE.match(f[0]):
+                n, ok = int(f[1]), int(f[2])
+                fl = {"name": f[0], "frames": n, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
+                      "dur": float(f[3]), "video_mb": round(int(f[4]) / 1048576, 1),
+                      "mav_lines": max(0, int(f[5]) - 1)}
+                if len(f) >= 9:     # трекер: X, Y (м от старта) и пройденный путь — по последней строке track.csv
+                    sc = 1.0        # пересчёт под текущий угол обзора vo.cfg (метры ∝ tg(угол/2))
+                    hf_rec, hf_now = float(f[9]) if len(f) >= 10 else 0.0, cfg_value("cam-hfov", 90.0)
+                    if hf_rec > 0 and abs(hf_rec - hf_now) > 0.01:
+                        sc = math.tan(math.radians(hf_now) / 2) / math.tan(math.radians(hf_rec) / 2)
+                    fl["track"] = {"x": sc * float(f[6]), "y": sc * float(f[7]), "dist": sc * float(f[8])}
+                out["flights"].append(fl)
+        elif p[0] == "L":
+            txt = p[1].replace("\x00", "")     # нули в журнале — след выдернутого питания (хвост файла не успел записаться)
+            if txt.strip():
+                out["log"].append(txt)
+    return jsonify(out)
+
+
+@app.route("/api/flight/log")
+def api_flight_log():
+    """
+    @brief Текст журнала: ?name=NNN_… — vo.log этого полёта (последние 300 строк); без name — flight_run.log.
+    """
+    name = request.args.get("name", "")
+    if name and not FLIGHT_RE.match(name):
+        return jsonify(ok=False, msg="плохое имя полёта"), 400
+    local = os.path.join(FLIGHTS_LOCAL, name, "vo.log") if name else ""
+    if local and os.path.exists(local):      # скачанный полёт — журнал с ПК (плата может быть не видна)
+        return jsonify(ok=True, text="".join(open(local, encoding="utf-8", errors="replace").readlines()[-300:]))
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="плата не видна")
+    path = "/flights/%s/vo.log" % name if name else "/flights/flight_run.log"
+    r = subprocess.run(SSH + [host, "tail -300 %s" % path], capture_output=True, text=True, timeout=30)
+    return jsonify(ok=r.returncode == 0, text=r.stdout or r.stderr)
+
+
+@app.route("/api/flight/data")
+def api_flight_data():
+    """
+    @brief Данные полёта для графиков: каждая 5-я строка frames.csv (?name=NNN_…, с платы или скачанного на ПК).
+    """
+    name = request.args.get("name", "")
+    if not FLIGHT_RE.match(name):
+        return jsonify(ok=False, msg="плохое имя полёта"), 400
+    local = os.path.join(FLIGHTS_LOCAL, name, "frames.csv")
+    if os.path.exists(local):
+        lines = open(local, encoding="utf-8", errors="replace").read().splitlines()
+        text = "\n".join([lines[0]] + lines[1::5]) if lines else ""
+    else:
+        host = board_host()
+        if not host:
+            return jsonify(ok=False, msg="плата не видна, а на ПК этого полёта нет")
+        r = subprocess.run(SSH + [host, "awk 'NR==1 || NR%%5==2' /flights/%s/frames.csv" % name],
+                           capture_output=True, text=True, timeout=120)
+        text = r.stdout
+    rows = list(csv.DictReader(io.StringIO(text)))
+    num = lambda v: float(v) if v not in ("", None) else None
+    cols = ["t", "x", "y", "points", "inliers", "noise", "roll_deg", "pitch_deg", "alt_rel_m", "ms_vo"]
+    out = {c: [num(r.get(c)) for r in rows] for c in cols}
+    out["mode"] = [r.get("mode", "") for r in rows]
+    if out["t"] and out["t"][0] is not None:
+        t0 = out["t"][0]
+        out["t"] = [round(v - t0, 2) if v is not None else None for v in out["t"]]
+    return jsonify(ok=True, name=name, n=len(rows), **out)
+
+
+def cfg_value(key, default):
+    """
+    @brief Число из vo.cfg (строка «-ключ значение»), если её нет — default.
+    """
+    try:
+        m = re.search(r"^-%s\s+([-\d.]+)" % re.escape(key), open(os.path.join(ROOT, "vo.cfg"), encoding="utf-8").read(), re.M)
+        return float(m.group(1)) if m else default
+    except OSError:
+        return default
+
+
+def track_from_frames(text):
+    """
+    @brief Маршрут в метрах из frames.csv (для полётов, записанных до track.csv) — тот же расчёт, что в vo
+    (track_update): приращение пути vo в пикселях × (высота контроллера + h0) / f; f — из угла обзора в vo.cfg.
+    @param text содержимое frames.csv
+    @return (строки как в track.csv: словари t, mode, x_m, y_m, dist_m, h_m, h_src; параметры расчёта)
+    """
+    hfov, h0, alt = cfg_value("cam-hfov", 90.0), cfg_value("track-h0", 0.3), cfg_value("track-alt", 100.0)
+    f = 1920 / 2.0 / math.tan(math.radians(hfov) / 2)
+    rows, have, px, py, x, y, dist = [], False, 0.0, 0.0, 0.0, 0.0, 0.0
+    for i, r in enumerate(csv.DictReader(io.StringIO(text))):
+        try:
+            X, Y = float(r["x"]), float(r["y"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        a = r.get("alt_rel_m") or ""
+        h, src = (float(a) + h0, "mav") if a else (alt, "cfg")
+        h = max(h, 0.1)
+        k = h / f
+        if not have:
+            px, py, have = X, Y, True
+        dx, dy = (X - px) * k, -(Y - py) * k
+        px, py = X, Y
+        x, y, dist = x + dx, y + dy, dist + math.hypot(dx, dy)
+        if i % 3 == 0:
+            rows.append({"t": r.get("t"), "mode": r.get("mode", ""), "x_m": x, "y_m": y, "dist_m": dist,
+                         "h_m": h, "h_src": src})
+    return rows, {"hfov_deg": hfov, "h0_m": h0, "alt_default_m": alt, "frame_w": 1920}
+
+
+@app.route("/api/flight/track")
+def api_flight_track():
+    """
+    @brief Маршрут полёта в метрах (?name=NNN_…): по track.csv (его пишет vo на плате), а если его нет (старые
+    полёты) — пересчёт из frames.csv с настройками из vo.cfg. Сервер прореживает точки (≤ 3000) и считает итоги:
+    пройденный путь, смещение от старта в конце, наибольшее удаление, высоты.
+    """
+    name = request.args.get("name", "")
+    if not FLIGHT_RE.match(name):
+        return jsonify(ok=False, msg="плохое имя полёта"), 400
+
+    def read(fname):
+        """Файл полёта: скачанный на ПК, иначе с платы по ssh; None — нет."""
+        local = os.path.join(FLIGHTS_LOCAL, name, fname)
+        if os.path.exists(local):
+            return open(local, encoding="utf-8", errors="replace").read()
+        host = board_host()
+        if not host:
+            return None
+        r = subprocess.run(SSH + [host, "cat /flights/%s/%s" % (name, fname)], capture_output=True, text=True,
+                           timeout=120)
+        return r.stdout if r.returncode == 0 and r.stdout else None
+
+    text, source, params = read("track.csv"), "track.csv", {}
+    if text:
+        lines = text.splitlines()
+        for ln in lines:            # строка параметров «# hfov_deg=90.0 h0_m=0.30 …»
+            if ln.startswith("#"):
+                params.update({k: float(v) for k, v in (p.split("=") for p in ln[1:].split() if "=" in p)})
+        rows = list(csv.DictReader(io.StringIO("\n".join(ln for ln in lines if not ln.startswith("#")))))
+    else:
+        frames = read("frames.csv")
+        if not frames:
+            return jsonify(ok=False, msg="нет ни track.csv, ни frames.csv (плата не видна?)")
+        rows, params = track_from_frames(frames)
+        source = "frames.csv (пересчёт по vo.cfg)"
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    # Угол обзора в vo.cfg мог смениться после записи (например, его измерили): метры ∝ tg(угол/2) — пересчитываем.
+    hf_rec, hf_now = params.get("hfov_deg"), cfg_value("cam-hfov", 90.0)
+    sc = 1.0
+    if hf_rec and abs(hf_rec - hf_now) > 0.01:
+        sc = math.tan(math.radians(hf_now) / 2) / math.tan(math.radians(hf_rec) / 2)
+        source += " · пересчитано: угол %g° → %g° (×%.3f)" % (hf_rec, hf_now, sc)
+        params["hfov_deg"] = hf_now
+    pts = [(num(r.get("t")), sc * num(r.get("x_m")) if num(r.get("x_m")) is not None else None,
+            sc * num(r.get("y_m")) if num(r.get("y_m")) is not None else None,
+            sc * num(r.get("dist_m")) if num(r.get("dist_m")) is not None else None, num(r.get("h_m")),
+            r.get("mode", ""), r.get("h_src", "")) for r in rows]
+    pts = [p for p in pts if None not in p[:5]]
+    if not pts:
+        return jsonify(ok=False, msg="в файле трекера нет строк")
+    t0 = pts[0][0]
+    far = max(pts, key=lambda p: math.hypot(p[1], p[2]))
+    last = pts[-1]
+    summary = {"dur": round(last[0] - t0, 1), "dist": round(last[3], 1), "end_x": round(last[1], 1),
+               "end_y": round(last[2], 1), "end_r": round(math.hypot(last[1], last[2]), 1),
+               "far_r": round(math.hypot(far[1], far[2]), 1), "far_t": round(far[0] - t0, 1),
+               "h_max": round(max(p[4] for p in pts), 1),
+               "mav_pct": round(100.0 * sum(1 for p in pts if p[6] == "mav") / len(pts), 1),
+               "lost_pct": round(100.0 * sum(1 for p in pts if p[5] == "LOST") / len(pts), 1)}
+    step = max(1, len(pts) // 3000)         # прореживание — в браузер не больше ~3000 точек
+    sel = pts[::step] + ([last] if (len(pts) - 1) % step else [])
+    return jsonify(ok=True, name=name, source=source, params=params, summary=summary,
+                   t=[round(p[0] - t0, 2) for p in sel], x=[round(p[1], 2) for p in sel],
+                   y=[round(p[2], 2) for p in sel], h=[round(p[4], 2) for p in sel], mode=[p[5] for p in sel])
+
+
+@app.route("/api/flight/get", methods=["POST"])
+def api_flight_get():
+    """
+    @brief Скачать полёт с платы в video/flights/ (+ video.mp4) — долго по Wi-Fi, лучше по USB.
+    """
+    name = (request.json or {}).get("name", "")
+    if not FLIGHT_RE.match(name):
+        return jsonify(ok=False, msg="плохое имя полёта"), 400
+    ok = job.start("Скачивание полёта " + name, "./scripts/flight.sh get %d" % int(name[:3]))
+    return jsonify(ok=ok, msg="скачивание запущено" if ok else "уже выполняется: " + job.name)
+
+
+@app.route("/api/flight/delete", methods=["POST"])
+def api_flight_delete():
+    """
+    @brief Удалить полёт с платы ({"name": "NNN_…"}) или все ({"all": true}) — ./scripts/flight.sh rm.
+    Полёт, который пишется прямо сейчас, сценарий не трогает. Скачанные на ПК копии остаются.
+    """
+    body = request.json or {}
+    if body.get("all"):
+        arg = "all"
+    else:
+        name = body.get("name", "")
+        if not FLIGHT_RE.match(name):
+            return jsonify(ok=False, msg="плохое имя полёта"), 400
+        arg = str(int(name[:3]))
+    r = subprocess.run(["./scripts/flight.sh", "rm", arg], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    out = (r.stdout + r.stderr).strip()
+    return jsonify(ok=r.returncode == 0, msg=out.splitlines()[-1] if out else "нет ответа платы", text=out)
+
+
+@app.route("/api/flight/render", methods=["POST"])
+def api_flight_render():
+    """
+    @brief (Пере)собрать отладочное видео скачанного полёта: ./scripts/flight.sh render N (flight_render).
+    """
+    name = (request.json or {}).get("name", "")
+    if not FLIGHT_RE.match(name):
+        return jsonify(ok=False, msg="плохое имя полёта"), 400
+    ok = job.start("Отладочное видео полёта " + name, "./scripts/flight.sh render %d" % int(name[:3]))
+    return jsonify(ok=ok, msg="сборка идёт — ход в логе на вкладке «Плата»" if ok else "уже выполняется: " + job.name)
+
+
+@app.route("/api/fclogs")
+def api_fclogs():
+    """
+    @brief Логи контроллера (.bin) в папке FC_LOGS — новые сверху: имя, размер, время.
+    """
+    out = []
+    for f in sorted(glob.glob(os.path.join(FC_LOGS, "*.bin")), key=os.path.getmtime, reverse=True):
+        out.append({"name": os.path.basename(f), "size_mb": round(os.path.getsize(f) / 1048576, 1), "time": file_time(f)})
+    return jsonify(dir=FC_LOGS, logs=out)
+
+
+@app.route("/api/flight/compare", methods=["POST"])
+def api_flight_compare():
+    """
+    @brief Построить сравнение трекера vo с GPS контроллера: tools/track_compare.py ПОЛЁТ ЛОГ.bin →
+    video/flights/ПОЛЁТ/track_compare.html (открывается кнопкой «Сравнение с GPS»).
+    """
+    body = request.json or {}
+    name, log = body.get("name", ""), body.get("log", "")
+    if not FLIGHT_RE.match(name) or not FC_LOG_RE.match(log):
+        return jsonify(ok=False, msg="плохое имя полёта или лога"), 400
+    path = os.path.join(FC_LOGS, log)
+    if not os.path.isfile(path):
+        return jsonify(ok=False, msg="нет файла " + path), 404
+    py = os.path.join(ROOT, "tools", "webui", ".venv", "bin", "python")
+    cmd = [py, "tools/track_compare.py", os.path.join("video", "flights", name), path]
+    ok = job.start("Сравнение с GPS " + name, cmd)
+    return jsonify(ok=ok, msg="строю сравнение (лог читается ~1 мин) — ход в логе на вкладке «Плата»" if ok
+                   else "уже выполняется: " + job.name)
+
+
+@app.route("/flightfile/<name>/<fname>")
+def flight_file(name, fname):
+    """
+    @brief Файлы скачанного полёта для браузера: видео для проигрывателя (с перемоткой — Range поддерживает Flask)
+    и страница сравнения с GPS. Только video.mp4 / video_debug.mp4 / track_compare.html из video/flights/NNN_ММДД_ЧЧММ/.
+    """
+    if not FLIGHT_RE.match(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html"):
+        return "", 404
+    return send_from_directory(os.path.join(FLIGHTS_LOCAL, name), fname, conditional=True)
+
+
+@app.route("/api/flight/local")
+def api_flight_local():
+    """
+    @brief Скачанные на ПК полёты (video/flights/): есть ли mp4, размер.
+    """
+    out = []
+    for d in sorted(glob.glob(os.path.join(FLIGHTS_LOCAL, "*")), reverse=True):
+        name = os.path.basename(d)
+        if not FLIGHT_RE.match(name):
+            continue
+        mp4 = os.path.join(d, "video.mp4")
+        out.append({"name": name, "mp4": mp4 if os.path.exists(mp4) else "",
+                    "debug": os.path.exists(os.path.join(d, "video_debug.mp4")),   # отладочное видео собрано
+                    "points": os.path.exists(os.path.join(d, "points.bin")),       # есть из чего собрать
+                    "compare": os.path.exists(os.path.join(d, "track_compare.html")),  # сравнение с GPS построено
+                    "mav": os.path.exists(os.path.join(d, "mav.csv")),             # без mav.csv не свести время с логом
+                    "size_mb": round(sum(os.path.getsize(f) for f in glob.glob(d + "/*")) / 1048576, 1),
+                    "time": file_time(d)})
+    return jsonify(out)
+
+
 @app.route("/api/job")
 def api_job():
     since = int(request.args.get("since", 0))
@@ -429,6 +911,8 @@ def api_job():
 
 @app.route("/api/stream/start", methods=["POST"])
 def api_stream_start():
+    if research_state.get('running') and research_state.get('where') == 'board':
+        return jsonify(ok=False,msg='Плата занята исследованием записи'),409
     d = request.json or {}
     err = stream.start(d.get("keys", "").replace("'", ""), d.get("record", ""))
     return jsonify(ok=err is None, msg=err or "видео запущено")
@@ -562,6 +1046,8 @@ def api_stand_run():
     Тело: {"source": путь, "where": "pc"|"board", "gui": bool, "realtime": bool}
     """
     d = request.json or {}
+    if d.get('where') == 'board' and research_state.get('running') and research_state.get('where') == 'board':
+        return jsonify(ok=False,msg='Плата занята исследованием записи'),409
     src = d.get("source", "")
     if src and not os.path.exists(src):
         return jsonify(ok=False, msg="нет файла " + src)
@@ -821,7 +1307,7 @@ def api_history_one(name):
 # Документация: docs/*.md → HTML (таблицы, блоки кода, схемы из docs/img).
 # ---------------------------------------------------------------------------------------------------------
 DOCS_DIR = os.path.join(ROOT, "docs")
-DOCS_ORDER = ["vo_simple", "system", "findings", "algorithm", "board", "journal", "stream_pipeline", "literature_review",
+DOCS_ORDER = ["flight", "vo_simple", "system", "findings", "algorithm", "board", "journal", "stream_pipeline", "literature_review",
               "vo_algorithm"]
 
 

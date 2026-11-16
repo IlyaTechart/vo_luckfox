@@ -1,0 +1,67 @@
+<!-- Вкладка «Полёт»: автономная запись на плате (docs/flight.md) — состояние, полёты, журналы, графики, скачивание -->
+<section id="tab-flight" class="tab">
+  <div class="grid">
+    <div class="card">
+      <h2>Запись на плате <span class="muted small" id="fl-host"></span></h2>
+      <div id="fl-tiles" class="tiles"></div>
+      <div class="buttons">
+        <button id="fl-refresh">Обновить</button>
+        <button data-action="flight_install" title="vo, mav_test, vo.cfg, сценарий записи и автозапуск → на плату">Установить на плату</button>
+        <button class="primary" data-action="flight_on" title="писать при каждом включении питания (через 30 с)">Автозапуск ВКЛ</button>
+        <button data-action="flight_off" title="не писать при включении; остановить запись, если идёт">Автозапуск выкл</button>
+        <button data-action="flight_start" title="проверка: запись начнётся через 30 с, как после включения">Тест: начать запись</button>
+        <button class="danger" data-action="flight_stop">Остановить запись</button>
+      </div>
+      <p class="muted small">Плата пишет сама: после включения питания ~30 с (светодиод мигает часто), потом запись
+        (мигает раз в секунду) до выключения. Горит постоянно — ошибка. Памятка — «Документация → flight».
+        Дома после полётов — «Автозапуск выкл», иначе vo займёт камеру при каждом включении.</p>
+      <pre id="fl-runlog" class="log" style="max-height:140px"></pre>
+    </div>
+    <div class="card">
+      <h2>Полёты на плате <button class="danger" id="fl-del-all" style="float:right"
+          title="стереть все записи на плате, кроме идущей сейчас">Удалить все</button></h2>
+      <div class="tbl-wrap"><table id="fl-table" class="tbl"></table></div>
+      <h2 style="margin-top:16px">Скачанные на ПК <span class="muted small">video/flights/</span></h2>
+      <div class="tbl-wrap"><table id="fl-local" class="tbl"></table></div>
+      <p class="muted small">Видео по Wi-Fi копируется очень медленно — скачивать по USB. «На стенде» — прогнать запись
+        полёта на ПК-стенде (вкладка «Стенд», трекер на ПК, с окнами OpenCV).</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Полёт <span class="muted small" id="fl-sel">— выберите в таблице «Графики»</span></h2>
+    <div id="fl-sum" class="tiles"></div>
+    <div id="fl-player" style="display:none; margin: 8px 0 16px">
+      <h3><span id="fl-player-title">Видео</span> <button id="fl-player-close" class="small">закрыть</button></h3>
+      <video id="fl-video" controls preload="metadata" style="width:100%; max-width:1280px; background:#000"></video>
+    </div>
+    <h3>Трекер: маршрут в метрах от точки включения <span class="muted small" id="fl-tk-src"></span></h3>
+    <div id="fl-tk-sum" class="tiles"></div>
+    <div class="grid">
+      <div>
+        <canvas id="fl-track" width="700" height="520"></canvas>
+      </div>
+      <div>
+        <div class="chart-box" style="height:250px"><canvas id="fl-ch-track"></canvas></div>
+        <p class="muted small">X — вправо по кадру, Y — к верхнему краю кадра (оси кадра в момент старта; если верх
+          кадра смотрит по носу — Y = вперёд). Метры = сдвиг картинки × H / f: H — высота от полётного контроллера
+          (+ <code>-track-h0</code>), без контроллера — <code>-track-alt</code>; f — из угла обзора <code>-cam-hfov</code>
+          (vo.cfg). Наклоны пока не учитываются. Файл на плате — <code>track.csv</code> в папке полёта.</p>
+      </div>
+    </div>
+    <div class="grid">
+      <div>
+        <h3>Путь vo (пиксели кадра)</h3>
+        <canvas id="fl-path" width="700" height="460"></canvas>
+      </div>
+      <div>
+        <h3>Точки и режим</h3>
+        <div class="chart-box" style="height:220px"><canvas id="fl-ch-pts"></canvas></div>
+        <h3>Полётный контроллер: крен, тангаж, высота</h3>
+        <div class="chart-box" style="height:220px"><canvas id="fl-ch-mav"></canvas></div>
+      </div>
+    </div>
+    <h3>Журнал vo (последние 300 строк)</h3>
+    <pre id="fl-log" class="log"></pre>
+  </div>
+</section>

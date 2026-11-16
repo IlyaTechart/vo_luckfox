@@ -21,6 +21,17 @@ find_package(OpenCV REQUIRED)
 # Rockchip media libraries (rockit: memory pools, hardware video encoder; librga: RGA; librve: RVE/IVE)
 set(MEDIA_DIR ${CMAKE_SOURCE_DIR}/../luckfox-pico/media/out)
 
+# Повторный анализ реального полёта: кадры с ПК по TCP 9001, KLT RVE + фаза на плате.
+add_executable(flight_research desktop/flight_research.cpp desktop/phase_masked.cpp desktop/remote.cpp
+    src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/conditions.cpp src/debug/overlay.cpp
+    src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
+target_compile_definitions(flight_research PRIVATE RESEARCH_BOARD=1)
+target_include_directories(flight_research PRIVATE desktop src/vo src/hw src/debug
+    ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+target_link_libraries(flight_research ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so
+    ${MEDIA_DIR}/lib/librga.so ${MEDIA_DIR}/lib/librve.so pthread)
+target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+
 # vo: visual odometry. Sources by folder:
 #   src/app   - programs (main loop)
 #   src/hw    - board hardware: camera (V4L2), RGA, RVE, H.264 encoder (the only place with Rockchip code)
@@ -35,6 +46,9 @@ set(VO_SOURCES
     src/vo/feature_grid.cpp
     src/vo/motion.cpp
     src/vo/tracker.cpp
+    src/vo/conditions.cpp
+    src/vo/snaplog.cpp
+    src/hw/mavlink_rx.cpp
     src/debug/overlay.cpp
 )
 add_executable(vo ${VO_SOURCES})
@@ -66,13 +80,18 @@ target_link_libraries(fill_bench ${OpenCV_LIBS} pthread)
 # vo_synth: трекер vo для синтетики — кадры рисует ПК-стенд (desktop/vo_desktop --board), плата считает тем же
 # трекером с KLT на RVE и отвечает по TCP 9000 (desktop/remote.h). Запуск с ПК: scripts/synth_usb.sh
 add_executable(vo_synth src/app/vo_synth_main.cpp desktop/remote.cpp
-               src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/debug/overlay.cpp
+               src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/conditions.cpp src/debug/overlay.cpp
                src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
 target_include_directories(vo_synth PRIVATE desktop src/hw src/vo src/debug
                            ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
 target_link_libraries(vo_synth ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librga.so
                       ${MEDIA_DIR}/lib/librve.so pthread)
 target_link_options(vo_synth PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+
+# Проверка связки «полётный контроллер → плата» по MAVLink: ./mav_test /dev/ttyS3 115200
+add_executable(mav_test tools/mav_test.cpp src/hw/mavlink_rx.cpp)
+target_include_directories(mav_test PRIVATE src/hw)
+target_link_libraries(mav_test pthread)
 
 # Замер приёма кадров по сети (TCP без шифрования): кадров/с, Мбит/с, загрузка процессора. Отправитель: tools/tcp_send.py
 add_executable(tcp_bench tools/tcp_bench.cpp)

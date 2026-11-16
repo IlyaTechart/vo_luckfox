@@ -34,6 +34,22 @@
   </div>
 
   <div class="card">
+    <h2>Полётный контроллер — в реальном времени <span id="mv-state" class="muted small"></span></h2>
+    <div class="mav-live">
+      <canvas id="mv-horizon" width="240" height="240" title="авиагоризонт: крен — наклон линии, тангаж — её сдвиг"></canvas>
+      <div>
+        <div id="mv-tiles" class="tiles"></div>
+        <div class="buttons">
+          <button id="mv-listen" title="если vo не запущена: на плате 2 мин работает mav_test (порт и скорость — из vo.cfg)">Слушать контроллер (без vo)</button>
+        </div>
+        <p class="muted small">Показания идут от <code>vo</code> (запись полёта / запуск), а если она не запущена — от
+          <code>mav_test</code> по кнопке. Проверка: наклонить сборку вправо — крен растёт (+), нос вверх — тангаж
+          растёт (+), поднять на 1 м — высота +1 м. Курс без компаса медленно уплывает.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Лог <span id="job-name" class="muted small"></span></h2>
     <pre id="log" class="log"></pre>
   </div>

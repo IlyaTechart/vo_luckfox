@@ -38,6 +38,8 @@ $$("#tabs button[data-tab]").forEach((b) =>
     if (b.dataset.tab === "stand" && !standLoaded) loadStand();
     if (b.dataset.tab === "sweep") { if (!sweepLoaded) loadSweep(); else loadSweepList(); if (!exLoaded) exLoad(); }
     if (b.dataset.tab === "hist") loadHist();
+    if (b.dataset.tab === "flight") loadFlight();
+    if (b.dataset.tab === "research") loadResearch();
     if (b.dataset.tab === "docs") loadDocs();
   }));
 
@@ -52,8 +54,10 @@ let streamOn = false;
 async function pollStatus() {
   try {
     const s = await (await fetch("/api/status")).json();
-    chip("#chip-usb", s.usb, "USB " + (s.usb ? "●" : "○"));
-    chip("#chip-wifi", s.wifi, "Wi-Fi " + (s.wifi ? "●" : "○"));
+    // Проверка платы старше 15 с — сервер её не обновляет (завис/занят): не показывать устаревшее как правду.
+    if (s.checked && Date.now() / 1000 - s.checked > 15) { s.usb = false; s.wifi = false; s.vo = false; }
+    chip("#chip-usb", s.usb, `USB ${s.usb_ip || '172.32.0.93'} ` + (s.usb ? "●" : "○"));
+    chip("#chip-wifi", s.wifi, `Wi-Fi ${s.wifi_ip || '192.168.10.141'} ` + (s.wifi ? "●" : "○"));
     chip("#chip-vo", s.vo, s.vo ? "vo работает" : "vo стоит");
     $("#t-build").textContent = s.build_vo;
     $("#t-desktop").textContent = s.build_desktop;
