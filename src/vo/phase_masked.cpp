@@ -53,6 +53,12 @@ static cv::Rect phase_valid_rect(const cv::Mat &mask)
 static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
                             double scale_x, double scale_y, MaskedPhaseResult &result, int debug)
 {
+    // Окно Ханна само образует пик даже на совершенно однотонной паре.
+    // Такая пара не содержит информации о сдвиге и не должна считаться измерением.
+    cv::Scalar input_mean, sigma_a, sigma_b;
+    cv::meanStdDev(previous,input_mean,sigma_a);
+    cv::meanStdDev(current,input_mean,sigma_b);
+    if (sigma_a[0]<1e-6 || sigma_b[0]<1e-6) return;
     cv::Mat a,b,window;
     previous.convertTo(a,CV_32F);
     current.convertTo(b,CV_32F);
@@ -124,22 +130,45 @@ void masked_phase_init(MaskedPhaseState &state, int width, double response,
 
 double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double focal,
                            int imu_valid, double roll, double pitch, double yaw,
-                           MaskedPhaseResult &result, int debug)
+                           MaskedPhaseResult &result, int debug, cv::Point2d prediction, cv::Rect spot)
 {
     double begin=cv::getTickCount();
+    result=MaskedPhaseResult();
+    if (!std::isfinite(prediction.x) || !std::isfinite(prediction.y)) prediction=cv::Point2d();
     int height=cvRound(gray.rows*(double)state.width/gray.cols);
     cv::Mat small;
     cv::resize(gray,small,cv::Size(state.width,height),0,0,cv::INTER_AREA);
+    spot &= cv::Rect(0, 0, gray.cols, gray.rows);
+    if (!spot.empty()) {
+        // INTER_AREA смешивает все исходные пиксели блока. Округляем границы наружу.
+        int left = spot.x * small.cols / gray.cols;
+        int right = ((spot.x + spot.width) * small.cols + gray.cols - 1) / gray.cols;
+        int top = spot.y * small.rows / gray.rows;
+        int bottom = ((spot.y + spot.height) * small.rows + gray.rows - 1) / gray.rows;
+        for (int y = top; y < bottom; ++y) {
+            uchar *row = small.ptr<uchar>(y);
+            int a = left > 0 ? row[left-1] : (right < small.cols ? row[right] : 0);
+            int b = right < small.cols ? row[right] : a;
+            for (int x = left; x < right; ++x)
+                row[x] = uchar(a + (b-a)*(x-left+1)/(right-left+1));
+        }
+    }
     cv::Matx33d r=imu_valid ? phase_rotation(roll,pitch,yaw) : cv::Matx33d::eye();
     result.ready=state.ready && state.previous_imu==imu_valid;
     result.reference_yaw=state.yaw;
     if (result.ready) {
-        cv::Mat aligned=small,mask;
-        if (imu_valid) {
+        // cv::Mat присваивается без копирования пикселей. Отдельный буфер нужен,
+        // иначе warpPerspective изменит small и следующий опорный получит чужую ориентацию.
+        cv::Mat aligned=small.clone(),mask;
+        if (imu_valid || prediction.x!=0 || prediction.y!=0) {
             double cx=gray.cols/2.0, cy=gray.rows/2.0;
             cv::Matx33d K(focal,0,cx,0,focal,cy,0,0,1);
             cv::Matx33d S(state.width/(double)gray.cols,0,0,0,height/(double)gray.rows,0,0,0,1);
-            cv::Matx33d W=S*K*state.previous_r.inv()*r*K.inv()*S.inv();
+            cv::Matx33d rotation=imu_valid ? K*state.previous_r.inv()*r*K.inv() : cv::Matx33d::eye();
+            // После компенсации вращения переносим текущий кадр назад на прогноз.
+            // FFT измеряет остаток; прогноз сам по себе измерением не является.
+            cv::Matx33d translation(1,0,-prediction.x,0,1,-prediction.y,0,0,1);
+            cv::Matx33d W=S*translation*rotation*S.inv();
             cv::warpPerspective(small,aligned,cv::Mat(W),small.size(),cv::INTER_LINEAR,cv::BORDER_CONSTANT);
             mask.create(small.size(),CV_8U);
             mask.setTo(cv::Scalar(255));
@@ -149,7 +178,7 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         } else {
             result.overlap=1;
         }
-        cv::Rect roi=imu_valid ? phase_valid_rect(mask) : cv::Rect(0,0,small.cols,small.rows);
+        cv::Rect roi=!mask.empty() ? phase_valid_rect(mask) : cv::Rect(0,0,small.cols,small.rows);
         result.roi=roi;
         result.crop=roi.area()/(double)small.total();
         if (debug) {
@@ -161,7 +190,8 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         if (result.overlap>=state.min_overlap && result.crop>=state.min_crop && roi.width>=8 && roi.height>=8) {
             phase_correlate(state.previous(roi),aligned(roi),gray.cols/(double)state.width,
                             gray.rows/(double)height,result,debug);
-            result.accepted=result.response>=state.min_response && result.psr>=state.min_psr;
+            result.delta+=prediction;
+            result.accepted=result.response>0 && result.response>=state.min_response && result.psr>=state.min_psr;
         }
     }
     small.copyTo(state.previous);

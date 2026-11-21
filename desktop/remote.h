@@ -19,9 +19,9 @@
 #include "tracker.h"
 
 #define REMOTE_PORT 9000    ///< TCP-порт платы (5555 занят adbd)
-#define REMOTE_FRAME_MAGIC 0x31464f56u  ///< 'VOF1' — начало сообщения «кадр»
+#define REMOTE_FRAME_MAGIC 0x32464f56u  ///< 'VOF2' — кадр с высотой.
 
-#define REMOTE_CONFIG_MAGIC 0x31434f56u ///< 'VOC1' — сообщение «настройки» (первое после подключения)
+#define REMOTE_CONFIG_MAGIC 0x32434f56u ///< 'VOC2' — настройки с выбором алгоритма.
 
 /**
  * @brief Настройки трекера и поиска точек (ноутбук → плата, один раз в начале): плата берёт их отсюда,
@@ -36,6 +36,8 @@ struct __attribute__((packed)) RemoteConfig {
     int32_t  rve_min_eig;                               ///< порог «цепкости» RVE (u0q8MinEigThr)
     int32_t  realtime;      ///< 1 — «как камера»: плата моделирует камеру 30 к/с с очередью и пропусками кадров
     int32_t  cam_queue;     ///< сколько кадров камеры может ждать в очереди (буферы драйвера), обычно 4
+    int32_t algorithm, phase_width, heading_imu; ///< Общие настройки VO.
+    float height_threshold, phase_response, phase_overlap, phase_crop, phase_psr; ///< Пороги.
     float    prep_ms;       ///< время подготовки кадра в vo (RGA: кадр камеры → серый), добавляется к времени трекера
 };
 
@@ -43,12 +45,13 @@ struct __attribute__((packed)) RemoteConfig {
  * @brief Заголовок кадра (ноутбук → плата); за ним — w·h байт серого кадра (если end == 0).
  */
 struct __attribute__((packed)) RemoteFrame {
-    uint32_t magic;     ///< 'VOF1'
+    uint32_t magic;     ///< REMOTE_FRAME_MAGIC
     int32_t  w, h;      ///< размер кадра
     int32_t  end;       ///< 1 — кадров больше не будет (плата завершает работу)
     double   t;         ///< время кадра, с
     float    focal;     ///< фокусное расстояние, пикселей кадра (для учёта наклонов по IMU; 0 — нет)
     int32_t  imu_valid; ///< 1 — углы IMU есть
+    float height;      ///< Высота над землёй, -1/NaN — неизвестна.
     float    roll, pitch, yaw;  ///< углы IMU, радианы
 };
 

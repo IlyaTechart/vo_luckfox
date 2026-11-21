@@ -7,13 +7,20 @@
 #include <math.h>
 #include "snaplog.h"
 
+#define SNAP_REC_V2 0x32524e53u ///< Маркер записи с фазовой диагностикой.
+/** @brief Добавочные поля записи версии 2, без указателей и double. */
+struct SnapAlgorithm {
+    int32_t algorithm, initialized, no_height; ///< Метод и состояние пары.
+    PhaseInfo phase; ///< Измерение фазы.
+};
+
 static FILE *snap_f = NULL;     ///< открытый журнал (запись) или NULL
 
 int snaplog_open(const char *path, int w, int h)
 {
     snap_f = fopen(path, "wb");
     if (!snap_f) return -1;
-    SnapFileHdr hd = { SNAP_MAGIC, 1, (uint16_t)w, (uint16_t)h, 0 };
+    SnapFileHdr hd = { SNAP_MAGIC, 2, (uint16_t)w, (uint16_t)h, 0 };
     fwrite(&hd, sizeof(hd), 1, snap_f);
     return 0;
 }
@@ -29,7 +36,7 @@ void snaplog_write(int frame, int rec, double t, const SnapExtra &ex)
 
     SnapRec r;
     memset(&r, 0, sizeof(r));
-    r.magic = SNAP_REC_MAGIC;
+    r.magic = SNAP_REC_V2;
     r.frame = (uint32_t)frame;
     r.rec = (uint8_t)rec;
     r.n_pts = (uint16_t)(pts.size() < 65535 ? pts.size() : 65535);
@@ -49,6 +56,8 @@ void snaplog_write(int frame, int rec, double t, const SnapExtra &ex)
     r.tk_x = ex.tk_x; r.tk_y = ex.tk_y; r.tk_dist = ex.tk_dist; r.tk_h = ex.tk_h;
     r.roll = ex.roll; r.pitch = ex.pitch; r.alt_rel = ex.alt_rel;
     fwrite(&r, sizeof(r), 1, snap_f);
+    SnapAlgorithm alg={s.algorithm,s.initialized,s.no_height,s.phase};
+    fwrite(&alg,sizeof(alg),1,snap_f);
 
     // Точки одним блоком (один fwrite вместо сотни маленьких).
     static std::vector<SnapPt> buf;
@@ -83,7 +92,7 @@ FILE *snaplog_read_open(const char *path, int &w, int &h)
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     SnapFileHdr hd;
-    if (fread(&hd, sizeof(hd), 1, f) != 1 || hd.magic != SNAP_MAGIC || hd.version != 1) {
+    if (fread(&hd, sizeof(hd), 1, f) != 1 || hd.magic != SNAP_MAGIC || (hd.version != 1 && hd.version != 2)) {
         fclose(f);
         return NULL;
     }
@@ -96,12 +105,17 @@ int snaplog_read(FILE *f, SnapFrame &out)
 {
     static char why[12], tune[16];      // сюда указывают out.s.ref_why и out.s.tune
     SnapRec r;
-    if (fread(&r, sizeof(r), 1, f) != 1 || r.magic != SNAP_REC_MAGIC) return 0;
+    if (fread(&r, sizeof(r), 1, f) != 1 || (r.magic != SNAP_REC_MAGIC && r.magic != SNAP_REC_V2)) return 0;
     out.frame = (int)r.frame;
     out.rec = r.rec;
     out.t = r.t;
     TrackerState &s = out.s;
     s = TrackerState();
+    if (r.magic==SNAP_REC_V2) {
+        SnapAlgorithm alg;
+        if (fread(&alg,sizeof(alg),1,f)!=1) return 0;
+        s.algorithm=alg.algorithm; s.initialized=alg.initialized; s.no_height=alg.no_height; s.phase=alg.phase;
+    }
     s.points = r.points; s.tracked = r.tracked; s.cells = r.cells; s.ok = r.ok; s.mode = (TrackMode)r.mode;
     s.added = r.added; s.refs = r.refs; s.ref_age = r.ref_age; s.coarse = r.coarse; s.imu = r.imu;
     s.pred_run = r.pred_run; s.frames_ok = r.frames_ok; s.frames_pred = r.frames_pred;

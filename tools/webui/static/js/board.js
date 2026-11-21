@@ -90,7 +90,19 @@ function mvDrawHorizon(roll, pitch) {
 /** Запросить показания (только пока открыта вкладка «Плата») и обновить горизонт и плитки. */
 async function pollMav() {
   if (!$("#tab-board").classList.contains("active")) return;
-  const d = await (await fetch("/api/mav/live")).json().catch(() => ({ ok: false, msg: "ошибка сервера" }));
+  const d = await fetch("/api/mav/live").then(r => r.json()).catch(() => ({ok: false, msg: "сервер недоступен"}));
+  const laser = d.m01;
+  $("#m01-state").textContent = "· " + (d.msg || (!laser?.reachable ? "нет ответа платы" : laser.linked ? "есть связь" : "нет связи"));
+  $("#m01-distance").textContent = laser?.mm != null ? (laser.mm / 1000).toFixed(3) + " м"
+    : laser?.linked ? "нет измерения" : "—";
+  const labels = {continuous9600: "непрерывное измерение · 9600 бод", continuous: "непрерывное измерение", ack: "опрос подтверждён",
+    no_value: "ответ без дальности", footer: "ошибка конца пакета", checksum: "ошибка контрольной суммы",
+    unit: "неизвестная единица дальности", other: "служебный ответ"};
+  $("#m01-trace").textContent = (laser?.trace || []).map(row => {
+    const [stamp, direction, status, mm, ...bytes] = row.split(" ");
+    const result = status === "ok" ? mm + " мм = " + (Number(mm) / 1000).toFixed(3) + " м" : labels[status];
+    return stamp + " с  " + direction + "  " + bytes.join(" ") + "  · " + result;
+  }).join("\n") || "Нет данных обмена";
   const f = (v, n = 1) => (v == null || v < -1e8 ? "—" : (+v).toFixed(n));
   if (!d.ok) {
     $("#mv-state").textContent = "· " + (d.msg || "нет данных: vo с контроллером не запущена — «Слушать контроллер»");
@@ -107,7 +119,9 @@ async function pollMav() {
     [f(d.alt_rel, 2) + " м", "высота над точкой включения"], [f(d.alt_msl, 1) + " м", "высота над морем"],
     [d.fix >= 3 ? `3D, ${d.sats} спутн.` : d.fix > 0 ? `${d.fix}, ${d.sats} спутн.` : "нет", "GPS"],
     [`${f(d.msgs, 0)} / ${f(d.crc_err, 0)}`, "пакетов / ошибок CRC"],
-    [d.age_att >= 0 ? Math.round(d.age_att * 1000) + " мс" : "—", "возраст углов"]]);
+    [d.age_att >= 0 ? Math.round(d.age_att * 1000) + " мс" : "—", "возраст углов"],
+    [d.sync_valid === 1 && !d.stale ? `есть · RTT ${f(d.sync_rtt_ms, 1)} мс` : "нет", "синхронизация времени камеры / контроллера"]]);
 }
 
+$("#m01-listen").addEventListener("click", () => post("/api/m01/listen", {}));
 $("#mv-listen").addEventListener("click", () => post("/api/mav/listen", {}));

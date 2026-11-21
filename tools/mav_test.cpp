@@ -58,9 +58,9 @@ static void on_sig(int s) { (void)s; running = 0; }
 static void print_state(const MavState &s)
 {
     printf("bytes %llu msgs %u crc err %u att %u | roll %+6.1f pitch %+6.1f yaw %+6.1f deg | alt rel %.1f msl %.1f "
-           "hud %.1f m | gs %.1f m/s | gps fix %d sats %d %.6f %.6f | sysid %d\n",
+           "hud %.1f m | gs %.1f m/s | gps fix %d sats %d %.6f %.6f | sysid %d | sync %d RTT %.3f ms offset %.6f s\n",
            s.n_bytes, s.n_msgs, s.n_crc_err, s.n_att, s.roll * 180 / M_PI, s.pitch * 180 / M_PI, s.yaw * 180 / M_PI,
-           s.alt_rel, s.alt_msl, s.hud_alt, s.groundspeed, s.fix, s.sats, s.lat, s.lon, s.sysid);
+           s.alt_rel, s.alt_msl, s.hud_alt, s.groundspeed, s.fix, s.sats, s.lat, s.lon, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset);
     fflush(stdout);
 }
 

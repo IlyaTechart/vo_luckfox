@@ -2,7 +2,7 @@
 # flight_run.sh — АВТОНОМНАЯ запись полёта на плате (кладётся в /userdata, запускает /etc/init.d/S99vo_flight
 # при включении питания, если есть файл /userdata/flight.enable).
 #
-#   1. ждёт DELAY (30) секунд (камера и система просыпаются) — светодиод мигает ЧАСТО;
+#   1. ждёт до DELAY секунд работы Linux (камера и система просыпаются) — светодиод мигает ЧАСТО;
 #   2. создаёт папку /flights/NNN_ММДД_ЧЧММ и запускает /userdata/vo -rec ПАПКА:
 #      video.h264 (сырое видео 1920×1080), frames.csv (журнал по кадрам), vo.log (сообщения vo);
 #   3. пока идёт запись и video.h264 растёт — светодиод мигает РЕДКО (раз в секунду);
@@ -10,12 +10,12 @@
 #   4. vo вышла сама (сбой) — через 2 с новый запуск в новую папку (не больше MAX_RESTARTS раз),
 #      потом светодиод горит постоянно.
 # Остановить: touch /tmp/flight.stop; killall -INT vo  (так делают scripts/flight.sh off и S99vo_flight stop).
-# Питание можно просто выключить: журнал и видео сбрасываются на диск раз в секунду.
+# Перед выключением желательно остановить запись: периодический fsync не гарантирует целостность при обрыве.
 
 DIR=/flights            # куда писать (корневой раздел eMMC, ~5 ГБ свободно)
 VO=/userdata/vo
 LED=/sys/class/leds/work
-DELAY=30                # задержка после включения, с
+DELAY=10                # задержка после включения, с
 MIN_FREE_MB=300         # меньше свободного места — не начинать (и ошибка на светодиоде)
 MAX_RESTARTS=5          # сколько раз перезапускать упавшую vo
 
@@ -24,18 +24,22 @@ led() { echo "$1" > $LED/brightness 2>/dev/null; }
 free_mb() { df -m / | awk 'NR==2 {print $4}'; }
 log() { echo "$(date '+%H:%M:%S') $*" >> $DIR/flight_run.log; }
 
+# flock освобождается при завершении процесса и не оставляет устаревшую блокировку после перезагрузки.
+exec 9>/run/vo-flight.lock
+flock -n 9 || exit 0
 mkdir -p $DIR
 rm -f /tmp/flight.stop
 led_mode_manual
-log "start (delay $DELAY s)"
+log "start (record at boot uptime $DELAY s)"
 
-# 1. Ждём, мигая часто.
-i=0
-while [ $i -lt $((DELAY * 5)) ]; do
+# 1. Считаем от загрузки ядра, чтобы время init-скриптов входило в задержку.
+while :; do
+    read up rest < /proc/uptime
+    [ "${up%%.*}" -ge "$DELAY" ] && break
     led 1; usleep 100000; led 0; usleep 100000
-    i=$((i + 1))
     [ -f /tmp/flight.stop ] && { log "stopped while waiting"; exit 0; }
 done
+[ -f /tmp/flight.stop ] && { log "stopped before recording"; exit 0; }
 
 restarts=0
 while :; do
@@ -59,20 +63,35 @@ while :; do
     last=$(ls -d $DIR/[0-9][0-9][0-9]_* 2>/dev/null | tail -1)
     n=$(basename "${last:-000_}" | cut -c1-3 | sed 's/^0*//')
     d=$DIR/$(printf %03d $((${n:-0} + 1)))_$(date +%m%d_%H%M)
-    mkdir -p $d
+    mkdir -p "$d" || exit 1
+    cp /userdata/vo.cfg "$d/vo.cfg" || exit 1
+    {
+        echo "schema=2"
+        echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+        echo "launch_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
+        echo "clock=V4L2_MONOTONIC_plus_MAVLink_TIMESYNC"
+        echo "video_mapping=video_index.csv"
+        sha256sum "$VO" "$d/vo.cfg"
+    } > "$d/manifest.txt"
     log "vo -> $d"
     cd /userdata
     $VO -rec $d > $d/vo.log 2>&1 &
     pid=$!
 
     # 3. Пока vo жива: светодиод мигает раз в секунду, если видео растёт.
-    last=0; still=0; on=0
+    last=0; still=0; on=0; disk_full=0
     while kill -0 $pid 2>/dev/null; do
         size=$(ls -l $d/video.h264 2>/dev/null | awk '{print $5}')
         size=${size:-0}
         if [ "$size" -gt "$last" ]; then still=0; else still=$((still + 1)); fi
         last=$size
-        if [ $still -gt 5 ] || [ "$(free_mb)" -lt $MIN_FREE_MB ]; then
+        if [ "$(free_mb)" -lt $MIN_FREE_MB ]; then
+            log "low space: stopping recording cleanly"
+            disk_full=1
+            kill -INT "$pid"
+            break
+        fi
+        if [ $still -gt 5 ]; then
             led 1                                   # ошибка: видео не пишется / кончается место
         else
             on=$((1 - on)); led $on                 # всё хорошо: мигаем
@@ -82,6 +101,7 @@ while :; do
     wait $pid
     rc=$?
     log "vo exited, code $rc"
+    [ "$disk_full" -eq 1 ] && { led 1; exit 1; }
     [ -f /tmp/flight.stop ] && { log "stopped"; led 0; exit 0; }
     restarts=$((restarts + 1))
     if [ $restarts -gt $MAX_RESTARTS ]; then

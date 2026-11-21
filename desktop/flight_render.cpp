@@ -125,6 +125,22 @@ int main(int argc, char **argv)
     std::map<int, std::vector<cv::Point2f>> hist;   // хвосты: номер точки → её последние положения
     SnapFrame f;
     double t0 = -1;
+    std::vector<int> confirmed;
+    FILE *index=fopen((dir+"/video_index.csv").c_str(),"r");
+    bool indexed=index!=NULL;
+    if (index) {
+        char line[256];
+        if (!fgets(line,sizeof(line),index)) { fprintf(stderr,"flight_render: empty index\n"); return 1; }
+        while (fgets(line,sizeof(line),index)) {
+            int number, frame_id;
+            if (sscanf(line,"%d,%d,",&number,&frame_id)!=2 || number!=(int)confirmed.size() ||
+                (!confirmed.empty() && frame_id<=confirmed.back())) {
+                fprintf(stderr,"flight_render: invalid video_index.csv\n"); return 1;
+            }
+            confirmed.push_back(frame_id);
+        }
+        fclose(index);
+    }
     int n_rec = 0, n_all = 0, last_pct = -1;
     while (snaplog_read(pf, f)) {
         n_all++;
@@ -141,7 +157,11 @@ int main(int argc, char **argv)
             next[f.pts[i].id].swap(tr);
         }
         hist.swap(next);
-        if (!f.rec) continue;                       // кадра нет в видео (кодер пропустил) — рисовать не на чем
+        if (indexed) {
+            if (n_rec>=(int)confirmed.size()) break;
+            if (f.frame<confirmed[n_rec]) continue;
+            if (f.frame!=confirmed[n_rec]) { fprintf(stderr,"flight_render: missing snapshot\n"); return 1; }
+        } else if (!f.rec) continue;                       // кадра нет в видео (кодер пропустил) — рисовать не на чем
 
         if (fread(y.data, 1, (size_t)W * H, din) != (size_t)W * H) break;   // видео кончилось раньше журнала
         n_rec++;

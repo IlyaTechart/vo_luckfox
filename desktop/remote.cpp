@@ -12,7 +12,7 @@
 #include <algorithm>
 #include "remote.h"
 
-#define RESULT_MAGIC 0x31524f56u    ///< 'VOR1' — начало сообщения «результат»
+#define RESULT_MAGIC 0x32524f56u    ///< 'VOR2' — результат с фазовой диагностикой.
 
 /**
  * @brief Состояние трекера в виде для сети: только числа фиксированного размера.
@@ -29,6 +29,8 @@ struct __attribute__((packed)) WireState {
     int32_t  dropped;               ///< 1 — кадр пропущен (режим «как камера»), остальные поля не заполнены
     float    latency_ms;            ///< от съёмки кадра до начала обработки, мс
     float    noise;                 ///< шум кадра σ (анализатор условий), -1 — ещё нет
+    int32_t algorithm, initialized, no_height; ///< Метод и причины отсутствия измерения.
+    PhaseInfo phase;                ///< Диагностика фазовой пары.
     char     ref_why[12];           ///< причина последней смены опорного кадра
     char     tune[16];              ///< последнее действие автоподстройки
 };
@@ -113,6 +115,7 @@ int remote_send_result(int fd, const TrackerState &s, float ms_total, const std:
     w.dropped = dropped;
     w.latency_ms = latency_ms;
     if (dropped) return remote_send(fd, &w, sizeof(w));     // пропущенный кадр — только признак
+    w.algorithm=s.algorithm; w.initialized=s.initialized; w.no_height=s.no_height; w.phase=s.phase;
     w.n_pts = (uint32_t)pts.size();
     w.points = s.points; w.tracked = s.tracked; w.cells = s.cells; w.ok = s.ok; w.mode = s.mode;
     w.added = s.added; w.refs = s.refs; w.ref_age = s.ref_age; w.coarse = s.coarse; w.imu = s.imu;
@@ -145,11 +148,13 @@ int remote_recv_result(int fd, TrackerState &s, float &ms_total, std::vector<Tra
 {
     static char why[12], tune[16];  // сюда указывают s.ref_why и s.tune
     WireState w;
-    if (remote_recv(fd, &w, sizeof(w)) < 0 || w.magic != RESULT_MAGIC) return -1;
+    if (remote_recv(fd, &w.magic, sizeof(w.magic)) < 0 || w.magic != RESULT_MAGIC ||
+        remote_recv(fd, (char*)&w+4, sizeof(w)-4) < 0) return -1;
     if (dropped) *dropped = w.dropped;
     if (latency_ms) *latency_ms = w.latency_ms;
     if (w.dropped) return 0;        // пропущенный кадр: состояние трекера прежнее
     s = TrackerState();
+    s.algorithm=w.algorithm; s.initialized=w.initialized; s.no_height=w.no_height; s.phase=w.phase;
     s.points = w.points; s.tracked = w.tracked; s.cells = w.cells; s.ok = w.ok; s.mode = (TrackMode)w.mode;
     s.added = w.added; s.refs = w.refs; s.ref_age = w.ref_age; s.coarse = w.coarse; s.imu = w.imu;
     s.pred_run = w.pred_run; s.frames_ok = w.frames_ok; s.frames_pred = w.frames_pred;

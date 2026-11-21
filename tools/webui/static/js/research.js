@@ -126,7 +126,7 @@ $('#rs-result-clear').onclick = () => rsClearCache(rsTask).catch(e => toast(e.me
 function rsResult() {
   rsStop();
   rsDistance();
-  $('#rs-overlay').disabled = !!(rsData.options.metrics_only || rsData.options.board_video);
+  $('#rs-overlay').disabled = !!(rsData.options.metrics_only || rsData.options.board_video || rsData.options.stream_video);
   $('#rs-overlay').checked = !rsData.options.metrics_only;
   Object.entries(rsData.options).forEach(([name,value]) => {
     const field = $('#rs-form').elements.namedItem(name);
@@ -140,10 +140,10 @@ function rsResult() {
   $('#rs-csv').href = `/researchfile/${rsTask}/result.csv`;
   const s = rsData.summary;
   $('#rs-summary').textContent = `${rsData.options.name}, видео ${rsData.options.start_sec}–${rsData.options.end_sec} с. Вычисления: ${rsData.options.where === 'board' ? 'плата USB, KLT RVE + фаза' : 'ПК'}, копия фазы ${rsData.options.phase_w} px. `+
-    (rsData.options.masked ? 'Для пути выбрана masked phase. ' : '')+
+    (rsData.options.core ? 'Общий vo: выполняется только выбранный метод. ' : rsData.options.masked ? 'Для пути выбрана masked phase. ' : '')+
     (s && s.frames ? `Высота до 10 м: ${s.frames} кадров, H=${rsFmt(s.height_min)}–${rsFmt(s.height_max)} м; `+
-      `отклик старой фазы выше порога: ${s.confident} (${rsFmt(100*s.confident/s.frames,1)}%); `+
-      `медиана отклика ${rsFmt(s.response_median,3)}; старая фаза ${rsFmt(s.phase_ms_avg)} мс, KLT ${rsFmt(s.klt_ms_avg)} мс. `+
+      `отклик ${rsData.options.core ? 'фазы vo' : 'старой фазы'} выше порога: ${s.confident} (${rsFmt(100*s.confident/s.frames,1)}%); `+
+      `медиана отклика ${rsFmt(s.response_median,3)}; фаза ${rsFmt(s.phase_ms_avg)} мс${rsData.options.core ? '' : ', KLT '+rsFmt(s.klt_ms_avg)+' мс'}. `+
       `Почти нулевой сдвиг у ${s.near_zero} уверенных оценок. Высокий отклик сам по себе не доказывает точность.` : '');
   $('#rs-slider').max = rsData.frames.length - 1;
   $('#rs-slider').value = 0;

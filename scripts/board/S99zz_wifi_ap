@@ -1,0 +1,8 @@
+#!/bin/sh
+# @file S99zz_wifi_ap
+# @brief Включить автономную Wi-Fi точку после загрузки SDK. Запись и USB независимы.
+case "$1" in
+start|stop) [ ! -x /userdata/wifi_ap.sh ] || /userdata/wifi_ap.sh "$1";;
+restart) /userdata/wifi_ap.sh stop; sleep 1; /userdata/wifi_ap.sh start;;
+*) echo "Usage: $0 start|stop|restart"; exit 1;;
+esac

@@ -1,6 +1,6 @@
 # Common settings for all scripts. BOARD_IP can be overridden from the environment.
 PROJECT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-BOARD_IP=${BOARD_IP:-192.168.10.141}
+BOARD_IP=${BOARD_IP:-192.168.50.1}
 BOARD=root@$BOARD_IP
 REMOTE_DIR=/userdata
 APP=vo

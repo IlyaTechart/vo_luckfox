@@ -25,7 +25,7 @@ async function loadFlight() {
   } else {
     $("#fl-host").textContent = "· через " + (d.host === "luckfox-usb" ? "USB" : "Wi-Fi");
     tiles2("#fl-tiles", [[d.auto ? "ВКЛ" : "выкл", "автозапуск при включении"],
-      [d.rec ? (d.vo ? "идёт" : "ждёт 30 с") : "нет", "запись сейчас"],
+      [d.rec ? (d.vo ? "идёт" : "ожидает запуска vo") : "нет", "запись сейчас"],
       [(d.free_mb / 1024).toFixed(1) + " ГБ", `свободно (~${Math.round(d.free_mb / 30)} мин видео)`],
       [d.flights.length, "полётов на плате"]]);
     $("#fl-runlog").textContent = d.log.join("\n") || "(журнала записи ещё нет)";
@@ -220,9 +220,26 @@ async function flTrack(name) {
                 y2: { position: "right", title: { display: true, text: "высота, м" }, grid: { display: false } } } } });
 }
 
+/** @brief Показать готовое сравнение GPS/VO выбранного полёта, если оно рассчитано. */
+async function flComparison(name) {
+  const box = $("#fl-comparison"), frame = $("#fl-comparison-frame");
+  box.hidden = true;
+  frame.removeAttribute("src");
+  const url = `/flightfile/${encodeURIComponent(name)}/trajectory_compare.html`;
+  try {
+    const response = await fetch(url, { method: "HEAD", cache: "no-store" });
+    // Ответ предыдущего выбора не должен подменять текущий полёт.
+    if (flCur !== name || !response.ok) return;
+    $("#fl-comparison-link").href = url;
+    frame.src = url;
+    box.hidden = false;
+  } catch (_) { /* Остальные графики доступны и без готового сравнения. */ }
+}
+
 /** Графики и журнал выбранного полёта. */
 async function flPlot(name) {
   flCur = name;
+  flComparison(name);
   $("#fl-sel").textContent = "— " + name + " · загружаю…";
   const D = await (await fetch("/api/flight/data?name=" + encodeURIComponent(name))).json();
   if (!D.ok) { $("#fl-sel").textContent = "— " + D.msg; return; }

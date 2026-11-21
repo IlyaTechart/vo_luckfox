@@ -22,7 +22,7 @@
         <button id="btn-run">Запустить без видео</button>
         <button class="danger" id="btn-stop">■ Остановить</button>
       </div>
-      <p class="muted small">Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
+      <p class="muted small">На время просмотра автономная запись полёта останавливается; автозапуск после включения питания сохраняется. Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
         плата там видна (быстрее), иначе Wi-Fi.</p>
     </div>
 
@@ -47,6 +47,14 @@
           растёт (+), поднять на 1 м — высота +1 м. Курс без компаса медленно уплывает.</p>
       </div>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>Лазерная линейка JC02-1 <span id="m01-state" class="muted small">· проверка связи</span></h2>
+    <p>Расстояние до поверхности: <strong id="m01-distance">—</strong></p>
+    <p>Обмен по UART3 · время от загрузки платы</p>
+    <pre id="m01-trace" aria-label="Последняя команда и последние ответы UART3">Ожидание пакетов…</pre>
+    <div class="buttons"><button id="m01-listen">Слушать линейку (без vo)</button></div>
   </div>
 
   <div class="card">

@@ -163,7 +163,7 @@ static cv::Mat render_result(const cv::Mat &gray, const std::string &row)
     while (std::getline(input,value,',')) c.push_back(value);
     if (c.size()<38) return cv::Mat();
     cv::Mat image,band,canvas;
-    if (c[3]=="klt") {
+    if (c[3]=="klt" || (getenv("VO_CORE") && atoi(getenv("VO_CORE"))==1)) {
         klt_debug(gray,image,band,atoi(c[0].c_str())+1,atof(c[13].c_str()));
         cv::vconcat(band,image,canvas);
         return canvas;
@@ -189,6 +189,42 @@ static cv::Mat render_result(const cv::Mat &gray, const std::string &row)
     return canvas;
 }
 
+/** @brief Записать строку и опубликовать отладочный кадр или снимок для ПК.
+ * @param dir папка результата @param fd сокет платы либо -1 @param metrics_only только CSV
+ * @param local_video режим входа @param n номер кадра @param gray изображение
+ * @param row CSV @param ms время обработки @param out файл CSV @return 0 или код ошибки. */
+static int emit_result(const std::string &dir,int fd,int metrics_only,int local_video,int n,
+                       const cv::Mat &gray,const char *row,double ms,FILE *out)
+{
+        if (fd<0) { fputs(row,out); fflush(out); }
+        if (metrics_only && fd<0) return 0;
+        // Для длинного измерения нужны все результаты, но рисование/JPEG не участвуют в вычислении пути.
+        if (metrics_only && fd>=0) {
+            if (send_block(fd,row,strlen(row)) || send_block(fd,NULL,0)) return 20;
+            return 0;
+        }
+        tracker_snapshot();
+        if (fd>=0 && local_video==2) {
+            TrackerState snapshot;
+            std::vector<TrackerDrawPoint> points;
+            tracker_get_snapshot(snapshot,points);
+            if (send_block(fd,row,strlen(row)) || remote_send_result(fd,snapshot,(float)ms,points)) return 20;
+            return 0;
+        }
+        cv::Mat image=render_result(gray,row);
+        char file[80];
+        snprintf(file,sizeof(file),"/out_%06d.jpg",n);
+        if (fd>=0) {
+            std::vector<uchar> jpeg;
+            if (!cv::imencode(".jpg",image,jpeg) || send_block(fd,row,strlen(row)) ||
+                send_block(fd,jpeg.data(),jpeg.size())) return 20;
+        } else {
+            std::string temporary=dir+file+".tmp.jpg";
+            if (!cv::imwrite(temporary,image) || rename(temporary.c_str(),(dir+file).c_str())) return 5;
+        }
+    return 0;
+}
+
 /** @brief Обработать фрагмент; результат по каждой паре кадров и изображения с точками.
  * @param argc число аргументов @param argv параметры запуска @return 0 при успехе */
 static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, int local_video = 0)
@@ -198,6 +234,8 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     std::string dir = argv[1], mode = argv[2];
     double threshold = atof(argv[3]), min_response = atof(argv[5]);
     int pw = atoi(argv[4]);
+    int core=getenv("VO_CORE") && atoi(getenv("VO_CORE"))==1;
+    if (getenv("VO_METRICS_ONLY")) metrics_only=atoi(getenv("VO_METRICS_ONLY"))!=0;
     int use_masked = getenv("VO_PHASE_MASKED") && atoi(getenv("VO_PHASE_MASKED"))==1;
     double masked_overlap = getenv("VO_PHASE_MIN_OVERLAP") ? atof(getenv("VO_PHASE_MIN_OVERLAP")) : 0.5;
     double masked_crop = getenv("VO_PHASE_MIN_CROP") ? atof(getenv("VO_PHASE_MIN_CROP")) : 0.2;
@@ -215,6 +253,16 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     tracker_params()->heading_imu = atoi(argv[20]);
     tracker_params()->fill_async = 0;
     tracker_params()->auto_tune = atoi(argv[21]);
+    if (core) {
+        if (stop) { fprintf(stderr,"VO core: stillness gate is available only in comparison mode\n"); return 1; }
+        TrackerParams *tp=tracker_params();
+        tp->algorithm=mode=="phase"?VO_PHASE:mode=="height"?VO_HEIGHT:VO_KLT;
+        tp->height_threshold=threshold; tp->phase_width=pw; tp->phase_response=min_response;
+        tp->phase_overlap=masked_overlap; tp->phase_crop=masked_crop; tp->phase_psr=masked_psr;
+        tp->low_algorithm=std::string(argv[22])=="phase"?VO_PHASE:VO_KLT;
+        tp->high_algorithm=std::string(argv[23])=="phase"?VO_PHASE:VO_KLT;
+        tracker_reset();
+    }
     std::ifstream meta(dir + "/meta.csv");
     FILE *out = fd>=0 ? tmpfile() : fopen((dir + "/result.csv").c_str(), "w");
     if ((fd<0 && !meta) || !out) return 2;
@@ -243,9 +291,12 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             if (local_video==1) {
                 if (fread(gray.data,1,gray.total(),stdin)!=gray.total()) return 18;
             } else if (remote_recv(fd,gray.data,gray.total())) return 18;
+        } else if (local_video==3) {
+            gray.create(540,960,CV_8UC1);
+            if (fread(gray.data,1,gray.total(),stdin)!=gray.total()) return 18;
         } else gray = cv::imread(dir + file, cv::IMREAD_GRAYSCALE);
         if (gray.empty()) { fclose(out); return 4; }
-        if (local_video) {
+        if (local_video==1 || local_video==2) {
             double now=cv::getTickCount()/cv::getTickFrequency();
             if (n==1) { replay_wall=now; replay_time=v[0]; }
             double delay=v[0]-replay_time-(now-replay_wall);
@@ -276,6 +327,31 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
         rve_lk_slot_written(lk,slot);
         gray = rve_lk_slot_mat(lk,slot);
 #endif
+        if (core) {
+            double h=std::isfinite(v[4]) && v[4]+h0>0 ? v[4]+h0 : NAN;
+            tracker_update(gray,slot,v[0],imu.valid?&imu:NULL,h);
+            const TrackerState *s=tracker_state();
+            double dx=s->X-last_x, dy=s->Y-last_y;
+            last_x=s->X; last_y=s->Y;
+            if (std::isfinite(h)) { xm+=dx*h/f; ym+=dy*h/f; }
+            bool phase=s->algorithm==VO_PHASE;
+            const char *status=s->no_height?"NO_HEIGHT":s->initialized?"INIT":
+                               s->mode==TM_OK?"OK":s->mode==TM_PRED?"PRED":"LOST";
+            double ms=(cv::getTickCount()-begin)*1000/cv::getTickFrequency();
+            const PhaseInfo &q=s->phase;
+            // Не вычислявшийся метод обозначаем NaN / OFF, а не ложным нулевым сдвигом.
+            char row[2048];
+            snprintf(row,sizeof(row),"%d,%.6f,%.5f,%s,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.3f,%.5f,%.5f,%.5f,%.5f,%d,0,%.3f,%.3f,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.3f,%.5f,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+                n-1,v[0],h,phase?"masked":"klt",status,dx,dy,phase?NAN:dx,phase?NAN:dy,
+                phase?dx:NAN,phase?dy:NAN,phase?q.response:NAN,s->m.inliers,ms,s->X,s->Y,
+                std::isfinite(h)?xm:NAN,std::isfinite(h)?ym:NAN,s->imu,phase?NAN:ms,phase?q.ms:NAN,
+                phase?"OFF":status,phase?dx:NAN,phase?dy:NAN,phase?q.response:NAN,
+                phase?q.overlap:NAN,phase?q.crop:NAN,phase?q.psr:NAN,phase?q.ms:NAN,q.reference_yaw,
+                phase?status:"OFF",-q.dx,-q.dy,min_response,masked_overlap,masked_crop,masked_psr);
+            int code=emit_result(dir,fd,metrics_only,local_video,n,gray,row,ms,out);
+            if (code) { fclose(out); return code; }
+            continue;
+        }
         tracker_update(gray, slot, v[0], imu.valid ? &imu : NULL);
         double phase_begin = cv::getTickCount();
         double klt_ms = (phase_begin-begin)*1000/cv::getTickFrequency();
@@ -356,27 +432,8 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             s->mode==TM_OK ? "OK" : s->mode==TM_PRED ? "PRED" : "LOST",mx,my,
             masked_result.response,masked_result.overlap,masked_result.crop,masked_result.psr,masked_ms,masked_result.reference_yaw,masked_status,
             -selected_delta.x,-selected_delta.y,min_response,masked_overlap,masked_crop,masked_psr);
-        if (fd<0) fputs(row,out);
-        // Для длинного измерения нужны все результаты, но рисование/JPEG не участвуют в вычислении пути.
-        if (metrics_only && fd>=0) {
-            if (send_block(fd,row,strlen(row)) || send_block(fd,NULL,0)) return 20;
-            continue;
-        }
-        tracker_snapshot();
-        if (fd>=0 && local_video==2) {
-            TrackerState snapshot;
-            std::vector<TrackerDrawPoint> points;
-            tracker_get_snapshot(snapshot,points);
-            if (send_block(fd,row,strlen(row)) || remote_send_result(fd,snapshot,(float)ms,points)) return 20;
-            continue;
-        }
-        cv::Mat image=render_result(gray,row);
-        snprintf(file,sizeof(file),"/out_%06d.jpg",n);
-        if (fd>=0) {
-            std::vector<uchar> jpeg;
-            if (!cv::imencode(".jpg",image,jpeg) || send_block(fd,row,strlen(row)) ||
-                send_block(fd,jpeg.data(),jpeg.size())) return 20;
-        } else if (!cv::imwrite(dir+file,image)) { fclose(out); return 5; }
+        int code=emit_result(dir,fd,metrics_only,local_video,n,gray,row,ms,out);
+        if (code) { fclose(out); return code; }
     }
     fclose(out);
 #ifdef RESEARCH_BOARD
@@ -390,6 +447,8 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
  * @param argc число аргументов @param argv параметры @return код завершения. */
 int main(int argc, char **argv)
 {
+    if (argc==25 && !strcmp(argv[24],"--raw-stdin"))
+        return run_frames(24,argv,-1,0,3);
     if (argc==26 && !strcmp(argv[24],"--board-stream"))
         return board_client(argv,argv[25],0,2);
     if (argc==26 && !strcmp(argv[24],"--board-video"))

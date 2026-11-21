@@ -3,7 +3,7 @@
 #     Usage: ./scripts/flight.sh install   — copy vo, mav_test, vo.cfg, flight_run.sh and the autostart script to the board
 #            ./scripts/flight.sh on        — record automatically on every power-on (creates /userdata/flight.enable)
 #            ./scripts/flight.sh off       — no autostart; also stops a recording that is running now
-#            ./scripts/flight.sh start     — start recording now (30 s delay, as after power-on) — for a test
+#            ./scripts/flight.sh start     — start recording now (once Linux uptime reaches 10 s) — for a test
 #            ./scripts/flight.sh stop      — stop the recording now
 #            ./scripts/flight.sh status    — autostart on/off, running or not, free space, last flight, log
 #            ./scripts/flight.sh list      — flights on the board: duration, OK %, size
@@ -21,13 +21,13 @@ install)
     [ -f build/vo ] || { echo "build/vo not found: BUILD_TYPE=Release ./scripts/build.sh"; exit 1; }
     # остановить запись и дождаться, пока vo выйдет (иначе файл программы занят и не перезаписывается)
     $SSHB "touch /tmp/flight.stop; killall -q -INT vo; i=0; while pidof vo > /dev/null && [ \$i -lt 20 ]; do sleep 0.5; i=\$((i+1)); done; true"
-    scp -q $SSH_OPTS build/vo build/mav_test vo.cfg scripts/board/flight_run.sh $H:/userdata/ &&
+    scp -q $SSH_OPTS build/vo build/mav_test build/m01_test vo.cfg scripts/board/flight_run.sh $H:/userdata/ &&
     scp -q $SSH_OPTS scripts/board/S99vo_flight $H:/etc/init.d/S99vo_flight &&
-    $SSHB "chmod +x /userdata/vo /userdata/mav_test /userdata/flight_run.sh /etc/init.d/S99vo_flight; mkdir -p /flights; sync" &&
+    $SSHB "chmod +x /userdata/vo /userdata/m01_test /userdata/mav_test /userdata/flight_run.sh /etc/init.d/S99vo_flight; mkdir -p /flights; sync" &&
     echo "installed on $H (autostart: ./scripts/flight.sh on)"
     ;;
 on)
-    $SSHB "touch /userdata/flight.enable; sync" && echo "autostart ON: recording starts 30 s after every power-on"
+    $SSHB "touch /userdata/flight.enable; sync" && echo "autostart ON: recording starts once Linux uptime reaches 10 s"
     ;;
 off)
     $SSHB "rm -f /userdata/flight.enable; touch /tmp/flight.stop; killall -q -INT vo; sleep 2; sync; true"

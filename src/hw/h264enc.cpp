@@ -37,8 +37,20 @@ static int       enc_w, enc_h;                  ///< размер кадра
 static int       vir_h;                         ///< высота плоскости Y в памяти (кратна 16)
 static int       opened = 0;                    ///< 1 — канал кодера создан
 
+static FILE *index_file=NULL; ///< журнал только реально записанных кадров
+static uint64_t video_number=0, video_bytes=0; ///< счётчик кадров и байтов
+static int frame_ids[NUM_BUFS]; ///< идентификатор кадра VO
+static uint64_t capture_times[NUM_BUFS]; ///< метка камеры, нс
+
+void h264enc_set_index(FILE *f)
+{
+    index_file=f; video_number=video_bytes=0;
+    if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length\n");
+}
+
 int h264enc_open(int w, int h, int kbps)
 {
+    ready_buf=-1; stopping=0;
     enc_w = w;
     enc_h = h;
     vir_h = (h + 15) & ~15;     // кодер работает блоками 16×16, высоту в памяти выравниваем
@@ -103,7 +115,8 @@ int h264enc_begin(cv::Mat &y, cv::Mat &uv)
     for (int i = 0; i < NUM_BUFS && buf < 0; i++)
         if (state[i] == FREE) buf = i;
     for (int i = 0; i < NUM_BUFS && buf < 0; i++)
-        if (state[i] == READY) buf = i;
+        if (!index_file && state[i] == READY) buf = i;
+    if (stopping || (index_file && ready_buf>=0)) buf=-1;
     if (buf >= 0) {
         state[buf] = FILLING;
         if (ready_buf == buf) ready_buf = -1;
@@ -129,12 +142,19 @@ void h264enc_buf_for_cpu(int buf)
     RK_MPI_SYS_MmzFlushCache(blks[buf], RK_TRUE);
 }
 
-void h264enc_commit(int buf)
+void h264enc_cancel(int buf)
+{
+    pthread_mutex_lock(&mtx); state[buf]=FREE; pthread_mutex_unlock(&mtx);
+}
+
+void h264enc_commit(int buf, int frame_id, uint64_t capture_ns)
 {
     // Процессор писал через кэш — выталкиваем данные в память, чтобы их увидел кодер
     // (RK_FALSE = «дальше память будет читать устройство»).
     RK_MPI_SYS_MmzFlushCache(blks[buf], RK_FALSE);
     pthread_mutex_lock(&mtx);
+    if (ready_buf>=0 && ready_buf!=buf) state[ready_buf]=FREE;
+    frame_ids[buf]=frame_id; capture_times[buf]=capture_ns;
     state[buf] = READY;
     ready_buf = buf;
     pthread_cond_signal(&cond);     // разбудить поток видео
@@ -147,9 +167,11 @@ int h264enc_run_once(FILE *out)
     pthread_mutex_lock(&mtx);
     while (ready_buf < 0 && !stopping)
         pthread_cond_wait(&cond, &mtx);
-    if (stopping) { pthread_mutex_unlock(&mtx); return 1; }
+    if (stopping && ready_buf<0) { pthread_mutex_unlock(&mtx); return 1; }
     int buf = ready_buf;
     ready_buf = -1;
+    int frame_id=frame_ids[buf];
+    uint64_t capture_ns=capture_times[buf];
     state[buf] = ENCODING;
     pthread_mutex_unlock(&mtx);
 
@@ -157,6 +179,7 @@ int h264enc_run_once(FILE *out)
     VIDEO_FRAME_INFO_S vframe;
     memset(&vframe, 0, sizeof(vframe));
     vframe.stVFrame.pMbBlk        = blks[buf];
+    vframe.stVFrame.u64PTS = capture_ns/1000;
     vframe.stVFrame.u32Width      = enc_w;
     vframe.stVFrame.u32Height     = enc_h;
     vframe.stVFrame.u32VirWidth   = enc_w;
@@ -166,6 +189,7 @@ int h264enc_run_once(FILE *out)
     VENC_STREAM_S stream;
     VENC_PACK_S   pack;
     memset(&stream, 0, sizeof(stream));
+    memset(&pack, 0, sizeof(pack));
     stream.pstPack = &pack;
     int ok = RK_MPI_VENC_SendFrame(VENC_CH, &vframe, 1000) == RK_SUCCESS &&
              RK_MPI_VENC_GetStream(VENC_CH, &stream, 1000) == RK_SUCCESS;
@@ -177,11 +201,21 @@ int h264enc_run_once(FILE *out)
     if (!ok) return -1;
 
     // 4. Пишем сжатые данные и возвращаем их память кодеру.
+    // На этой версии rockit Handle2VirAddr уже даёт начало пакета (как в примере SDK):
+    // прибавление u32Offset повторно повреждает H.264 — проверено полным декодированием.
     size_t len = pack.u32Len;
     size_t written = fwrite(RK_MPI_MB_Handle2VirAddr(pack.pMbBlk), 1, len, out);
-    fflush(out);
+    int flushed=fflush(out);
+    int indexed=1;
+    if (index_file && written==len && !flushed) {
+        indexed= fprintf(index_file,"%llu,%d,%llu,%llu,%llu,%zu\n",
+            (unsigned long long)video_number,frame_id,(unsigned long long)capture_ns,
+            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len)>0;
+        if (fflush(index_file)) indexed=0;
+    }
+    ++video_number; video_bytes+=written;
     RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
-    return written == len ? 0 : -1;
+    return written == len && !flushed && indexed ? 0 : -1;
 }
 
 void h264enc_stop(void)

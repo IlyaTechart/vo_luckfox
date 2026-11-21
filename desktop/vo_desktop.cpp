@@ -273,11 +273,16 @@ int main(int argc0, char **argv0)
     float prep_ms = 4;              // …время подготовки кадра в vo (RGA), мс
     int gyro = 0;       // 1 — трекер получает углы эмулированного гироскопа (включают ключи --gyro-…)
     int gyro_set = -1;  // --gyro 1 / 0 — явно включить или выключить (сильнее, чем --gyro-…); -1 — не задано
+    double input_height=-1; ///< Явная высота для испытания диспетчера; не читается из MP4.
     int nolog = 0;      // 1 — не писать логи в desktop/logs
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : "";
-        if (!strcmp(a, "-w")) { sp.w = atoi(v); i++; }
+        int parsed=tracker_option(a,v);
+        if (parsed<0) { fprintf(stderr,"invalid %s value %s\n",a,v); return 1; }
+        if (parsed) { i++; continue; }
+        if (!strcmp(a,"--height")) { input_height=atof(v); i++; }
+        else if (!strcmp(a, "-w")) { sp.w = atoi(v); i++; }
         else if (!strcmp(a, "-h")) { sp.h = atoi(v); i++; }
         else if (!strcmp(a, "--scale")) { sp.scale = (float)atof(v); i++; }
         else if (!strcmp(a, "--period")) { sp.period = atof(v); i++; }
@@ -407,7 +412,9 @@ int main(int argc0, char **argv0)
         const TrackerParams *tp = tracker_params();
         RemoteConfig c = { REMOTE_CONFIG_MAGIC, fp->detect_w, fp->quality, fp->cell_quality, fp->min_eig, fp->edge_ratio,
                            tp->rot_max_deg, tp->shift_frac, tp->min_keep, tp->shift_only_guess, tp->fill_async,
-                           tp->auto_tune, rve_mineig, realtime, cam_queue, prep_ms };
+                           tp->auto_tune, rve_mineig, realtime, cam_queue,
+                           tp->algorithm,tp->phase_width,tp->heading_imu,tp->height_threshold,
+                           tp->phase_response,tp->phase_overlap,tp->phase_crop,tp->phase_psr,prep_ms };
         if (remote_send(bfd, &c, sizeof(c)) < 0) { fprintf(stderr, "board: cannot send settings\n"); return 1; }
         say("  KLT: RVE on the board %s (frames over the network), RVE MinEigThr %d, %s\n", board_host, rve_mineig,
             realtime ? cv::format("like a camera (%.0f frames/s, queue %d, prep %.1f ms)", fps, cam_queue, prep_ms).c_str()
@@ -483,7 +490,7 @@ int main(int argc0, char **argv0)
         if (bfd >= 0) {
             // Кадр на плату, ответ — состояние её трекера и точки.
             RemoteFrame h = { REMOTE_FRAME_MAGIC, in.cols, in.rows, 0, t, gyro ? (float)synth_focal() : 0.0f,
-                              imu.valid, (float)imu.roll, (float)imu.pitch, (float)imu.yaw };
+                              imu.valid, (float)input_height, (float)imu.roll, (float)imu.pitch, (float)imu.yaw };
             cv::Mat g = in.isContinuous() ? in : in.clone();
             float ms_board = 0, lat = 0;
             TrackerState r;
@@ -507,8 +514,7 @@ int main(int argc0, char **argv0)
             frame_lat = lat;
             tt = ms_board;
         } else {
-            if (imu.valid) tracker_update(in, slot, t, &imu);
-            else tracker_update(in, slot, t);
+            tracker_update(in,slot,t,imu.valid?&imu:NULL,input_height);
             tt = (cv::getTickCount() - tt0) * 1000.0 / cv::getTickFrequency();
         }
         const TrackerState *tsn = bfd >= 0 ? &rst : tracker_state();

@@ -109,7 +109,8 @@ static int board_serve(int port)
     if (fd < 0) { RK_MPI_SYS_Exit(); return 1; }
     // Сначала — настройки трекера и поиска от ПК.
     RemoteConfig c;
-    if (remote_recv(fd, &c, sizeof(c)) < 0 || c.magic != REMOTE_CONFIG_MAGIC) {
+    if (remote_recv(fd, &c.magic, sizeof(c.magic)) < 0 || c.magic != REMOTE_CONFIG_MAGIC ||
+        remote_recv(fd,(char*)&c+4,sizeof(c)-4)<0) {
         fprintf(stderr, "vo_synth: no settings from the PC\n");
         close(fd);
         RK_MPI_SYS_Exit();
@@ -121,6 +122,9 @@ static int board_serve(int port)
     fp->min_eig = c.min_eig; fp->edge_ratio = c.edge_ratio;
     tp->rot_max_deg = c.rot_max_deg; tp->shift_frac = c.shift_frac; tp->min_keep = c.min_keep;
     tp->shift_only_guess = c.shift_only_guess; tp->fill_async = c.fill_async; tp->auto_tune = c.auto_tune;
+    tp->algorithm=c.algorithm; tp->phase_width=c.phase_width; tp->heading_imu=c.heading_imu;
+    tp->height_threshold=c.height_threshold; tp->phase_response=c.phase_response;
+    tp->phase_overlap=c.phase_overlap; tp->phase_crop=c.phase_crop; tp->phase_psr=c.phase_psr;
     rve_lk_set_min_eig(c.rve_min_eig);      // до rve_lk_open (он берёт порог при открытии)
     fprintf(stderr, "vo_synth: settings: fdw %d feig %g fq %g fcq %g fedge %g | rot-max %g min-keep %d auto-tune %d "
             "fill-async %d | RVE MinEigThr %d | %s\n", fp->detect_w, fp->min_eig, fp->quality, fp->cell_quality,
@@ -142,7 +146,8 @@ static int board_serve(int port)
     double lat_sum = 0, lat_max = 0, busy_sum = 0, t_first = -1, t_last = 0;
     for (;;) {
         RemoteFrame h;
-        if (remote_recv(fd, &h, sizeof(h)) < 0 || h.magic != REMOTE_FRAME_MAGIC || h.end) break;
+        if (remote_recv(fd,&h.magic,sizeof(h.magic))<0 || h.magic!=REMOTE_FRAME_MAGIC ||
+            remote_recv(fd,(char*)&h+4,sizeof(h)-4)<0 || h.end) break;
         if (!lk) {      // размер кадра узнаём из первого сообщения
             lk = rve_lk_open(h.w, h.h);
             lk_small = h.w >= 960 ? rve_lk_open(h.w / 6, h.h / 6) : NULL;
@@ -175,9 +180,9 @@ static int board_serve(int port)
         int64 t0 = cv::getTickCount();
         if (h.imu_valid) {
             ImuSample imu = { 1, h.roll, h.pitch, h.yaw };
-            tracker_update(in, slot, h.t, &imu);
+            tracker_update(in, slot, h.t, &imu, h.height);
         } else {
-            tracker_update(in, slot, h.t);
+            tracker_update(in, slot, h.t, NULL, h.height);
         }
         double ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
         ms_sum += ms;

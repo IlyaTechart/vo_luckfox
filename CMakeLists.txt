@@ -22,8 +22,8 @@ find_package(OpenCV REQUIRED)
 set(MEDIA_DIR ${CMAKE_SOURCE_DIR}/../luckfox-pico/media/out)
 
 # Повторный анализ реального полёта: кадры с ПК по TCP 9001, KLT RVE + фаза на плате.
-add_executable(flight_research desktop/flight_research.cpp desktop/phase_masked.cpp desktop/remote.cpp
-    src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/conditions.cpp src/debug/overlay.cpp
+add_executable(flight_research desktop/flight_research.cpp desktop/remote.cpp
+    src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/phase_masked.cpp src/vo/conditions.cpp src/debug/overlay.cpp
     src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
 target_compile_definitions(flight_research PRIVATE RESEARCH_BOARD=1)
 target_include_directories(flight_research PRIVATE desktop src/vo src/hw src/debug
@@ -45,9 +45,11 @@ set(VO_SOURCES
     src/hw/h264enc.cpp
     src/vo/feature_grid.cpp
     src/vo/motion.cpp
-    src/vo/tracker.cpp
+    src/vo/tracker.cpp src/vo/phase_masked.cpp
     src/vo/conditions.cpp
     src/vo/snaplog.cpp
+    src/hw/m01_scale.c
+    src/hw/m01.c
     src/hw/mavlink_rx.cpp
     src/debug/overlay.cpp
 )
@@ -80,7 +82,7 @@ target_link_libraries(fill_bench ${OpenCV_LIBS} pthread)
 # vo_synth: трекер vo для синтетики — кадры рисует ПК-стенд (desktop/vo_desktop --board), плата считает тем же
 # трекером с KLT на RVE и отвечает по TCP 9000 (desktop/remote.h). Запуск с ПК: scripts/synth_usb.sh
 add_executable(vo_synth src/app/vo_synth_main.cpp desktop/remote.cpp
-               src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/conditions.cpp src/debug/overlay.cpp
+               src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/phase_masked.cpp src/vo/conditions.cpp src/debug/overlay.cpp
                src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
 target_include_directories(vo_synth PRIVATE desktop src/hw src/vo src/debug
                            ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
@@ -89,6 +91,10 @@ target_link_libraries(vo_synth ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${ME
 target_link_options(vo_synth PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
 
 # Проверка связки «полётный контроллер → плата» по MAVLink: ./mav_test /dev/ttyS3 115200
+add_executable(m01_test tools/m01_test.c src/hw/m01.c)
+target_include_directories(m01_test PRIVATE src/hw)
+target_link_libraries(m01_test PRIVATE pthread)
+
 add_executable(mav_test tools/mav_test.cpp src/hw/mavlink_rx.cpp)
 target_include_directories(mav_test PRIVATE src/hw)
 target_link_libraries(mav_test pthread)

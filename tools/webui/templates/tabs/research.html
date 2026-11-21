@@ -37,7 +37,8 @@
             <label>Смена опорного: поворот, ° <input name="rot_max" type="number" min="0.1" max="90" step="0.1" value="1.5" required></label>
             <label><input name="auto_tune" type="checkbox"> Автоподстройка поиска точек</label>
           </div>
-          <p class="muted small">Обе оценки вычисляются для сравнения. Выбранный режим задаёт приращение пути.
+          <label><input name="core" type="checkbox" checked> Общий алгоритм vo (ПК и плата)</label>
+          <p class="muted small">В общем алгоритме работает только выбранный метод. Без этой галочки — прежнее сравнение KLT и двух вариантов фазы.
             Переключение по высоте всегда с гистерезисом ±1 м: вниз — ниже порога −1 м, вверх — выше порога +1 м;
             внутри зоны сохраняется текущий режим.
             При отсутствии высоты режим «По высоте» останавливает накопление пути. Каждый фрагмент начинает трекер заново.</p>
@@ -91,10 +92,10 @@
     </div>
   </div>
   <div class="card" id="rs-live" hidden>
-    <h2>Обработка на плате — прямой просмотр</h2>
+    <h2>Обработка видео — прямой просмотр</h2>
     <button type="button" id="rs-live-stop">Остановить просмотр</button>
     <p id="rs-live-status">Ожидание первого кадра…</p>
-    <img id="rs-live-image" alt="Текущий отладочный кадр с платы" style="width:100%;height:auto">
+    <img id="rs-live-image" alt="Текущий отладочный кадр" style="width:100%;height:auto">
     <pre id="rs-live-gps" class="status-line"></pre>
     <p id="rs-live-distance"></p>
     <p class="muted small">GPS связан с кадром по времени журнала платы, не по времени его получения браузером.

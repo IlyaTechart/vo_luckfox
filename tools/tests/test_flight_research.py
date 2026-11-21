@@ -3,6 +3,7 @@
 Запуск: tools/webui/.venv/bin/python -m unittest discover -s tools/tests.
 """
 import csv
+import json
 import os
 from pathlib import Path
 import random
@@ -21,6 +22,32 @@ import research
 
 class FlightResearchTests(unittest.TestCase):
     """@brief Проверки данных и вычислительной части без подключения платы."""
+
+    def test_live_ignores_unpublished_jpeg(self):
+        """@brief Временный JPEG не обрывает MJPEG и не ломает счётчик готовых кадров."""
+        with tempfile.TemporaryDirectory() as temp:
+            task='a'*32
+            path=Path(temp)/task
+            path.mkdir()
+            jpeg=b'\xff\xd8published\xff\xd9'
+            (path/'out_000001.jpg').write_bytes(jpeg)
+            (path/'out_000002.jpg.tmp.jpg').write_bytes(b'unfinished')
+            (path/'sync.json').write_text(json.dumps({'video_times':[0,.1],'meta':[{},{}],
+                'options':{'name':'test','unmatched_rows':0}}))
+            (path/'result.csv').write_text('index,t,x_m,y_m,algorithm,status\n0,10,0,0,masked,INIT\n1,10.1,1,0,masked,OK\n')
+            app=Flask(__name__)
+            app.register_blueprint(research.bp)
+            with patch.object(research,'CACHE',Path(temp)),patch.object(research,'STATE',{'running':False,'id':task}), \
+                 patch.object(research,'LIVE_CACHE',{}),patch.object(research,'rows',return_value=[]), \
+                 patch.object(research,'compare_distance',return_value={'available':False}):
+                client=app.test_client()
+                response=client.get('/research-live/'+task+'.mjpg')
+                self.assertEqual(response.status_code,200)
+                self.assertIn(jpeg,response.data)
+                self.assertNotIn(b'unfinished',response.data)
+                snapshot=client.get('/api/research/live/'+task).get_json()
+                self.assertEqual(snapshot['frame'],1)
+                self.assertEqual(snapshot['video_time'],0)
 
     def test_cache_cleanup(self):
         """@brief Очистка ограничена кэшем; работает по ID/целиком и блокируется во время расчёта."""
@@ -107,7 +134,10 @@ class FlightResearchTests(unittest.TestCase):
                 self.assertEqual([r['video_time'] for r in fr],[.2,.3,.4,.5,.6,.7,.8])
                 self.assertEqual([r['frame'] for r in fr],list(range(4,17,2)))
                 self.assertEqual([r['t'] for r in fr],[10.4,10.6,10.8,11,11.2,11.4,11.6])
-                with client.get(f'/researchfile/{state["id"]}/000003.png') as response:
+                self.assertTrue(state['result']['options']['core'])
+                self.assertTrue(state['result']['options']['stream_video'])
+                self.assertFalse((Path(temp)/'cache'/state['id']/'000003.png').exists())
+                with client.get(f'/researchfile/{state["id"]}/out_000003.jpg') as response:
                     self.assertEqual(response.status_code,200)
                 csv_result = research.rows(Path(temp)/'cache'/state['id']/'result.csv')
                 self.assertEqual(csv_result[-1]['video_time'],'0.8')

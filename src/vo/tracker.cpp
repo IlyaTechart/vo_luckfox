@@ -1,6 +1,6 @@
 /**
  * @file tracker.cpp
- * @brief Реализация трекера: KLT от опорного кадра, RANSAC, путь, смена опорного кадра.
+ * @brief Общий диспетчер KLT/фазы и путь; ниже описана ветка KLT от опорного кадра.
  *
  * Схема «от опорного кадра». Один кадр запоминается как опорный, на нём — точки. Каждый новый
  * кадр сравнивается не с прошлым, а с опорным: KLT ищет точки опорного кадра в новом, RANSAC
@@ -68,12 +68,14 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <pthread.h>
 #include <vector>
 #include <algorithm>
 #include <opencv2/video.hpp>
 #include "tracker.h"
+#include "phase_masked.h"
 #include "feature_grid.h"
 #include "conditions.h"
 #include "rve_lk.h"
@@ -121,6 +123,18 @@ struct RefPoint {
 };
 
 static RveLk       *lk_full = NULL;         ///< KLT на RVE для кадра алгоритма (NULL — OpenCV)
+static cv::Rect current_spot, reference_spot; ///< Области M01 в координатах исходных кадров KLT.
+
+/** @brief Пересекает ли окно слежения маску M01.
+ * @param[in] spot Засветка опорного или текущего кадра. @param[in] p Центр окна.
+ * @param[in] pad Запас в пикселях исходного кадра. @return true при пересечении.
+ */
+static bool spot_hit(cv::Rect spot, cv::Point2f p, int pad)
+{
+    return !spot.empty() && p.x >= spot.x-pad && p.x < spot.br().x+pad &&
+           p.y >= spot.y-pad && p.y < spot.br().y+pad;
+}
+
 static RveLk       *lk_small = NULL;        ///< KLT на RVE для маленьких копий ×1/COARSE (NULL — OpenCV)
 static int          ref_small_ok = 0;       ///< 1 — маленькая копия опорного кадра уже сделана
 static cv::Mat      ref_small_cpu;          ///< маленькая копия опорного кадра (режим -cpu)
@@ -307,6 +321,7 @@ const TrackerState *tracker_state(void)
  */
 static void new_ref(const cv::Mat &gray, int slot, double t, const std::vector<RefPoint> &keep)
 {
+    reference_spot = current_spot;
     ref_slot = slot;
     if (slot >= 0)
         ref = gray;             // ячейку больше не перезаписываем, пока кадр опорный
@@ -355,8 +370,10 @@ static void fill_ref(cv::Size size, float b, int all = 0)
     }
     std::vector<cv::Point2f> p(rp.size());
     for (size_t i = 0; i < rp.size(); i++) p[i] = rp[i].p;
-    st.added += features_fill(ref, p, allow, all);
+    features_fill(ref, p, allow, all);
     for (size_t i = rp.size(); i < p.size(); i++) {
+        if (spot_hit(reference_spot, p[i], WIN/2)) continue;
+        ++st.added;
         RefPoint r;
         r.id = ++next_pt_id;
         r.p = p[i];
@@ -470,6 +487,8 @@ static void fill_finish(void)
     st.ms_fill_bg = fill_ms;
     if (fill_gen == st.refs) {
         for (size_t i = fill_old; i < fill_pts.size(); i++) {
+            if (spot_hit(reference_spot, fill_pts[i], WIN/2)) continue;
+            ++st.added;
             RefPoint r;
             r.id = ++next_pt_id;
             r.p = fill_pts[i];
@@ -481,7 +500,7 @@ static void fill_finish(void)
             r.trail.assign(1, r.q);
             rp.push_back(r);
         }
-        st.added = (int)(fill_pts.size() - fill_old);
+
     }
     fill_img.release();
     pthread_mutex_unlock(&fill_mtx);
@@ -598,6 +617,8 @@ static int coarse_motion(const cv::Mat &gray, int slot, cv::Point2f center, cons
     for (size_t i = 0; i < qs.size(); i++) {
         if (!status[i] || qs[i].x < b || qs[i].y < b || qs[i].x >= sw - b || qs[i].y >= sh - b) continue;
         cv::Point2f qf = from_small(qs[i]);
+        if (spot_hit(reference_spot, rp[i].p, COARSE*WIN/2) ||
+            spot_hit(current_spot, qf, COARSE*WIN/2)) continue;
         p1.push_back(lvl_ref(rp[i].p));
         q1.push_back(lvl_cur(qf));
         q1raw.push_back(qf);
@@ -744,11 +765,111 @@ static void emergency_fill(cv::Size size, float b)
     at_frames = at_inl_sum = at_ok = at_added = at_unseen = 0;     // обычная подстройка — с чистого счёта
 }
 
-void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *imu)
+static MaskedPhaseState phase_state; ///< Предыдущая малая копия; полного дополнительного кадра нет.
+static const int PHASE_ANCHORS = 10; ///< Ёмкость кольца принятых опор.
+static const double PHASE_RECOVERY_SECONDS = .2; ///< Предел возраста опоры, с.
+static const double PHASE_HINT_SECONDS = .15; ///< Срок доверия скорости после принятого измерения.
+/** @brief Опора с известной накопленной позицией в общих пиксельных осях. */
+struct PhaseAnchor {
+    MaskedPhaseState state; ///< Малая копия и ориентация, независимо от соседней пары.
+    double time = -1;       ///< Время опоры; -1 — пустая запись.
+    double x = 0, y = 0;    ///< Принятая позиция на момент опоры.
+    double quality = 0;    ///< Отклик принятого измерения.
+    int frame = 0;         ///< Номер кадра внутри текущей фазовой серии.
+};
+static PhaseAnchor phase_anchors[PHASE_ANCHORS]; ///< Кольцо последних принятых кадров.
+static int phase_anchor_write = 0, phase_frame = 0; ///< Индекс записи и счётчик кадров.
+static cv::Point2d phase_rate; ///< Скорость камеры в общих пиксельных осях, только по измерениям.
+static double phase_rate_time = -1; ///< Время последнего принятого измерения скорости.
+static int phase_rate_samples = 0; ///< Для прогноза требуются минимум две принятые оценки.
+
+/** @brief Сбросить кольцо и прогноз, не меняя накопленную позицию. */
+static void phase_history_clear(void)
+{
+    for (int i=0;i<PHASE_ANCHORS;i++) phase_anchors[i]=PhaseAnchor();
+    phase_anchor_write=phase_frame=phase_rate_samples=0;
+    phase_rate=cv::Point2d(); phase_rate_time=-1;
+}
+
+/** @brief Перевести прогноз движения камеры в сдвиг текстуры опорного кадра.
+ * @param movement движение в общих осях @param yaw курс опоры @return сдвиг текстуры. */
+static cv::Point2d phase_texture_hint(cv::Point2d movement,double yaw)
+{
+    double c=cos(yaw), s=sin(yaw);
+    return cv::Point2d(-c*movement.x-s*movement.y,s*movement.x-c*movement.y);
+}
+
+static int selected_algorithm = -1;  ///< -1 — первый кадр или сброс.
+static int height_low = -1;          ///< Запомненный диапазон высоты; гистерезис ±1 м.
+static double dispatch_time = -1;    ///< Метка предыдущего кадра, для обнаружения разрывов.
+static cv::Size dispatch_size;       ///< Размер предыдущего кадра.
+static double phase_yaw_offset = 0;  ///< Привязка IMU к общему курсу при включении фазы.
+
+int tracker_option(const char *key, const char *value)
+{
+    while (*key == '-') key++;
+    if (!strcmp(key, "vo-mode")) {
+        if (!strcmp(value,"klt")) tp_.algorithm=VO_KLT;
+        else if (!strcmp(value,"phase")) tp_.algorithm=VO_PHASE;
+        else if (!strcmp(value,"height")) tp_.algorithm=VO_HEIGHT;
+        else return -1;
+        return 1;
+    }
+    if (strcmp(key,"vo-height") && strcmp(key,"phase-width") && strcmp(key,"phase-response") &&
+        strcmp(key,"phase-overlap") && strcmp(key,"phase-crop") && strcmp(key,"phase-psr")) return 0;
+    char *end = NULL;
+    double v = strtod(value,&end);
+    if (!*value || *end || !std::isfinite(v)) return -1;
+    if (!strcmp(key,"vo-height")) { if (v<=0) return -1; tp_.height_threshold=v; }
+    else if (!strcmp(key,"phase-width")) { if (v<32 || v>512 || v!=floor(v)) return -1; tp_.phase_width=v; }
+    else if (!strcmp(key,"phase-psr")) { if (v<0) return -1; tp_.phase_psr=v; }
+    else {
+        if (v<0 || v>1) return -1;
+        if (!strcmp(key,"phase-response")) tp_.phase_response=v;
+        if (!strcmp(key,"phase-overlap")) tp_.phase_overlap=v;
+        if (!strcmp(key,"phase-crop")) tp_.phase_crop=v;
+    }
+    return 1;
+}
+
+/** @brief Освободить опорные данные после завершения фоновых задач, сохранив общий путь. */
+static void discard_reference(void)
+{
+    fill_finish();
+    cond_finish();
+    ref.release(); ref_small_cpu.release(); ref_slot=-1; ref_small_ok=0;
+    rp.clear(); features_reset();
+    ref_n_max=ref_cells_max=0;
+    have_v=ok_run=v_trusted=dr_on=dr_run=bad_run=0;
+    dr_vx=dr_vy=dr_vth=0;
+    m_rc=Motion(); m_meas=Motion(); t_meas=-1; t_prev=-1;
+    imu_on=ref_has_imu=0;
+    at_frames=at_inl_sum=at_ok=at_added=at_unseen=0;
+    st.vx=st.vy=st.vth=0;
+    st.m=Motion(); st.guess=Motion();
+    st.points=st.tracked=st.cells=st.added=st.pred_run=st.coarse=st.ok=0;
+    st.ms_coarse=st.ms_klt=st.ms_ransac=st.ms_fill=st.ms_fill_bg=0;
+    st.mode=TM_LOST; st.phase=PhaseInfo();
+    masked_phase_init(phase_state,tp_.phase_width,tp_.phase_response,
+                      tp_.phase_overlap,tp_.phase_crop,tp_.phase_psr);
+    phase_history_clear();
+}
+
+void tracker_reset(void)
+{
+    discard_reference();
+    st=TrackerState(); st.mode=TM_LOST; st.noise=-1;
+    at_feig0=0; at_fdw0=at_emerg_wait=0;
+    selected_algorithm=height_low=-1; dispatch_time=-1; dispatch_size=cv::Size();
+    next_pt_id=0;
+}
+
+/** @brief Обработать кадр прежним KLT: общий диспетчер вызывает только выбранный метод. */
+static void tracker_update_klt(const cv::Mat &gray, int slot, double t, const ImuSample *imu)
 {
     float k = gray.cols / (float)BASE_W;            // 1 для 320×180, 6 для 1920×1080
     // Время от прошлого кадра — по меткам камеры (fps плавает, кадры могут пропадать).
-    st.dt = t_prev > 0 ? t - t_prev : DT_DEFAULT;
+    st.dt = t_prev >= 0 ? t - t_prev : DT_DEFAULT;
     t_prev = t;
     cv::Point2f center(gray.cols / 2.0f, gray.rows / 2.0f);
     float b = BORDER * k;
@@ -837,7 +958,8 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     for (size_t i = 0; i < rp.size(); i++) {
         rp[i].inl = 0;
         rp[i].found = 0;
-        if (!status[i]) continue;
+        if (!status[i] || spot_hit(reference_spot, rp[i].p, WIN/2) ||
+            spot_hit(current_spot, q[i], WIN/2)) continue;
         if (q[i].x < b || q[i].y < b || q[i].x >= gray.cols - b || q[i].y >= gray.rows - b) continue;
         p1.push_back(lvl_ref(rp[i].p));
         q1.push_back(lvl_cur(q[i]));
@@ -1014,6 +1136,127 @@ void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *im
     st.ms_fill += ms_since(t1);
 }
 
+void tracker_update(const cv::Mat &gray, int slot, double t, const ImuSample *imu, double height, cv::Rect spot)
+{
+    current_spot = spot;
+    const bool valid_height=std::isfinite(height) && height>0;
+    const bool valid_imu=imu && imu->valid && focal>0 && std::isfinite(imu->roll) &&
+                         std::isfinite(imu->pitch) && std::isfinite(imu->yaw);
+    imu=valid_imu ? imu : NULL;
+    st.no_height=tp_.algorithm==VO_HEIGHT && !valid_height;
+    int method=tp_.algorithm;
+    if (method==VO_HEIGHT) {
+        if (valid_height) {
+            if (height_low<0) height_low=height<tp_.height_threshold+1.0;
+            else if (height<tp_.height_threshold-1.0) height_low=1;
+            else if (height>=tp_.height_threshold+1.0) height_low=0;
+        }
+        method=height_low==1 ? tp_.low_algorithm : tp_.high_algorithm;
+    }
+    double dt=dispatch_time>=0 ? t-dispatch_time : 0;
+    bool restart=selected_algorithm!=method || dispatch_size!=gray.size() || dt<=0 || dt>DT_MAX;
+    // При пропаже высоты сохраняем диапазон, но не измеряем мост через неизвестный участок.
+    if (st.no_height || !std::isfinite(t)) {
+        discard_reference(); selected_algorithm=-1;
+        st.algorithm=method; st.initialized=0; st.imu=0;
+        st.frames_lost++; dispatch_time=-1;
+        return;
+    }
+    if (restart) discard_reference();
+    selected_algorithm=method; dispatch_time=t; dispatch_size=gray.size();
+    st.algorithm=method; st.initialized=restart;
+    if (method==VO_KLT) {
+        tracker_update_klt(gray,slot,t,imu);
+        return;
+    }
+    // Фаза не запускает KLT, поиск точек или анализатор шума.
+    bool imu_changed=phase_state.ready && phase_state.previous_imu!=(int)valid_imu;
+    if ((!phase_state.ready || imu_changed) && valid_imu) phase_yaw_offset=st.psi-imu->yaw;
+    double yaw=valid_imu ? imu->yaw+phase_yaw_offset : st.psi;
+    if (imu_changed) phase_history_clear();
+    phase_frame++;
+    bool hint_valid=phase_rate_samples>=2 && phase_rate_time>=0 &&
+                    t-phase_rate_time<=PHASE_HINT_SECONDS && dt>0;
+    cv::Point2d hint=hint_valid ? phase_texture_hint(phase_rate*dt,phase_state.yaw) : cv::Point2d();
+    // При прогнозе за пределами заметного перекрытия используем обычную пару.
+    if (fabs(hint.x)>.4*gray.cols || fabs(hint.y)>.4*gray.rows) hint=cv::Point2d();
+    bool had_gap=phase_rate_time>=0 && t-phase_rate_time>dt+1e-6;
+    MaskedPhaseResult result;
+    double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
+                                  valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot);
+    int recovered=0, span=1;
+    double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
+    if (result.ready && (!result.accepted || had_gap)) {
+        int best=-1;
+        double best_score=-1;
+        cv::Point2d best_hint;
+        // Дешёвый выбор опоры без FFT: возраст, качество и ожидаемое перекрытие.
+        for (int i=0;i<PHASE_ANCHORS;i++) {
+            const PhaseAnchor &a=phase_anchors[i];
+            double age=t-a.time;
+            if (a.time<0 || age<=0 || age>PHASE_RECOVERY_SECONDS+1e-9 ||
+                a.state.previous_imu!=(int)valid_imu) continue;
+            bool same_pair=phase_frame-a.frame==1;
+            // Можно повторить соседнюю пару без неудачной подсказки, но не дважды одинаковую.
+            if (same_pair && (result.accepted || (hint.x==0 && hint.y==0))) continue;
+            cv::Point2d guess;
+            if (hint_valid && !same_pair) {
+                cv::Point2d target(st.X,st.Y);
+                target+=phase_rate*(t-phase_rate_time);
+                guess=phase_texture_hint(target-cv::Point2d(a.x,a.y),a.state.yaw);
+            }
+            double overlap=std::max(0.,1-fabs(guess.x)/gray.cols)*std::max(0.,1-fabs(guess.y)/gray.rows);
+            if (overlap<tp_.phase_overlap) continue;
+            double score=overlap*std::max(.05,a.quality)/(1+age*30);
+            if (score>best_score) { best=i; best_score=score; best_hint=guess; }
+        }
+        if (best>=0) {
+            const PhaseAnchor &a=phase_anchors[best];
+            MaskedPhaseState trial=a.state;
+            trial.previous=a.state.previous.clone();
+            MaskedPhaseResult bridge;
+            ms+=masked_phase_update(trial,gray,focal,valid_imu,
+                                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot);
+            if (bridge.ready && bridge.accepted) {
+                result=bridge; recovered=1; span=phase_frame-a.frame; measured_dt=t-a.time;
+                origin_x=a.x; origin_y=a.y;
+            }
+        }
+    }
+    st.guess.dx=hint.x; st.guess.dy=hint.y;
+    st.phase={result.ready,(float)result.delta.x,(float)result.delta.y,(float)result.response,
+              (float)result.overlap,(float)result.crop,(float)result.psr,(float)ms,(float)result.reference_yaw};
+    st.m=Motion(); st.m.dx=result.delta.x; st.m.dy=result.delta.y;
+    st.initialized=!result.ready; st.imu=valid_imu; st.dt=dt;
+    st.noise=-1; // Анализатор условий в фазовом режиме не запускался.
+    st.ok=result.accepted; st.mode=st.ok?TM_OK:TM_LOST;
+    st.vx=st.vy=st.vth=0; st.psi=yaw;
+    st.ref_why=st.initialized?"phase-init":recovered?"phase-recov":"phase-pair";
+    st.ref_age=span;
+    if (st.initialized) st.refs++;
+    if (st.ok) {
+        double c=cos(result.reference_yaw), s=sin(result.reference_yaw);
+        // Опора может быть старше уже учтённого движения: ставим целевую позицию,
+        // а не прибавляем весь мост к текущей позиции второй раз.
+        st.X=origin_x-(c*result.delta.x-s*result.delta.y);
+        st.Y=origin_y-(s*result.delta.x+c*result.delta.y);
+        if (measured_dt>0) {
+            phase_rate=cv::Point2d(st.X-origin_x,st.Y-origin_y)*(1/measured_dt);
+            phase_rate_time=t; phase_rate_samples++;
+        }
+        if (measured_dt>0) { st.vx=result.delta.x/measured_dt; st.vy=result.delta.y/measured_dt; }
+        st.frames_ok++;
+    } else st.frames_lost++;
+    if (st.ok || st.initialized) {
+        // copyTo внутри следующей корреляции не должен перезаписать сохранённую опору.
+        PhaseAnchor &a=phase_anchors[phase_anchor_write];
+        a.state=phase_state; a.state.previous=phase_state.previous.clone();
+        a.time=t; a.x=st.X; a.y=st.Y; a.frame=phase_frame;
+        a.quality=st.ok?result.response:.05;
+        phase_anchor_write=(phase_anchor_write+1)%PHASE_ANCHORS;
+    }
+}
+
 // ---- Снимок для рисования из другого потока ----
 static pthread_mutex_t      snap_mtx = PTHREAD_MUTEX_INITIALIZER;  ///< защищает снимок
 static std::vector<RefPoint> snap_rp;   ///< точки на момент tracker_snapshot()
@@ -1065,6 +1308,26 @@ void tracker_draw(Overlay &ov)
     int r = ov.y.cols / 240;                        // радиус точки: 8 px на 1920
     float w = ov.y.cols / ov.scale, h = ov.y.rows / ov.scale;   // размер кадра алгоритма
 
+    if (snap_st.algorithm==VO_PHASE) {
+        // Вектор движения камеры в осях предыдущего кадра: противоположен сдвигу текстуры.
+        if (snap_st.phase.ready && !snap_st.no_height) {
+            cv::Point2f a(w/2,h/2), d(-snap_st.phase.dx,-snap_st.phase.dy);
+            double len=cv::norm(d), limit=.35*std::min(w,h);
+            if (len>limit) d*=limit/len;
+            cv::Point2f b=a+d;
+            OvColor color=snap_st.ok?OV_YELLOW:OV_RED;
+            ov_line(ov,a,b,color,t);
+            if (len>1) {
+                cv::Point2f u=d/(float)cv::norm(d), side(-u.y,u.x);
+                ov_line(ov,b,b-u*8+side*4,color,t);
+                ov_line(ov,b,b-u*8-side*4,color,t);
+            }
+            ov_circle(ov,a,3,OV_WHITE,1);
+        }
+        pthread_mutex_unlock(&snap_mtx);
+        return;
+    }
+
     // Сетка — тонкие белые линии.
     for (int c = 1; c < GRID_COLS; c++)
         ov_line(ov, cv::Point2f(w * c / GRID_COLS, 0), cv::Point2f(w * c / GRID_COLS, h), OV_WHITE, 1);
@@ -1094,8 +1357,23 @@ void tracker_text(Overlay &ov, int first)
     TrackerState st = snap_st;                      // пишем снимок, а не живое состояние
     pthread_mutex_unlock(&snap_mtx);
     char text[128];
+    if (st.algorithm==VO_PHASE) {
+        snprintf(text,sizeof(text),"PHASE %s  IMU %s  %.2f ms",st.no_height?"NO_HEIGHT":st.initialized?"INIT":st.ok?(st.ref_age>1?"RECOVERED":"OK"):"LOST",st.imu?"ON":"OFF",st.phase.ms);
+        ov_text(ov,first,text,st.ok?OV_GREEN:OV_RED);
+        snprintf(text,sizeof(text),"texture dx %+.2f dy %+.2f px | camera arrow = -texture",st.phase.dx,st.phase.dy);
+        ov_text(ov,first+1,text,OV_WHITE);
+        snprintf(text,sizeof(text),"response %.3f  overlap %.2f  crop %.2f  PSR %.1f",st.phase.response,st.phase.overlap,st.phase.crop,st.phase.psr);
+        ov_text(ov,first+2,text,OV_GREEN);
+        snprintf(text,sizeof(text),"path X %+.1f Y %+.1f px  psi %+.2f deg",st.X,st.Y,st.psi*180/M_PI);
+        ov_text(ov,first+3,text,OV_YELLOW);
+        snprintf(text,sizeof(text),"ok %d pred %d lost %d | %s span %d",st.frames_ok,st.frames_pred,st.frames_lost,
+                 st.ok?"accepted": "no displacement",st.ref_age);
+        ov_text(ov,first+4,text,OV_WHITE);
+        return;
+    }
     snprintf(text, sizeof(text), "pts %d  klt %d  inl %d  cells %d  %s  (v %+.0f %+.0f px/s)",
-             st.points, st.tracked, st.m.inliers, st.cells, mode_name[st.mode], st.vx, st.vy);
+             st.points, st.tracked, st.m.inliers, st.cells,
+             st.no_height?"NO_HEIGHT":st.initialized?"INIT":mode_name[st.mode], st.vx, st.vy);
     ov_text(ov, first, text, mode_color[st.mode]);
     static const char *coarse_name[] = { "-", "ok", "fail" };
     snprintf(text, sizeof(text), "ref->cur dx %+.2f dy %+.2f rot %+.3f rms %.2f | guess %+.0f %+.0f | coarse %s %.1fms",

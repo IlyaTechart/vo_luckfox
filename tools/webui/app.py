@@ -25,7 +25,7 @@ DCFG_DEFAULT = os.path.join(ROOT, "desktop", "vo_desktop.default.cfg")  # те �
 MAP_DIR = "/mnt/c/Users/q/Desktop/Visual Odometry/imagenes"   # снимки Google Earth для синтетики
 LOG_DIR = os.path.join(ROOT, "desktop", "logs")     # итоги и CSV прогонов стенда
 THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "thumbs")   # превью снимков
-BOARD = {"wifi": ("luckfox", "192.168.10.141"),     # ssh-имя и адрес платы по Wi-Fi
+BOARD = {"wifi": ("luckfox", "192.168.50.1"),     # прямая Wi-Fi точка платы
          "usb": ("luckfox-usb", "172.32.0.93")}     # …и по USB-сети (быстрее)
 REMOTE_DIR = "/userdata"
 # ServerAlive: если плату выдернули посреди команды, ssh сам оборвётся через ~4 с, а не будет ждать минутами
@@ -186,7 +186,7 @@ ACTIONS = {     # кнопка → (подпись, команда)
     "flight_install": ("Установка записи полёта на плату", "./scripts/flight.sh install"),
     "flight_on": ("Автозапуск записи: ВКЛ", "./scripts/flight.sh on"),
     "flight_off": ("Автозапуск записи: выкл, запись остановлена", "./scripts/flight.sh off"),
-    "flight_start": ("Запись полёта: старт сейчас (через 30 с)", "./scripts/flight.sh start"),
+    "flight_start": ("Запись полёта: старт при готовности платы", "./scripts/flight.sh start"),
     "flight_stop": ("Запись полёта: стоп", "./scripts/flight.sh stop"),
 }
 
@@ -194,6 +194,26 @@ ACTIONS = {     # кнопка → (подпись, команда)
 # ---------------------------------------------------------------------------------------------------------
 # Видео с платы: ssh "vo -s" → (запись) → ffmpeg (H.264 → MJPEG) → браузер.
 # ---------------------------------------------------------------------------------------------------------
+def pause_board_recording(host):
+    """@brief Освободить камеру от автозаписи, сохранив автозапуск при следующем включении.
+    @param host SSH-псевдоним @return None или текст ошибки.
+    """
+    command = ("touch /tmp/flight.stop; killall -q -INT vo; "
+               "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+               "pidof vo >/dev/null || break; sleep 0.3; done; "
+               "if pidof vo >/dev/null; then echo 'vo did not stop'; exit 1; fi; "
+               "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+               "flock -n /run/vo-flight.lock true && exit 0; sleep 0.3; done; "
+               "echo 'flight recorder did not stop'; exit 1")
+    try:
+        result = subprocess.run(SSH+[host, command], capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 'Не удалось остановить запись полёта: '+str(exc)
+    if result.returncode:
+        return 'Камера не освобождена: '+(result.stderr or result.stdout).strip()
+    return None
+
+
 class Stream:
     """
     @brief Отладочное видео платы в браузере (и, по желанию, в файл video/<имя>.mp4).
@@ -208,11 +228,22 @@ class Stream:
         self.rec_path = None        ##< путь без расширения
         self.host = None            ##< через что идёт видео (luckfox-usb / luckfox)
         self.started = 0
+        self.control = threading.RLock()  ##< Последовательный запуск/остановка.
+        self.pumps = []  ##< Потоки текущего сеанса.
 
     def running(self):
         return self.ssh is not None and self.ssh.poll() is None
 
     def start(self, keys, record):
+        """@brief Запустить один сеанс; ошибки соединения вернуть в интерфейс."""
+        with self.control:
+            try:
+                return self._start(keys, record)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._stop()
+                return 'Не удалось запустить видео: '+str(exc)
+
+    def _start(self, keys, record):
         """
         @brief Залить vo и vo.cfg и запустить vo -s, видео — в ffmpeg.
         @param keys   дополнительные ключи vo (строка), поверх vo.cfg
@@ -227,9 +258,14 @@ class Stream:
         if not os.path.exists(os.path.join(ROOT, "build", "vo")):
             return "нет build/vo — сначала соберите"
         # Свежая программа и настройки на плату (старую vo — остановить, иначе файл занят).
-        subprocess.run(SSH + [host, "killall -q -INT vo; for i in 1 2 3 4 5 6 7 8 9 10; do pidof vo >/dev/null || break; sleep 0.3; done; true"])
+        error = pause_board_recording(host)
+        if error:
+            return error
+        if self.ssh or self.ff:
+            self._stop()
+
         r = subprocess.run(SCP + [os.path.join(ROOT, "build", "vo"), CFG, host + ":" + REMOTE_DIR + "/"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             return "не удалось скопировать на плату: " + r.stderr.strip()
         self.host, self.info, self.frame, self.started = host, [], None, time.time()
@@ -243,12 +279,20 @@ class Stream:
                                     stderr=subprocess.PIPE)
         # ffmpeg: сырой H.264 на входе, на выходе — JPEG-картинки подряд.
         self.ff = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
-                                    "-flags", "low_delay", "-f", "h264", "-i", "pipe:0", "-f", "image2pipe",
+                                    "-flags", "low_delay", "-analyzeduration", "500000", "-probesize", "65536", "-f", "h264", "-i", "pipe:0", "-f", "image2pipe",
                                     "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        threading.Thread(target=self._pump_video, daemon=True).start()
-        threading.Thread(target=self._pump_jpeg, daemon=True).start()
-        threading.Thread(target=self._pump_info, daemon=True).start()
+        self.pumps = [threading.Thread(target=fn, daemon=True) for fn in
+                      (self._pump_video, self._pump_jpeg, self._pump_info)]
+        for thread in self.pumps:
+            thread.start()
+        deadline = time.monotonic()+15
+        with self.cond:
+            while self.frame is None and self.running() and self.ff.poll() is None and time.monotonic()<deadline:
+                self.cond.wait(timeout=.2)
+        if self.frame is None:
+            self._stop()
+            return 'Видео не поступает: '+(' / '.join(self.info[-3:]) or 'нет кадров от платы')
         return None
 
     def _pump_video(self):
@@ -297,19 +341,31 @@ class Stream:
                     del self.info[:200]
 
     def stop(self):
+        """@brief Остановить сеанс под блокировкой управления."""
+        with self.control:
+            return self._stop()
+
+    def _stop(self):
         """
         @brief Остановить vo на плате и всё локальное; запись — упаковать в .mp4.
         @return сообщение для страницы
         """
         msg = "остановлено"
         if self.host:
-            subprocess.run(SSH + [self.host, "killall -q -INT vo; true"])
+            try:
+                subprocess.run(SSH + [self.host, "touch /tmp/flight.stop; killall -q -INT vo; true"], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         for p in (self.ssh, self.ff):
             if p and p.poll() is None:
                 try:
                     p.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait(timeout=3)
+        for thread in self.pumps:
+            thread.join(timeout=2)
+        self.pumps = []
         if self.rec:
             self.rec.close()
             self.rec = None
@@ -403,7 +459,22 @@ def index():
 # Полётный контроллер в реальном времени (вкладка «Плата»): vo или mav_test пишут на плате /tmp/mav_live.txt
 # 5 раз в секунду; сервер держит ОДНО ssh-соединение, которое читает этот файл, пока страница спрашивает.
 # ---------------------------------------------------------------------------------------------------------
-MAV_LIVE_SH = "while :; do cat /tmp/mav_live.txt 2>/dev/null || echo none; sleep 0.2; done"
+MAV_LIVE_SH = """while :; do sample=$(cat /tmp/m01_live 2>/dev/null); read up rest < /proc/uptime;
+    printf '%s|%s|%s|%s\\n' "$(cat /tmp/mav_live.txt 2>/dev/null)" "$sample" "$up" "$(tr '\\n' ';' 2>/dev/null </tmp/m01_trace)";
+    sleep 0.2; done"""
+
+
+def m01_snapshot(sample, uptime):
+    """@brief Проверяет свежесть измерения по часам платы. @return Дедлайн на ПК и дальность в мм."""
+    try:
+        stamp, raw = sample.split()
+        mm = int(raw)
+        age = float(uptime) - float(stamp)
+        if -0.011 <= age < 1.5 and (mm == -1 or 0 < mm <= 3276700):
+            return time.monotonic() + 1.5 - max(0, age), mm
+    except ValueError:
+        pass
+    return 0, None
 
 
 class MavLive:
@@ -414,6 +485,9 @@ class MavLive:
         self.proc = None        ##< ssh-процесс с циклом cat (None — не запущен)
         self.host = ""          ##< через что подключён (luckfox-usb / luckfox)
         self.data = {}          ##< последняя разобранная строка (ключ → значение)
+        self.last_board_reply = 0.0  ##< последний ответ ssh, даже при молчащих датчиках
+        self.trace = []
+        self.m01 = (0, None)    ##< срок свежести на ПК и последняя дальность в мм
         self.seq_t = 0          ##< когда последний раз сменился seq (писатель жив), time.time()
         self.asked = 0          ##< когда страница спрашивала последний раз (через 15 с без вопросов — стоп)
         self.lock = threading.Lock()
@@ -440,14 +514,19 @@ class MavLive:
         @brief Поток: читать строки ssh-процесса; «none» — файла нет (ни vo с контроллером, ни mav_test не идут).
         """
         for line in proc.stdout:
-            line = line.strip()
-            if line == "none":
-                self.data = {}
-                continue
-            d = dict(p.split("=", 1) for p in line.split() if "=" in p)
-            if d.get("seq") != self.data.get("seq"):
-                self.seq_t = time.time()
-            self.data = d
+            mav, sep, tail = line.rstrip("\n").partition("|")
+            sample, _, rest = tail.partition("|")
+            uptime, _, trace = rest.partition("|")
+            d = dict(p.split("=", 1) for p in mav.split() if "=" in p)
+            with self.lock:
+                if proc is not self.proc:
+                    break
+                self.last_board_reply = time.monotonic() if sep else 0.0
+                self.trace = list(filter(None, trace.split(";")))
+                self.m01 = m01_snapshot(sample, uptime) if sep else (0, None)
+                if d.get("seq") != self.data.get("seq"):
+                    self.seq_t = time.time()
+                self.data = d
             if time.time() - self.asked > 15:   # страница больше не спрашивает — закрыть соединение
                 break
         proc.kill()
@@ -457,6 +536,9 @@ class MavLive:
             self.proc.kill()
         self.proc = None
         self.data = {}
+        self.trace = []
+        self.m01 = (0, None)
+        self.last_board_reply = 0.0
 
     def get(self):
         """
@@ -464,9 +546,15 @@ class MavLive:
         @return словарь: ok, source (vo / mav_test / ""), stale (писатель молчит > 2 с) и числа
         """
         self.ensure()
-        d = dict(self.data)
+        with self.lock:
+            d = dict(self.data)
+            trace = self.trace
+            deadline, mm = self.m01
+            reachable = time.monotonic() - self.last_board_reply < 2.0 and self.last_board_reply > 0
         out = {"ok": bool(d), "host": self.host, "source": d.get("who", ""),
                "stale": bool(d) and time.time() - self.seq_t > 2.0}
+        linked = time.monotonic() < deadline
+        out["m01"] = {"reachable": reachable, "linked": linked, "trace": trace if reachable else [], "mm": mm if linked and mm != -1 else None}
         for k, v in d.items():
             if k != "who":
                 try:
@@ -498,6 +586,28 @@ def api_mav_live():
     if not board_host():
         return jsonify(ok=False, msg="плата не видна")
     return jsonify(mav_live.get())
+
+
+@app.route("/api/m01/listen", methods=["POST"])
+def api_m01_listen():
+    """@brief Запустить диагностику UART3 на две минуты при остановленной vo."""
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="плата не видна")
+    if cfg_str("mav", "") == "/dev/ttyS3":
+        return jsonify(ok=False, msg="UART3 назначен полётному контроллеру в vo.cfg")
+    cmd = ("if pidof vo >/dev/null; then echo vo; "
+           "elif pidof m01_test >/dev/null; then echo again; "
+           "elif [ -x /userdata/m01_test ]; then /userdata/m01_test </dev/null >/dev/null 2>&1 & echo started; "
+           "else echo missing; fi")
+    try:
+        r = subprocess.run(SSH + [host, cmd], capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return jsonify(ok=False, msg="плата не ответила")
+    messages = {"vo": "Приёмник работает в vo", "again": "Проверка уже запущена",
+                "started": "Проверка JC02-1 запущена на 2 минуты"}
+    key = r.stdout.strip()
+    return jsonify(ok=key in messages, msg=messages.get(key, "Проверьте связь и залейте свежую сборку на плату"))
 
 
 @app.route("/api/mav/listen", methods=["POST"])
@@ -549,8 +659,8 @@ def api_action(name):
         host = board_host()
         if not host:
             return jsonify(ok=False, msg="плата не видна")
-        subprocess.run(SSH + [host, "killall -q -INT vo; true"])
-        return jsonify(ok=True, msg="vo остановлена")
+        error = pause_board_recording(host)
+        return jsonify(ok=error is None, msg=error or "vo остановлена")
     if name == "run":               # запустить vo без видео: статистика раз в секунду — в лог
         host = board_host()
         if not host:
@@ -873,9 +983,9 @@ def api_flight_compare():
 def flight_file(name, fname):
     """
     @brief Файлы скачанного полёта для браузера: видео для проигрывателя (с перемоткой — Range поддерживает Flask)
-    и страница сравнения с GPS. Только video.mp4 / video_debug.mp4 / track_compare.html из video/flights/NNN_ММДД_ЧЧММ/.
+    и страницы сравнения с GPS из video/flights/NNN_ММДД_ЧЧММ/; имена файлов ограничены списком.
     """
-    if not FLIGHT_RE.match(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html"):
+    if not FLIGHT_RE.match(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html"):
         return "", 404
     return send_from_directory(os.path.join(FLIGHTS_LOCAL, name), fname, conditional=True)
 

@@ -1,0 +1,37 @@
+/** @file m01_scale.h
+ * @brief Привязка дальности M01 к экспозициям камеры по CLOCK_MONOTONIC.
+ */
+#pragma once
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define M01_HISTORY_SIZE 32 ///< Запас отсчётов при штатной частоте около 2 Гц.
+#define M01_MAX_GAP_S 1.5   ///< Максимальный интервал между подтверждающими ответами.
+
+typedef struct {
+    double t;    ///< Время приёма ответа, CLOCK_MONOTONIC, с.
+    int mm;      ///< Дальность вдоль оси камеры, мм, или -1 при потере отражения.
+} M01Reading;
+
+typedef struct {
+    M01Reading samples[M01_HISTORY_SIZE]; ///< Ответы от старого к новому.
+    size_t count;                        ///< Число заполненных элементов.
+} M01History;
+
+/** @brief Средняя дальность за интервал движения с линейной интерполяцией.
+ * @param[in] h Снимок истории до момента обрабатываемого кадра.
+ * @param[in] begin Начало интервала, с. @param[in] end Конец интервала, с.
+ * @return Метры или NaN при неполном покрытии, скачке либо пропуске.
+ */
+double m01_interval_scale(const M01History *h, double begin, double end);
+/** @brief Последняя дальность для выбора режима трекера до прихода следующего ответа.
+ * @param[in] h История до времени кадра. @param[in] t Время кадра, с.
+ * @return Метры или NaN, если нет пары согласованных свежих ответов.
+ */
+double m01_recent_scale(const M01History *h, double t);
+
+#ifdef __cplusplus
+}
+#endif

@@ -8,7 +8,8 @@
  *  - отдельный поток в цикле вызывает h264enc_run_once: ждёт готовый буфер, сжимает его
  *    и пишет результат в файл/поток (обычно stdout → ssh → ffplay на ПК).
  * Если оба буфера заняты, старый, ещё не сжатый кадр заменяется новым: видео пропускает
- * кадр, а обработка не тормозит.
+ * кадр, а обработка не тормозит. При включённом video_index.csv READY не заменяется:
+ * пропускается новый кадр, а индекс подтверждает только фактически записанные.
  *
  * Перед h264enc_open() должен быть вызван RK_MPI_SYS_Init().
  */
@@ -16,6 +17,7 @@
 #define H264ENC_H
 
 #include <stdio.h>
+#include <stdint.h>
 #include <opencv2/core.hpp>
 
 /**
@@ -54,8 +56,16 @@ void h264enc_buf_for_cpu(int buf);
 /**
  * @brief Отдать заполненный буфер на сжатие (не ждёт).
  * @param buf номер буфера из h264enc_begin()
+ * @param frame_id номер кадра VO; -1 для отладочного потока
+ * @param capture_ns время захвата CLOCK_MONOTONIC, нс
  */
-void h264enc_commit(int buf);
+void h264enc_commit(int buf, int frame_id=-1, uint64_t capture_ns=0);
+
+/** @brief Вернуть незаполненный буфер без кодирования (ошибка RGA). @param buf номер буфера. */
+void h264enc_cancel(int buf);
+
+/** @brief Журнал подтверждённых записей; задать до запуска потока. @param f открытый video_index.csv или NULL. */
+void h264enc_set_index(FILE *f);
 
 /**
  * @brief Для потока видео: дождаться готового буфера, сжать его и записать в out.

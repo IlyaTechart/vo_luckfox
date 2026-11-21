@@ -4,6 +4,7 @@
 import csv
 import math
 import numpy as np
+from flight_timing import measurement_time
 
 
 def compare_distance(frames, mav_path):
@@ -17,10 +18,11 @@ def compare_distance(frames, mav_path):
     gps, fix, fix_t = [], 0, -math.inf
     with mav_path.open() as stream:
         for row in csv.DictReader(stream):
-            t = float(row['t'])
+            receive_t = float(row['t'])
+            t = measurement_time(row)
             if row['msg'] == 'GPS':
-                fix, fix_t = int(row['fix'] or 0), t
-            if row['msg'] == 'POS' and fix >= 3 and 0 <= t-fix_t < 2:
+                fix, fix_t = int(row['fix'] or 0), receive_t
+            if row['msg'] == 'POS' and t is not None and fix >= 3 and 0 <= receive_t-fix_t < 2:
                 try:
                     lat, lon = float(row['lat']), float(row['lon'])
                 except (ValueError, TypeError):

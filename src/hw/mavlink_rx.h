@@ -9,6 +9,7 @@
  *  - VFR_HUD (74)             — высота, воздушная и путевая скорость, вертикальная скорость;
  *  - GPS_RAW_INT (24)         — «сырой» GPS: тип решения (fix), спутники;
  *  - SYSTEM_TIME (2)          — время UTC контроллера (у платы на поле без интернета часы неверные);
+ *  - TIMESYNC (111)          — связь boot-часов контроллера и CLOCK_MONOTONIC камеры;
  *  - HEARTBEAT (0)            — номер системы контроллера (кому слать запросы).
  * Остальные пакеты пропускаются (но считаются). Контроллер просим присылать ATTITUDE 50 Гц, позицию и VFR_HUD 10 Гц
  * (COMMAND_LONG / MAV_CMD_SET_MESSAGE_INTERVAL; ArduPilot и PX4 понимают, остальные шлют как настроены).
@@ -23,6 +24,15 @@
  *        (те же часы, что метки кадров камеры), 0 — сообщения ещё не было.
  */
 struct MavState {
+    uint32_t att_boot_ms, pos_boot_ms, system_boot_ms; ///< исходные метки измерений контроллера
+    uint64_t gps_time_us;   ///< исходная GPS_RAW_INT.time_usec (boot или UTC по определению MAVLink)
+    int compid;            ///< компонент выбранного автопилота
+    int sync_valid;        ///< 1 — свежая привязка именно к boot-часам контроллера
+    double sync_offset;    ///< t_fc_boot = t_camera_monotonic + sync_offset, с
+    double sync_rtt;       ///< RTT лучшего обмена, с; это не гарантия точности датчика
+    unsigned sync_epoch;   ///< номер эпохи TIMESYNC после скачка часов
+    double att_used_boot_s, pos_used_boot_s; ///< время использованной оценки (исходной или интерполированной)
+    int att_alignment, pos_alignment; ///< 0 — последние без sync, 1 — удержание, 2 — интерполяция, 3 — нет данных
     double   t_att;         ///< когда пришло ATTITUDE
     float    roll, pitch, yaw;      ///< крен, тангаж, курс, рад (ATTITUDE)
     double   t_pos;         ///< когда пришло GLOBAL_POSITION_INT
@@ -77,6 +87,11 @@ void mav_signs_from_cfg(const char *cfg_path);
  * @param[out] out куда скопировать
  */
 void mav_get(MavState *out);
+
+/** @brief Показания для времени захвата кадра: интерполяция истории при TIMESYNC, иначе последние.
+ * @param out снимок и качество совмещения @param capture_t CLOCK_MONOTONIC кадра, с.
+ */
+void mav_get_frame(MavState *out, double capture_t);
 
 /**
  * @brief Разобрать порцию байт (поток приёма вызывает сам; для проверок можно звать напрямую без mav_open).

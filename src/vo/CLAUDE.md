@@ -38,3 +38,11 @@ RANSAC → OK / PRED / LOST, путь `pose_from_ref` → точки: прома
 `FeatureParams`: `detect_w` (`-fdw`, 320), `quality` (`-fq`, 0,02), `cell_quality` (`-fcq`, 0,1), `min_eig` (`-feig`, 1e-4),
 `edge_ratio` (`-fedge`, 0,2). `TrackerParams`: `rot_max_deg` (`-rot-max`, 1,5), `min_keep` (50), `shift_frac` (0,25),
 `shift_only_guess` (`--rve-guess`, стенд), `fill_async` (1), `auto_tune` (1). Что из них реально влияет — `docs/findings.md`.
+
+
+16.11: tracker_update(gray,slot,t,imu,height) — диспетчер KLT / маскированной фазы.
+phase_masked.cpp/.h — общий модуль, перенесён из desktop. По высоте: порог ±1 м; при неизвестной
+высоте NO_HEIGHT. Смена метода ждёт fill_finish, сбрасывает опорные данные, сохраняет X/Y/psi.
+Фаза не запускает KLT/fill/conditions. tracker_draw/text ветвятся по снимку s.algorithm.
+TrackerParams дополнили algorithm/height_threshold/phase_*. tracker_reset завершает фоновые задачи.
+points.bin v2 добавляет алгоритм и PhaseInfo; читатель понимает v1 и v2.

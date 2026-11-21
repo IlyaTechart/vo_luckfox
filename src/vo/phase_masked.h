@@ -48,9 +48,12 @@ void masked_phase_init(MaskedPhaseState &state, int width, double response,
  * @param[in,out] state состояние @param gray серый кадр @param focal фокус в пикселях кадра
  * @param imu_valid 1 — углы доступны @param roll крен, рад @param pitch тангаж, рад @param yaw курс, рад
  * @param[out] result измерение и диагностика @param debug 1 — сохранить маленькие изображения для JPEG
+ * @param prediction ожидаемый сдвиг текстуры в осях опоры, пиксели; только подсказка поиска
+ * @param spot Область засветки на исходном текущем кадре, пустая при отсутствии пятна.
  * @return время вычислений без рисования, мс. */
 double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double focal,
                            int imu_valid, double roll, double pitch, double yaw,
-                           MaskedPhaseResult &result, int debug = 0);
+                           MaskedPhaseResult &result, int debug = 0,
+                           cv::Point2d prediction = cv::Point2d(), cv::Rect spot = cv::Rect());
 
 #endif

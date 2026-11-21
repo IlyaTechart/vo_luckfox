@@ -27,7 +27,7 @@
  */
 struct __attribute__((packed)) SnapFileHdr {
     uint32_t magic;         ///< SNAP_MAGIC
-    uint16_t version;       ///< версия формата (1)
+    uint16_t version;       ///< 1 — KLT; 2 — добавлены метод и диагностика фазы.
     uint16_t frame_w;       ///< ширина кадра алгоритма, пикселей
     uint16_t frame_h;       ///< высота кадра алгоритма
     uint16_t reserved;      ///< 0

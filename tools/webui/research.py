@@ -17,6 +17,7 @@ import shutil
 from functools import lru_cache
 from flask import Blueprint, jsonify, request, send_from_directory, Response
 from research_distance import compare_distance
+from flight_timing import recorded_frames, measurement_time, interpolate
 
 bp = Blueprint('research', __name__)
 ROOT = Path(__file__).resolve().parents[2]  ##< Корень проекта.
@@ -39,8 +40,37 @@ def calculate(path, opts, keys):
     global REPLAY_CLIENT
     cmd = [str(ROOT/'desktop/build/flight_research'),str(path)]+[str(opts[k]) for k in keys]
     masked = int(opts.get('masked',1))
-    env = dict(os.environ,VO_PHASE_MASKED=str(masked),VO_PHASE_MIN_PSR='0')
+    core = int(opts.get('core',0))
+    env = dict(os.environ,VO_CORE=str(core),VO_PHASE_MASKED=str(masked),VO_PHASE_MIN_PSR='0')
     if opts.get('where','pc') == 'pc':
+        if core:
+            # Декодирование и общий VO идут сразу; несжатый фильм на диск не записывается.
+            with open(path/'pc.log','wb') as log:
+                decoder=subprocess.Popen(['ffmpeg','-v','error','-threads','1',
+                    '-ss',str(max(0,opts['first_video_sec']-.00001)),
+                    '-i',str(FLIGHTS/opts['name']/'video.mp4'),'-an','-vf','scale=960:540',
+                    '-pix_fmt','gray','-fps_mode','passthrough','-frames:v',str(opts['frame_count']),
+                    '-f','rawvideo','pipe:1'],stdout=subprocess.PIPE,stderr=log)
+                try:
+                    REPLAY_CLIENT=subprocess.Popen(cmd+['--raw-stdin'],stdin=decoder.stdout,
+                        stdout=log,stderr=log,env=env)
+                    decoder.stdout.close()
+                    if REPLAY_STOP.is_set():
+                        REPLAY_CLIENT.terminate()
+                    code=REPLAY_CLIENT.wait(timeout=7200)
+                    if code:
+                        raise ValueError('Просмотр остановлен' if REPLAY_STOP.is_set() else 'Ошибка VO на ПК; см. pc.log')
+                    if decoder.wait(timeout=10):
+                        raise ValueError('Ошибка декодирования; см. pc.log')
+                finally:
+                    if REPLAY_CLIENT and REPLAY_CLIENT.poll() is None:
+                        REPLAY_CLIENT.kill()
+                        REPLAY_CLIENT.wait()
+                    REPLAY_CLIENT=None
+                    if decoder.poll() is None:
+                        decoder.kill()
+                        decoder.wait()
+            return
         subprocess.run(cmd,check=True,capture_output=True,timeout=1800,env=env)
         return
     binary = ROOT/'build/flight_research'
@@ -55,9 +85,9 @@ def calculate(path, opts, keys):
         raise ValueError('Нет доступа к плате по USB: '+status.stderr.decode(errors='replace')[-500:])
     subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=3',str(binary),
                     BOARD_HOST+':/userdata/research/flight_research'],check=True,capture_output=True,timeout=60)
-    command = f'exec env VO_PHASE_MASKED={masked} VO_PHASE_MIN_PSR=0 /userdata/research/flight_research --listen'
+    command = f'exec env VO_CORE={core} VO_PHASE_MASKED={masked} VO_PHASE_MIN_PSR=0 /userdata/research/flight_research --listen'
     if opts.get('board_video'):
-        command = f'exec env VO_PHASE_MASKED={masked} VO_PHASE_MIN_PSR=0 /userdata/research/flight_research --listen-raw'
+        command = f'exec env VO_CORE={core} VO_PHASE_MASKED={masked} VO_PHASE_MIN_PSR=0 /userdata/research/flight_research --listen-raw'
     with open(path/'board.log','wb') as log:
         server = subprocess.Popen(SSH+[BOARD_HOST,
             command],
@@ -76,7 +106,7 @@ def calculate(path, opts, keys):
                     '-pix_fmt','gray','-fps_mode','passthrough','-frames:v',str(opts['frame_count']),
                     '-f','rawvideo','pipe:1'],stdout=subprocess.PIPE,stderr=log)
             REPLAY_CLIENT = subprocess.Popen(cmd+['--board-stream' if opts.get('board_video') else '--board',BOARD_IP]+extra,
-                stdin=decoder.stdout if decoder else None,stdout=log,stderr=log)
+                stdin=decoder.stdout if decoder else None,stdout=log,stderr=log,env=env)
             if decoder:
                 decoder.stdout.close()
             try:
@@ -114,14 +144,15 @@ def phase_summary(output, opts):
     """@brief Итоги измерений фазы на высоте до 10 м; отклик не является доказательством точности.
     @param output результаты @param opts пороги @return показатели либо пустой словарь.
     """
-    data = [r for r in output if r['index']>0 and r['height'] is not None and 0<r['height']<=10]
+    data = [r for r in output if r['index']>0 and r['height'] is not None and 0<r['height']<=10
+            and r['response'] is not None]
     if not data:
         return {}
     confident = [r for r in data if r['response']>=opts['response']]
     return {'frames':len(data),'height_min':min(r['height'] for r in data),'height_max':max(r['height'] for r in data),
             'confident':len(confident),'response_median':statistics.median(r['response'] for r in data),
             'phase_ms_avg':statistics.mean(r['phase_ms'] for r in data),
-            'klt_ms_avg':statistics.mean(r['klt_ms'] for r in data),
+            'klt_ms_avg':statistics.mean(r['klt_ms'] for r in data if r['klt_ms'] is not None) if any(r['klt_ms'] is not None for r in data) else 0,
             'near_zero':sum(math.hypot(r['phase_dx'],r['phase_dy'])<.5 for r in confident)}
 
 
@@ -232,7 +263,7 @@ def sources():
     for d in sorted(FLIGHTS.glob('*'), reverse=True):
         try:
             flight(d.name)
-            fr = [r for r in rows(d / 'frames.csv') if r.get('rec') == '1']
+            fr = recorded_frames(d, rows(d / 'frames.csv'))
             if len(fr) >= 2:
                 times,duration = timeline(d)
                 if len(times)>len(fr):
@@ -261,8 +292,9 @@ def bin_imu(path, directory):
     from pymavlink import DFReader
     import contextlib
     import io
-    offsets = [int(r['unix_us'])/1e6-float(r['t']) for r in rows(directory/'mav.csv')
-               if r['msg'] == 'TIME' and r['unix_us']]
+    offsets = [int(r['unix_us'])/1e6-measurement_time(r) for r in rows(directory/'mav.csv')
+               if r['msg'] == 'TIME' and r['unix_us'] and int(r['unix_us'])>100000000000000
+               and measurement_time(r) is not None]
     if not offsets:
         raise ValueError('В mav.csv нет TIME: автоматическая синхронизация .bin невозможна')
     times, data = [], []
@@ -288,6 +320,20 @@ def telemetry(fr, all_frames, shift, directory, logfile):
     @param directory папка полёта @param logfile .bin либо пусто @return метаданные кадров.
     """
     ts = [float(r['t']) for r in all_frames]
+    synchronized = bool(all_frames and 'sync_valid' in all_frames[0])
+    att_samples, pos_samples = [], []
+    if synchronized:
+        for item in rows(directory/'mav.csv'):
+            sample_t = measurement_time(item)
+            if sample_t is None or item['msg'] not in ('ATT', 'POS'):
+                continue
+            keys = ('roll_deg','yaw_deg','pitch_deg') if item['msg']=='ATT' else ('alt_rel_m',)
+            values = [finite(item.get(key)) for key in keys]
+            if any(v is None for v in values):
+                continue
+            samples = att_samples if item['msg']=='ATT' else pos_samples
+            samples.append((sample_t, item.get('sync_epoch','0'), values))
+        att_samples.sort(); pos_samples.sort()
     inertial = bin_imu(FC_LOGS/logfile, directory) if logfile else []
     its = [r[0] for r in inertial]
     result = []
@@ -301,6 +347,10 @@ def telemetry(fr, all_frames, shift, directory, logfile):
         fresh = abs(ts[k]-target) <= .15 and age is not None and age < 200
         angles = [finite(s.get(key)) if fresh else None for key in ('roll_deg', 'yaw_deg', 'pitch_deg')]
         alt = finite(s.get('alt_rel_m')) if fresh else None
+        if synchronized:
+            angles = interpolate(att_samples,target,.2,angular=True) or [None]*3
+            altitude = interpolate(pos_samples,target,.5)
+            alt = altitude[0] if altitude else None
         imu = [None]*6
         if its:
             j = bisect.bisect_left(its, target)
@@ -320,10 +370,10 @@ def run_task(task, opts):
     try:
         d = flight(opts['name'])
         all_frames = rows(d/'frames.csv')
-        recorded = [r for r in all_frames if r.get('rec') == '1']
+        recorded = recorded_frames(d, all_frames)
         times,duration = timeline(d)
-        if len(times)>len(recorded):
-            raise ValueError('Для части кадров видео нет отметок в журнале rec=1')
+        if len(times)>len(recorded) or ((d/'video_index.csv').exists() and len(times)!=len(recorded)):
+            raise ValueError('Число кадров видео не совпадает с подтверждённым индексом записи')
         indices = selected_indices(times,duration,opts)
         count = len(indices)
         selected = [recorded[i] for i in indices]
@@ -338,12 +388,14 @@ def run_task(task, opts):
             writer.writerows(meta)
         opts['first_video_sec'] = times[indices[0]]
         opts['frame_count'] = count
-        if opts.get('board_video') and opts['kind']=='analysis':
+        streaming=opts['kind']=='analysis' and (opts.get('board_video') or (opts.get('core') and opts['where']=='pc'))
+        if streaming:
+            opts['stream_video']=True
             opts['metrics_only'] = False
             (path/'sync.json').write_text(json.dumps({'video_times':[times[i] for i in indices], 'meta':meta, 'options':opts}))
             STATE.update(total=count,started=time.time(),board_video=True)
         STATE['msg'] = 'Извлечение кадров видео'
-        if not (opts.get('board_video') and opts['kind']=='analysis'):
+        if not streaming:
             selector = f'between(n\\,{indices[0]}\\,{indices[-1]})'
             # Фильтр в файле: даже тысячи выбранных кадров не переполняют аргументы командной строки.
             filter_path = path/'select.txt'
@@ -407,7 +459,8 @@ def run():
         opts = {'name': body['name'], 'mode': body.get('mode','klt'), 'log':body.get('log',''),
                 'kind':'frames' if request.path.endswith('/frames') else 'analysis', 'where':body.get('where','pc'),
                 'board_video':body.get('where','pc')=='board' and body.get('board_video',True) is not False,
-                'metrics_only':body.get('metrics_only') is True,'masked':int(bool(body.get('masked',True)))}
+                'metrics_only':body.get('metrics_only') is True,'masked':int(bool(body.get('masked',True))),
+                'core':int(bool(body.get('core',True)))}
         if opts['where'] not in ('pc','board'):
             raise ValueError('Неизвестное место вычислений')
         if opts['mode'] not in ('klt','phase','height'):
@@ -439,6 +492,8 @@ def run():
             opts[k] = -1 if str(body.get(k,1)) == '-1' else 1
         if opts['heading'] and not opts['yaw']:
             raise ValueError('Для курса пути от IMU включите курс контроллера')
+        if opts['core'] and opts['still']:
+            raise ValueError('Проверка покоя пока доступна только в сравнительном исследовании: отключите «Общий алгоритм vo»')
         if opts['still'] and not opts['log']:
             raise ValueError('Для определения покоя выберите .bin с IMU')
         if opts['kind']=='analysis' and not (ROOT/'desktop/build/flight_research').is_file():
@@ -471,6 +526,14 @@ def stop_replay():
     return jsonify(ok=True)
 
 
+def debug_frames(path):
+    """@brief Найти опубликованные JPEG, исключая временные файлы до атомарного rename.
+    @param path папка прогона @return кадры в порядке номера.
+    """
+    return sorted((p for p in path.glob('out_*.jpg') if re.fullmatch(r'out_[0-9]+\.jpg',p.name)),
+                  key=lambda p:int(p.stem[4:]))
+
+
 def live_snapshot(task):
     """@brief Готовый кадр, привязка ко времени записи и GPS; неполные CSV/JPEG не выдаются.
     @param task ID @return небольшой словарь для опроса браузером.
@@ -478,7 +541,7 @@ def live_snapshot(task):
     path = CACHE/task
     if not (path/'sync.json').is_file() or not (path/'result.csv').is_file():
         return None
-    completed = sorted(path.glob('out_*.jpg'))
+    completed = debug_frames(path)
     if not completed:
         return None
     sync = json.loads((path/'sync.json').read_text())
@@ -537,7 +600,7 @@ def live_video(task):
         """@brief Браузер получает только новые завершённые кадры; медленный клиент не тормозит плату."""
         last=None
         while True:
-            files=sorted((CACHE/task).glob('out_*.jpg'))
+            files=debug_frames(CACHE/task)
             if files and files[-1]!=last:
                 last=files[-1]
                 try:
