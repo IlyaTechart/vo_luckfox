@@ -7,10 +7,29 @@
       <div class="buttons">
         <button id="fl-refresh">Обновить</button>
         <button data-action="flight_install" title="vo, mav_test, vo.cfg, сценарий записи и автозапуск → на плату">Установить на плату</button>
-        <button class="primary" data-action="flight_on" title="писать при каждом включении питания (через 10 с)">Автозапуск ВКЛ</button>
+        <button class="primary" data-action="flight_on" title="Начать автономную запись сейчас и при следующих включениях питания">Автозапуск ВКЛ</button>
         <button data-action="flight_off" title="не писать при включении; остановить запись, если идёт">Автозапуск выкл</button>
         <button data-action="flight_start" title="проверка записи: запуск при готовности платы после 10 с работы Linux">Тест: начать запись</button>
         <button class="danger" data-action="flight_stop">Остановить запись</button>
+      </div>
+      <div class="flight-settings">
+        <div>
+          <h3>ИК-фильтр камеры</h3>
+          <div class="buttons">
+            <button data-ir-cut="1" disabled>Включить · день</button>
+            <button data-ir-cut="0" disabled>Отключить · ночь</button>
+          </div>
+          <p class="muted small" id="fl-ir-state" aria-live="polite">Читаю настройки платы…</p>
+        </div>
+        <div>
+          <h3 id="fl-mode-label">Алгоритм при следующем запуске</h3>
+          <div class="buttons" role="group" aria-labelledby="fl-mode-label">
+            <button data-vo-mode="phase" disabled>Фазовая корреляция</button>
+            <button data-vo-mode="klt" disabled>KLT</button>
+            <button data-vo-mode="ccorr" disabled>Кросс-корреляция</button>
+          </div>
+          <p class="muted small" id="fl-mode-state" aria-live="polite">Читаю настройки платы…</p>
+        </div>
       </div>
       <p class="muted small">Плата пишет сама: после включения питания ~10 с (светодиод мигает часто), потом запись
         (мигает раз в секунду) до выключения. Горит постоянно — ошибка. Памятка — «Документация → flight».
@@ -49,9 +68,9 @@
       <div>
         <div class="chart-box" style="height:250px"><canvas id="fl-ch-track"></canvas></div>
         <p class="muted small">X — вправо по кадру, Y — к верхнему краю кадра (оси кадра в момент старта; если верх
-          кадра смотрит по носу — Y = вперёд). Метры = сдвиг картинки × H / f: H — высота от полётного контроллера
-          (+ <code>-track-h0</code>), без контроллера — <code>-track-alt</code>; f — из угла обзора <code>-cam-hfov</code>
-          (vo.cfg). Наклоны пока не учитываются. Файл на плате — <code>track.csv</code> в папке полёта.</p>
+          кадра смотрит по носу — Y = вперёд). Для перевода сдвига в метры VO берёт дальность JC02-1 или свежую высоту контроллера
+          с поправкой <code>-track-h0</code>. Фокус вычисляется из <code>-cam-hfov</code>.
+          Файл на плате — <code>track.csv</code> в папке полёта.</p>
       </div>
     </div>
     <div class="grid">

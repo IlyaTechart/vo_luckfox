@@ -23,43 +23,50 @@ set(MEDIA_DIR ${CMAKE_SOURCE_DIR}/../luckfox-pico/media/out)
 
 # Повторный анализ реального полёта: кадры с ПК по TCP 9001, KLT RVE + фаза на плате.
 add_executable(flight_research desktop/flight_research.cpp desktop/remote.cpp
-    src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/phase_masked.cpp src/vo/conditions.cpp src/debug/overlay.cpp
+    src/vo/feature_grid.cpp src/vo/motion.cpp archive/klt-2026-11-25/src/vo/tracker.cpp src/vo/phase_masked.cpp src/vo/conditions.cpp src/debug/overlay.cpp
     src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
 target_compile_definitions(flight_research PRIVATE RESEARCH_BOARD=1)
-target_include_directories(flight_research PRIVATE desktop src/vo src/hw src/debug
+target_include_directories(flight_research PRIVATE desktop archive/klt-2026-11-25/src/vo src/vo src/hw src/debug
     ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
 target_link_libraries(flight_research ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so
     ${MEDIA_DIR}/lib/librga.so ${MEDIA_DIR}/lib/librve.so pthread)
 target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
 
-# vo: visual odometry. Sources by folder:
-#   src/app   - programs (main loop)
-#   src/hw    - board hardware: camera (V4L2), RGA, RVE, H.264 encoder (the only place with Rockchip code)
-#   src/vo    - odometry algorithm
-#   src/debug - debug output (overlay drawing)
 set(VO_SOURCES
+    src/app/vo_arguments.cpp
     src/app/vo_main.cpp
+    src/app/vo_session.cpp
     src/hw/camera.cpp
     src/hw/rga_prep.cpp
-    src/hw/rve_lk.cpp
-    src/hw/h264enc.cpp
-    src/vo/feature_grid.cpp
-    src/vo/motion.cpp
-    src/vo/tracker.cpp src/vo/phase_masked.cpp
-    src/vo/conditions.cpp
+    src/hw/h265enc.cpp
     src/vo/snaplog.cpp
+    src/vo/metric_track.cpp
     src/hw/m01_scale.c
     src/hw/m01.c
-    src/hw/mavlink_rx.cpp
+    src/ipc/range_packet.c
+    src/flight_controller/fc_client.cpp
+    src/flight_controller/fc_history.cpp
     src/debug/overlay.cpp
 )
-add_executable(vo ${VO_SOURCES})
-target_include_directories(vo PRIVATE src/hw src/vo src/debug
-                           ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
-target_link_libraries(vo ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librga.so
-                      ${MEDIA_DIR}/lib/librve.so pthread)
-# rockit and its libraries are in /oem/usr/lib on the board
-target_link_options(vo PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+list(TRANSFORM VO_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+function(configure_board_tracker target)
+    target_sources(${target} PRIVATE ${VO_SOURCES})
+    target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/src/app ${PROJECT_SOURCE_DIR}/src/hw
+        ${PROJECT_SOURCE_DIR}/src/vo ${PROJECT_SOURCE_DIR}/src/debug ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+    target_link_libraries(${target} PRIVATE ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librga.so pthread)
+    target_link_options(${target} PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+    set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endfunction()
+add_subdirectory(src/vo_phase)
+add_subdirectory(src/vo_klt)
+add_subdirectory(src/vo_ccorr)
+add_executable(vo src/app/vo_launch.cpp src/app/vo_arguments.cpp)
+add_dependencies(vo vo_phase vo_klt vo_ccorr)
+
+add_executable(calibration_frame tools/calibration_frame.cpp src/hw/camera.cpp)
+target_include_directories(calibration_frame PRIVATE src/hw ${MEDIA_DIR}/include)
+target_link_libraries(calibration_frame ${MEDIA_DIR}/lib/librockit.so)
+target_link_options(calibration_frame PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
 
 # cam2h264: camera -> hardware H.264 (Rockchip rockit VENC) -> stdout, for recording video on the PC
 add_executable(cam2h264 tools/cam2h264.cpp)
@@ -74,26 +81,45 @@ target_include_directories(rve_pyr_test PRIVATE ${MEDIA_DIR}/include ${MEDIA_DIR
 target_link_libraries(rve_pyr_test ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librve.so)
 target_link_options(rve_pyr_test PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
 
-# Замер скорости поиска точек (feature_grid) на кадре с камеры: части, detect_w, потоки OpenCV
+# Изолированный стенд двух аппаратных LK, запускается только явной целью.
+add_executable(luckfox_lk_compare EXCLUDE_FROM_ALL experiments/luckfox_lk/compare.cpp src/hw/rve_lk.cpp)
+target_include_directories(luckfox_lk_compare PRIVATE src/hw ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+target_link_libraries(luckfox_lk_compare ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librve.so)
+target_link_options(luckfox_lk_compare PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+
+add_executable(klt_cache_test EXCLUDE_FROM_ALL experiments/luckfox_lk/cache_test.cpp
+    src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
+target_include_directories(klt_cache_test PRIVATE src/hw ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+target_link_libraries(klt_cache_test ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so
+    ${MEDIA_DIR}/lib/librve.so ${MEDIA_DIR}/lib/librga.so)
+target_link_options(klt_cache_test PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+
+
+# Сравнение полных плоскостей яркости, поступающих через stdin.
+add_executable(phase_full_bench EXCLUDE_FROM_ALL tools/phase_full_bench.cpp src/vo/phase_masked.cpp)
+target_include_directories(phase_full_bench PRIVATE src/vo)
+target_link_libraries(phase_full_bench ${OpenCV_LIBS} pthread)
+
+# Замер скорости поиска точек (feature_grid) на кадре с камеры.
 add_executable(fill_bench tools/fill_bench.cpp src/vo/feature_grid.cpp)
 target_include_directories(fill_bench PRIVATE src/vo)
 target_link_libraries(fill_bench ${OpenCV_LIBS} pthread)
 
 # vo_synth: трекер vo для синтетики — кадры рисует ПК-стенд (desktop/vo_desktop --board), плата считает тем же
-# трекером с KLT на RVE и отвечает по TCP 9000 (desktop/remote.h). Запуск с ПК: scripts/synth_usb.sh
+# фазовым трекером и отвечает по TCP 9000 (desktop/remote.h).
 add_executable(vo_synth src/app/vo_synth_main.cpp desktop/remote.cpp
-               src/vo/feature_grid.cpp src/vo/motion.cpp src/vo/tracker.cpp src/vo/phase_masked.cpp src/vo/conditions.cpp src/debug/overlay.cpp
-               src/hw/rve_lk.cpp src/hw/rga_prep.cpp)
-target_include_directories(vo_synth PRIVATE desktop src/hw src/vo src/debug
-                           ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
-target_link_libraries(vo_synth ${OpenCV_LIBS} ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librga.so
-                      ${MEDIA_DIR}/lib/librve.so pthread)
+               src/vo/tracker.cpp src/vo/phase_masked.cpp src/debug/overlay.cpp)
+target_include_directories(vo_synth PRIVATE desktop src/hw src/vo src/debug)
+target_link_libraries(vo_synth ${OpenCV_LIBS} pthread)
 target_link_options(vo_synth PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
 
 # Проверка связки «полётный контроллер → плата» по MAVLink: ./mav_test /dev/ttyS3 115200
-add_executable(m01_test tools/m01_test.c src/hw/m01.c)
+add_executable(m01_test tools/m01_test.c)
 target_include_directories(m01_test PRIVATE src/hw)
 target_link_libraries(m01_test PRIVATE pthread)
+
+add_executable(flight_controller src/app/flight_controller_main.cpp src/hw/mavlink_rx.cpp)
+add_dependencies(vo flight_controller)
 
 add_executable(mav_test tools/mav_test.cpp src/hw/mavlink_rx.cpp)
 target_include_directories(mav_test PRIVATE src/hw)
@@ -101,3 +127,7 @@ target_link_libraries(mav_test pthread)
 
 # Замер приёма кадров по сети (TCP без шифрования): кадров/с, Мбит/с, загрузка процессора. Отправитель: tools/tcp_send.py
 add_executable(tcp_bench tools/tcp_bench.cpp)
+
+add_executable(rangefinder src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
+add_dependencies(vo rangefinder)
+add_dependencies(m01_test rangefinder)

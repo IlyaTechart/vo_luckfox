@@ -53,7 +53,7 @@ struct SnapExtra {
 struct __attribute__((packed)) SnapRec {
     uint32_t magic;                 ///< SNAP_REC_MAGIC
     uint32_t frame;                 ///< номер кадра (тот же, что в frames.csv)
-    uint8_t  rec;                   ///< 1 — кадр есть в video.h264 (кодер мог пропустить кадр)
+    uint8_t  rec;                   ///< 1 — кадр есть в видеозаписи (кодер мог пропустить кадр)
     uint16_t n_pts;                 ///< сколько точек следует за записью
     double   t;                     ///< время кадра, с (камера)
     int32_t  points, tracked, cells, ok, mode, added, refs, ref_age, coarse, imu, pred_run;

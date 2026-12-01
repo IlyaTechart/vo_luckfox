@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ · Сравнение GPS и VO</title>
+<script>__PLOTLY__</script>
+<style>
+[hidden]{display:none!important}#segmentControls{margin:10px 0 6px}*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#182a38;font:16px/1.45 Inter,system-ui,sans-serif}
+main{max-width:1240px;margin:auto;padding:28px clamp(12px,3vw,40px) 44px}
+header p,.sub{color:#516574;margin:0;font-size:.9rem}h1,h2,p{margin:0}h1{font-size:clamp(1.55rem,3vw,2.2rem);letter-spacing:-.04em;margin-top:3px}h2{font-size:1.15rem}
+.stats,section{background:white;border:1px solid #d6e0e5;border-radius:12px;margin-top:16px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);overflow:hidden}.stats div{padding:12px 18px;border-left:1px solid #dce4e8}.stats div:first-child{border:0}
+.stats dt{color:#506572;font-size:.84rem}.stats dd{margin:2px 0 0;font-size:1.5rem;font-weight:650;font-variant-numeric:tabular-nums}
+section{padding:16px clamp(10px,2vw,22px)}.bar,.actions,.status{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.bar{justify-content:space-between}.actions{gap:8px}
+button,select{font:inherit;font-size:.87rem;padding:7px 10px;background:white;color:inherit;border:1px solid #c3d0d6;border-radius:6px;cursor:pointer}
+button:hover,select:hover{background:#edf3f6}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #0067a8}
+.legend{display:flex;gap:16px;font-size:.9rem}.legend span:before{display:inline-block;content:"";width:24px;vertical-align:middle;margin-right:6px;border-top:3px solid #0969b4}.legend .vo:before{border-color:#b24e04;border-top-style:dashed}
+.map{height:clamp(350px,54vh,610px)}.chart{height:325px}.status{gap:6px 18px;font-size:.91rem;font-variant-numeric:tabular-nums}
+.cursor{border-top:1px solid #dce4e8;padding:12px 0 0}.scrub{display:flex;align-items:center;gap:15px;margin-top:9px}.scrub input{width:100%;accent-color:#12678b}
+details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}details p{margin-top:6px}
+@media(max-width:640px){main{padding-top:14px}.stats{grid-template-columns:1fr 1fr}.stats div:nth-child(3){border-left:0}.stats div:nth-child(n+3){border-top:1px solid #dce4e8}.stats div{padding:9px 12px}.bar{gap:8px}.map{height:390px}.chart{height:300px}}
+</style></head><body><main>
+<header><p>Полёт __TITLE__</p><h1>Сравнение GPS и VO</h1><p id="coverage"></p></header>
+<dl class="stats" aria-label="Весь общий интервал GPS и VO">
+<div><dt>Путь GPS</dt><dd id="gpsDist"></dd></div><div><dt>Путь VO</dt><dd id="voDist"></dd></div>
+<div><dt>RMSE положения</dt><dd id="rmse"></dd></div><div><dt>Расхождение в конце</dt><dd id="endErr"></dd></div></dl>
+<section><div class="bar"><h2>Траектория сверху</h2><div class="legend"><span>GPS</span><span class="vo">VO</span></div></div>
+<div class="bar" style="margin-top:10px"><div class="actions"><label for="window">Показать</label><select id="window"><option value="0">Весь маршрут</option><option value="30">Участок 30 секунд</option><option value="60">Участок 1 минута</option></select>
+<button type="button" id="fit">Вписать в экран</button></div><span class="sub" id="span"></span></div>
+<div class="actions" id="segmentControls"><button type="button" id="anchor">Общий старт с выбранного момента</button><a id="whole" hidden>Весь полёт</a><label id="heightControl" hidden><input type="checkbox" id="heightFit"> Подобрать масштаб высоты по GPS</label></div>
+<p class="sub" id="fitResult"></p><div class="map" id="map"></div>
+<div class="cursor"><div class="bar"><div class="status"><b id="clock"></b><span id="gap"></span><span id="state"></span></div><button type="button" id="worst">К максимуму расхождения</button></div>
+<div class="scrub"><input id="cursor" type="range" aria-label="Момент сравнения"></div></div>
+</section>
+<section><div class="bar"><h2>График по времени</h2><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
+<div class="chart" id="chart"></div><p class="sub">Щелчок по линии выбирает момент на карте.</p></section>
+<details><summary>Совмещение и масштаб</summary><p id="fullSummary">__SUMMARY__</p><p id="method">Карточки показывают весь общий интервал. На карте GPS и VO совмещены по началу и ориентации, масштаб VO сохранён. Кружок и ромб отмечают положения в выбранный момент. GPS между измерениями интерполируется.</p>
+<label><input type="checkbox" id="scaled"> <span id="alternate">Показать на карте VO с подобранным масштабом (серая линия)</span></label></details>
+</main><script>
+const D = __DATA__;
+const el = id => document.getElementById(id);
+__SEGMENT_JS__
+const query=new URLSearchParams(location.hash.slice(1));
+const part=query.has('start') ? selectSegment(D,Number(query.get('start')),query.get('height')==='fit') : null;
+const last = D.t.length-1;
+const clocks = D.video || D.t;
+const clockName = D.video ? 'Видео' : 'Запись';
+const blue='#0969b4', orange='#b24e04', purple='#6943a1';
+const fmt = n => n.toLocaleString('ru-RU',{minimumFractionDigits:1,maximumFractionDigits:1});
+function stamp(t){
+  const ds=Math.round(t*10);
+  return Math.floor(ds/600)+':'+String(Math.floor(ds/10)%60).padStart(2,'0')+','+ds%10;
+}
+/** Первый индекс не меньше указанного времени. */
+function lower(values,t){
+  let lo=0,hi=values.length;
+  while(lo<hi){const mid=(lo+hi)>>>1;if(values[mid]<t)lo=mid+1;else hi=mid;}
+  return lo;
+}
+const config={responsive:true,scrollZoom:true,displaylogo:false,modeBarButtonsToRemove:['select2d','lasso2d','toImage']};
+const axis={gridcolor:'#e2e9ed',zerolinecolor:'#bdcbd2',automargin:true};
+const base={font:{family:'Inter, system-ui, sans-serif',color:'#304856'},margin:{l:58,r:15,t:12,b:48},dragmode:'pan',showlegend:false};
+const map=el('map'),chart=el('chart'),cursor=el('cursor');
+// Ссылка на момент в секундах плеера, например #video=456&window=30.
+const jump=Number(query.get('video'));
+let selected=D.video && query.has('video') && Number.isFinite(jump) ? Math.min(last,lower(clocks,jump)) : last;
+if(part && !query.has('video'))selected=0;
+if(['30','60'].includes(query.get('window')))el('window').value=query.get('window');
+cursor.min=0;cursor.max=last;cursor.value=selected;
+el('coverage').textContent=(part?'Общий старт участка · ':'Итоги за весь общий интервал · ')+clockName.toLowerCase()+' '+stamp(clocks[0])+' – '+stamp(clocks[last]);
+for(const [id,value] of [['gpsDist',D.gdist[last]],['voDist',D.vdist[last]],['rmse',D.rmse],['endErr',D.err1[last]]])el(id).textContent=fmt(value)+' м';
+function segmentUrl(start, fit) {
+  const url=new URL(location.href);
+  url.hash=start===null ? '' : new URLSearchParams({start:String(start),...(fit?{height:'fit'}:{})});
+  return url.href;
+}
+el('segmentControls').hidden=!D.video;
+el('anchor').onclick=()=>{if(selected<last)location.href=segmentUrl(clocks[selected],part?.applied || false);};
+window.addEventListener('hashchange',()=>location.reload());
+if(part){
+  el('whole').hidden=false;el('whole').href=segmentUrl(null,false);
+  el('heightControl').hidden=false;el('heightFit').checked=part.applied;el('heightFit').disabled=!part.available;
+  el('heightFit').onchange=()=>{location.href=segmentUrl(part.start,el('heightFit').checked);};
+  el('fullSummary').hidden=true;
+  el('method').textContent='GPS и VO начинаются в (0, 0). Ориентация взята из полного отчёта. Коэффициент один на весь участок, подобран по минимуму RMSE положения относительно GPS на этом же участке. Высота на графике взята из бортового журнала.';
+  if(part.available){
+    el('fitResult').textContent=(part.applied?'Применён коэффициент высоты ×'+part.factor.toFixed(3).replace('.',',')+'. ':'Исходный масштаб VO. ')+
+      'RMSE до и после подбора: '+fmt(part.rawRms)+' → '+fmt(part.correctedRms)+' м. В конце: '+fmt(part.rawEnd)+' → '+fmt(part.correctedEnd)+' м.';
+  }else{el('fitResult').textContent='По этому участку нельзя определить положительный коэффициент высоты.';el('scaled').disabled=true;}
+  if(part.applied){
+    document.querySelector('.legend .vo').textContent='VO с поправкой';
+    el('alternate').textContent='Показать исходный VO (серая линия)';
+  }
+}
+function line(x,y,color,name,dash='solid'){
+  return {x,y,name,type:'scatter',mode:'lines',line:{color,width:2.3,dash},hovertemplate:'%{x:.1f} м В · %{y:.1f} м С<extra>%{fullData.name}</extra>'};
+}
+function moment(){
+  const i=selected;
+  return {x:[D.px[i],D.rx[i]],y:[D.py[i],D.ry[i]],mode:'lines+markers',name:'Выбранный момент',
+    line:{color:'#526774',dash:'dot',width:1.5},marker:{size:10,color:[blue,orange],symbol:['circle','diamond'],line:{color:'#fff',width:1.3}},
+    text:['GPS',part?.applied?'VO с поправкой':'VO'],hovertemplate:'%{text} · '+stamp(clocks[i])+'<extra></extra>'};
+}
+function mapBounds(){
+  const windowSize=Number(el('window').value);
+  if(!windowSize)return [0,last];
+  const start=Math.max(clocks[0],Math.min(clocks[selected]-windowSize/2,clocks[last]-windowSize));
+  return [Math.min(selected,lower(clocks,start)),Math.max(selected,Math.min(last,lower(clocks,start+windowSize)))];
+}
+function renderMap(){
+  const [i,j]=mapBounds(), l=lower(D.gt,D.t[i]),r=lower(D.gt,D.t[j]);
+  const clip=values=>values.slice(i,j+1);
+  const gps=line([D.px[i],...D.gx.slice(l,r),D.px[j]],[D.py[i],...D.gy.slice(l,r),D.py[j]],blue,'GPS');
+  gps.customdata=['',...D.gps_info.slice(l,r),''];
+  gps.hovertemplate='%{x:.1f} м В · %{y:.1f} м С<br>%{customdata}<extra>GPS</extra>';
+  const vo=line(clip(D.rx),clip(D.ry),orange,part?.applied?'VO с поправкой':'VO','dash');
+  const traces=[gps,vo,moment()];
+  if(el('scaled').checked)traces.push(line(clip(D.sx),clip(D.sy),'#777',part?.applied?'Исходный VO':'VO с подбором масштаба','dot'));
+  if(part && i===0)traces.push({x:[0],y:[0],mode:'markers',meta:'origin',name:'Общий старт',
+    marker:{symbol:'circle-open',size:16,color:'#223745',line:{width:2}},hovertemplate:'Общий старт · '+stamp(clocks[0])+'<extra></extra>'});
+  el('span').textContent=clockName+' '+stamp(clocks[i])+' – '+stamp(clocks[j]);
+  return Plotly.react(map,traces,{...base,uirevision:i+'-'+j+'-'+el('scaled').checked,
+    xaxis:{...axis,title:'Восток, м'},yaxis:{...axis,title:'Север, м',scaleanchor:'x',scaleratio:1}},config);
+}
+function updateText(){
+  el('anchor').disabled=selected===last;
+  el('clock').textContent=clockName+' '+stamp(clocks[selected]);
+  el('gap').textContent='Расхождение '+fmt(D.err1[selected])+' м';
+  el('state').textContent='VO '+D.mode[selected];
+  cursor.setAttribute('aria-valuetext',stamp(clocks[selected]));
+}
+function selectMoment(i){
+  selected=Math.min(last,Math.max(0,i));cursor.value=selected;updateText();
+  if(+el('window').value)renderMap();
+  else {const m=moment();Plotly.restyle(map,{x:[m.x],y:[m.y],hovertemplate:m.hovertemplate},[2]);}
+  Plotly.relayout(chart,{'shapes[0].x0':clocks[selected],'shapes[0].x1':clocks[selected]});
+}
+function renderChart(){
+  const key=el('metric').value;
+  const sets={
+    error:[[D.err1,purple,'GPS ↔ VO']],length:[[D.gdist,blue,'GPS'],[D.vdist,orange,'VO']],
+    delta:[[D.diff,purple,'VO − GPS']],alt:[[D.h,blue,'Высота'],[D.mode.map(x=>({OK:2,PRED:1,LOST:0})[x]),orange,'Режим']],
+    scale:[[D.err1,purple,part?.applied?'С подбором масштаба':'Без изменения масштаба'],[D.err2,'#697784',part?.applied?'Без изменения масштаба':'С подбором масштаба']]
+  };
+  const labels=clocks.map(stamp);
+  const traces=sets[key].map(([y,color,name],k)=>{
+    const trace=line(clocks,y,color,name,k?'dash':'solid');trace.customdata=labels;
+    trace.hovertemplate='%{customdata} · %{y:.2f} м<extra>%{fullData.name}</extra>';
+    if(key==='alt' && k){trace.yaxis='y2';trace.line.shape='hv';trace.text=D.mode;trace.hovertemplate='%{customdata} · %{text}<extra>VO</extra>';}
+    return trace;
+  });
+  const step=Math.max(1,Math.ceil((clocks[last]-clocks[0])/7/5)*5),ticks=[];
+  for(let v=Math.ceil(clocks[0]/step)*step;v<=clocks[last];v+=step)ticks.push(v);
+  const layout={...base,showlegend:traces.length>1,legend:{orientation:'h',y:1.17},uirevision:key,
+    xaxis:{...axis,title:clockName+', мин:с',tickvals:ticks,ticktext:ticks.map(t=>stamp(t).split(',')[0])},
+    yaxis:{...axis,title:'Метры',rangemode:'tozero'},shapes:[{type:'line',xref:'x',yref:'paper',x0:clocks[selected],x1:clocks[selected],y0:0,y1:1,line:{color:'#516674',width:1,dash:'dot'}}]};
+  if(key==='alt')layout.yaxis2={overlaying:'y',side:'right',range:[-.3,2.3],tickvals:[0,1,2],ticktext:['LOST','PRED','OK'],showgrid:false,automargin:true};
+  return Plotly.react(chart,traces,layout,config);
+}
+async function init(){
+  updateText();await Promise.all([renderMap(),renderChart()]);
+  let request=0;
+  cursor.oninput=()=>{cancelAnimationFrame(request);request=requestAnimationFrame(()=>selectMoment(+cursor.value));};
+  el('window').onchange=renderMap;el('scaled').onchange=renderMap;el('metric').onchange=renderChart;
+  el('fit').onclick=()=>Plotly.relayout(map,{'xaxis.autorange':true,'yaxis.autorange':true});
+  el('worst').onclick=()=>selectMoment(D.err1.reduce((best,v,i)=>v>D.err1[best]?i:best,0));
+  chart.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
+  map.on('plotly_click',ev=>{
+    const point=ev.points[0], [i,j]=mapBounds();
+    if(point.data.meta==='origin'){selectMoment(0);return;}
+    if(point.curveNumber===2)return;
+    if(point.curveNumber!==0){selectMoment(i+point.pointNumber);return;}
+    const first=lower(D.gt,D.t[i]);
+    const t=point.pointNumber===0 ? D.t[i] : point.pointNumber===point.data.x.length-1
+      ? D.t[j] : D.gt[first+point.pointNumber-1];
+    selectMoment(lower(D.t,t));
+  });
+}
+init();
+</script></body></html>

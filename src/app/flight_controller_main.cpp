@@ -1,0 +1,102 @@
+/** @file flight_controller_main.cpp
+ * @brief Сбор телеметрии ФК для vo. Один поток владеет UART, MAVLink, журналами и сокетом FC01.
+ */
+#include "../hw/mavlink_rx.h"
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <dirent.h>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint32_t sequence;
+static volatile sig_atomic_t stopped;
+
+/** @brief Запрашивает штатное закрытие журналов. @param[in] sig Номер сигнала. */
+static void stop(int sig) { (void)sig; stopped=1; }
+
+/** @brief Освобождает унаследованные файлы vo, включая видео, устройства и блокировку автозапуска.
+ * @param[in] lease Блокировка текущей записи или -1.
+ * @return Истина, если каталог дескрипторов доступен.
+ */
+static bool close_inherited(int lease)
+{
+    DIR *d=opendir("/proc/self/fd");
+    if (!d) return false;
+    while (dirent *e=readdir(d)) {
+        int fd=atoi(e->d_name);
+        if (fd>FC_CHANNEL && fd!=lease && fd!=dirfd(d)) close(fd);
+    }
+    closedir(d);
+    return true;
+}
+
+/** @brief Публикует полный снимок без ожидания читателя.
+ * @param[in] state Состояние MAVLink. @param[in] stamp Время CLOCK_MONOTONIC, с.
+ */
+static void publish(const FcTelemetry &state,double stamp)
+{
+    FcPacket p={FC_VERSION,++sequence,stamp,state};
+    if (send(FC_CHANNEL,&p,sizeof(p),MSG_DONTWAIT|MSG_NOSIGNAL)<0 &&
+        errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) stopped=1;
+}
+
+/** @brief Открывает журнал в конце существующей записи при перезапуске.
+ * @param[in] directory Каталог полёта или пустая строка. @param[in] name Имя CSV.
+ * @return Поток для добавления или NULL, если журнал отключён или недоступен.
+ */
+static FILE *open_log(const char *directory,const char *name)
+{
+    if (!*directory) return nullptr;
+    std::string path=std::string(directory)+"/"+name;
+    FILE *f=fopen(path.c_str(),"a");
+    if (!f) perror(path.c_str());
+    return f;
+}
+
+/** @brief Запускает приём до закрытия родительского сокета, потери UART или SIGTERM.
+ * @param[in] argc Число аргументов. @param[in] argv UART, бод, знаки, каталог, эпоха.
+ * @return Код завершения процесса.
+ */
+int main(int argc,char **argv)
+{
+    int type=0;
+    socklen_t len=sizeof(type);
+    if ((argc!=7 && argc!=8) || getsockopt(FC_CHANNEL,SOL_SOCKET,SO_TYPE,&type,&len) || type!=SOCK_SEQPACKET) {
+        fprintf(stderr,"usage: flight_controller DEV BAUD ROLL_SIGN PITCH_SIGN DIR EPOCH (socket on fd 3)\n");
+        return 2;
+    }
+    if (!close_inherited(argc==8 ? atoi(argv[7]) : -1)) return 1;
+    signal(SIGINT,stop);
+    signal(SIGTERM,stop);
+    mav_set_signs(atoi(argv[3]),atoi(argv[4]));
+    if (mav_open(argv[1],atoi(argv[2]),strtoul(argv[6],nullptr,10))) return 1;
+    FILE *log=open_log(argv[5],"mav.csv");
+    FILE *gps=open_log(argv[5],"gps_track.csv");
+    mav_set_log(log);
+    mav_set_gps_log(gps);
+    mav_on_sample(publish);
+    double last_live=-1;
+    while (!stopped && mav_poll(100)==0) {
+        pollfd peer={FC_CHANNEL,POLLIN,0};
+        if (poll(&peer,1,0)>0) break; // Канал однонаправленный: читаемость означает закрытие или ошибку.
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC,&ts);
+        double t=ts.tv_sec+ts.tv_nsec*1e-9;
+        if (t-last_live>=.2) {
+            FcTelemetry state;
+            mav_get(&state);
+            publish(state,t);
+            mav_write_live(MAV_LIVE_PATH,"vo");
+            last_live=t;
+        }
+    }
+    unlink(MAV_LIVE_PATH);
+    mav_close();
+    if (log) fclose(log);
+    if (gps) fclose(gps);
+    return 0;
+}

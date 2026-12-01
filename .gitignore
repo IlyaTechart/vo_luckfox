@@ -9,6 +9,7 @@ desktop/logs/
 
 # Записи видео с платы
 video/
+experiments/
 
 # Веб-интерфейс: окружение Python (создаёт ./scripts/webui.sh) и кэш превью снимков
 tools/webui/.venv/

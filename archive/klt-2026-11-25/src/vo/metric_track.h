@@ -1,0 +1,64 @@
+/** @file metric_track.h
+ * @brief Пересчёт покадровых смещений в метры с ограниченным ожиданием JC02-1.
+ */
+#pragma once
+#include "../hw/m01_scale.h"
+#include <cmath>
+#include <deque>
+
+/** @brief Вход одного кадра. fc_m уже привязана к экспозиции и включает высоту установки. */
+struct MetricFrame {
+    int id, mode;
+    double t, px, py, fc_m;
+    unsigned fc_epoch;
+    bool tracked, initialized;
+};
+
+/** @brief Итог решения для одного кадра и накопленный путь после этого решения. */
+struct MetricResult {
+    int frame = -1, mode = 0;
+    double t = 0, x = 0, y = 0, dist = 0;
+    double h = NAN, laser_m = NAN, fc_m = NAN; ///< Масштаб шага и оба кандидата в метрах.
+    double recent_laser_m = NAN, frame_fc_m = NAN; ///< Доступные высоты на экспозиции.
+    const char *src = "missing", *reason = "initial";
+    uint64_t laser_session = 0, laser_seq = 0;
+};
+
+/** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */
+class MetricTrack {
+public:
+    /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера. */
+    explicit MetricTrack(double focal_px) : focal(focal_px) {}
+    using Writer = void (*)(const MetricResult &);
+    /** @brief Добавляет кадр, завершает готовые шаги в порядке экспозиции.
+     * @param[in] frame Новый кадр. @param[in] laser История на момент экспозиции.
+     * @param[in] writer Получатель результата, может быть nullptr.
+     */
+    void update(const MetricFrame &frame, const M01History &laser, Writer writer);
+    /** @brief Завершает оставшиеся шаги по сохранённой высоте ФК при остановке.
+     * @param[in] writer Получатель результатов, вызывается синхронно.
+     */
+    void finish(Writer writer);
+    /** @return Последний окончательно обработанный кадр, ссылка действует до следующего вызова. */
+    const MetricResult &result() const { return total; }
+private:
+    struct Step {
+        MetricFrame frame;
+        double begin, dx, dy, fc_m, recent_laser_m;
+        const char *skip;
+    };
+    void resolve(const M01History &laser, double now, bool closing, Writer writer);
+    const double focal;
+    MetricFrame previous{};
+    bool have_previous = false;
+    std::deque<Step> pending;
+    MetricResult total;
+};
+
+/** @brief Высота ФК для масштаба на момент экспозиции.
+ * @param[in] capture Время камеры. @param[in] received Время последней позиции на плате.
+ * @param[in] aligned ФК синхронизирован и выборка привязана к кадру.
+ * @param[in] relative Высота над домашней точкой, м. @param[in] offset Высота установки, м.
+ * @return Метры либо NaN, если нет свежей позиции.
+ */
+double metric_fc_height(double capture, double received, bool aligned, double relative, double offset);

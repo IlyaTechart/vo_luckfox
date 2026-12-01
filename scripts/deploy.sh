@@ -5,8 +5,11 @@ source "$(dirname "$0")/common.sh"
 cd "$PROJECT_DIR"
 [ -f build/$APP ] || { echo "build/$APP not found, build the project first"; exit 1; }
 # a running copy would make the file busy: stop it and wait until it has exited
-ssh $SSH_OPTS $BOARD "killall -q gdbserver $APP; for i in 1 2 3 4 5 6 7 8 9 10; do pidof $APP >/dev/null || break; sleep 0.3; done; true"
-scp $SSH_OPTS build/$APP $BOARD:$REMOTE_DIR/$APP
-scp $SSH_OPTS build/m01_test $BOARD:$REMOTE_DIR/m01_test
-scp $SSH_OPTS $APP.cfg $BOARD:$REMOTE_DIR/$APP.cfg
-echo "deployed: $BOARD:$REMOTE_DIR/$APP (+ $APP.cfg)"
+host=${1:-$BOARD}
+ssh $SSH_OPTS "$host" "killall -q gdbserver; true"
+ssh $SSH_OPTS "$host" sh -s < "$PROJECT_DIR/scripts/board/flight_control.sh"
+"$PROJECT_DIR/scripts/send_services.sh" "$host"
+scp $SSH_OPTS build/$APP $host:$REMOTE_DIR/$APP
+scp $SSH_OPTS build/m01_test build/mav_test $host:$REMOTE_DIR/
+scp $SSH_OPTS $APP.cfg $host:$REMOTE_DIR/$APP.cfg
+echo "deployed: $host:$REMOTE_DIR/$APP (+ $APP.cfg)"

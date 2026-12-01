@@ -117,6 +117,20 @@ static Pose pose_at(double t)
     return p;
 }
 
+double synth_lap_length_px()
+{
+    // Интегрируем модуль скорости базовой траектории за период без вибрации камеры.
+    constexpr int samples = 4096;
+    const double dt = P.period / samples;
+    double length = 0;
+    for (int i = 0; i < samples; ++i) {
+        double x, y, vx, vy, axx, ayy;
+        base_path((i + 0.5) * dt, x, y, vx, vy, axx, ayy);
+        length += hypot(vx, vy) * dt;
+    }
+    return length / P.scale;
+}
+
 int synth_open(const char *path, const SynthParams &p)
 {
     P = p;

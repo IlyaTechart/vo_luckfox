@@ -25,6 +25,23 @@ class TimingTests(unittest.TestCase):
             index.write_text('video_index,frame,capture_ns\n0,0,1\n')
             with self.assertRaises(ValueError): recorded_frames(path,frames)
 
+    def test_encoder_tail_after_torn_log(self):
+        """@brief Кодер подтверждает хвост видео, внутренние дыры и обратное время недопустимы."""
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            index = path/'video_index.csv'
+            frames = [dict(frame='0', capture_ns='10'), dict(frame='2', capture_ns='30')]
+            header = 'video_index,frame,capture_ns\n'
+            index.write_text(header+'0,0,10\n1,2,30\n2,3,40\n')
+            confirmed = recorded_frames(path,frames,index_tail=True)
+            self.assertEqual(confirmed[-1],dict(frame='3',capture_ns='40',t=str(40e-9)))
+            with self.assertRaises(ValueError):
+                recorded_frames(path,frames)
+            for extra in ('1,1,20\n','1,3,9\n'):
+                index.write_text(header+'0,0,10\n'+extra)
+                with self.assertRaises(ValueError):
+                    recorded_frames(path,frames,index_tail=True)
+
     def test_source_clock(self):
         """@brief Используется время измерения, а не задержанное получение; UTC не путается с boot."""
         self.assertEqual(measurement_time({'t':'100'}),100)

@@ -75,6 +75,11 @@ struct SynthImu {
  */
 int synth_open(const char *path, const SynthParams &p);
 
+/** @brief Длина полной «восьмёрки» после успешного synth_open().
+ * @return Путь центра камеры в пикселях кадра без добавленного дрожания.
+ */
+double synth_lap_length_px();
+
 /**
  * @brief Сделать кадр камеры в момент t.
  * @param t    время, с

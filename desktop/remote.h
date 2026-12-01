@@ -21,6 +21,7 @@
 #define REMOTE_PORT 9000    ///< TCP-порт платы (5555 занят adbd)
 #define REMOTE_FRAME_MAGIC 0x32464f56u  ///< 'VOF2' — кадр с высотой.
 
+#define REMOTE_CONFIG_TILT_MAGIC 0x33434f56u ///< 'VOC3' — после RemoteConfig передаётся float tilt_filter_ms.
 #define REMOTE_CONFIG_MAGIC 0x32434f56u ///< 'VOC2' — настройки с выбором алгоритма.
 
 /**
@@ -46,7 +47,7 @@ struct __attribute__((packed)) RemoteConfig {
  */
 struct __attribute__((packed)) RemoteFrame {
     uint32_t magic;     ///< REMOTE_FRAME_MAGIC
-    int32_t  w, h;      ///< размер кадра
+    int32_t  w, h;      ///< Размер серого кадра в пикселях, каждая сторона 32…4096, постоянен в пределах прогона.
     int32_t  end;       ///< 1 — кадров больше не будет (плата завершает работу)
     double   t;         ///< время кадра, с
     float    focal;     ///< фокусное расстояние, пикселей кадра (для учёта наклонов по IMU; 0 — нет)

@@ -17,7 +17,8 @@ import shutil
 from functools import lru_cache
 from flask import Blueprint, jsonify, request, send_from_directory, Response
 from research_distance import compare_distance
-from flight_timing import recorded_frames, measurement_time, interpolate
+from flight_names import LOCAL_FLIGHT
+from flight_timing import log_rows, recorded_frames, measurement_time, interpolate
 
 bp = Blueprint('research', __name__)
 ROOT = Path(__file__).resolve().parents[2]  ##< Корень проекта.
@@ -31,6 +32,28 @@ STATE = {'running': False, 'msg': 'Готов к запуску', 'id': None}  #
 BOARD_HOST = 'luckfox-usb'  ##< SSH-псевдоним платы для исследования по USB.
 BOARD_IP = '172.32.0.93'  ##< Адрес соединения с вычислителем (TCP 9001).
 SSH = ['ssh','-o','BatchMode=yes','-o','ConnectTimeout=3','-o','ServerAliveInterval=2','-o','ServerAliveCountMax=2']
+
+
+def vo_config(directory):
+    """@brief Прочитать параметры оптики и знаки углов из сохранённого vo.cfg."""
+    result = {}
+    path = directory/'vo.cfg'
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            tokens=line.partition('#')[0].split()
+            if len(tokens)==2:
+                result[tokens[0]]=tokens[1]
+    return result
+
+
+def flight_hfov(directory):
+    """@brief Угол для повтора записи по профилю из её vo.cfg; старые записи сняты на VEYE."""
+    cfg = vo_config(directory)
+    raw = cfg.get('-camera') == 'imx290'
+    key = '-cam-hfov-imx290' if raw else '-cam-hfov'
+    if key in cfg:
+        return float(cfg[key])
+    return float(vo_config(ROOT).get(key, 83 if raw else 90))
 
 
 def calculate(path, opts, keys):
@@ -158,8 +181,7 @@ def phase_summary(output, opts):
 
 def rows(path):
     """@brief Прочитать CSV. @param path путь @return строки-словари."""
-    with open(path) as f:
-        return list(csv.DictReader(f))
+    return list(log_rows(path))
 
 
 def finite(value):
@@ -173,7 +195,7 @@ def finite(value):
 
 def flight(name):
     """@brief Проверить имя и файлы записи. @param name имя @return папка записи."""
-    if not isinstance(name, str) or not re.fullmatch(r'\d{3}_\d{4}_\d{4}', name):
+    if not isinstance(name, str) or not LOCAL_FLIGHT.fullmatch(name):
         raise ValueError('Некорректное имя записи')
     d = FLIGHTS / name
     if not (d / 'video.mp4').is_file() or not (d / 'frames.csv').is_file():
@@ -263,12 +285,12 @@ def sources():
     for d in sorted(FLIGHTS.glob('*'), reverse=True):
         try:
             flight(d.name)
-            fr = recorded_frames(d, rows(d / 'frames.csv'))
+            fr = recorded_frames(d, rows(d / 'frames.csv'), index_tail=True)
             if len(fr) >= 2:
                 times,duration = timeline(d)
-                if len(times)>len(fr):
+                if len(times)>len(fr) or (d/'video_index.csv').exists() and len(times)!=len(fr):
                     continue
-                out.append({'name': d.name, 'frames': len(times), 'duration': duration,
+                out.append({'name': d.name, 'frames': len(times), 'duration': duration, 'hfov': flight_hfov(d),
                             'unmatched_rows':len(fr)-len(times),
                             'board_duration':float(fr[len(times)-1]['t'])-float(fr[0]['t'])})
         except (ValueError, OSError, KeyError, subprocess.SubprocessError):
@@ -370,7 +392,7 @@ def run_task(task, opts):
     try:
         d = flight(opts['name'])
         all_frames = rows(d/'frames.csv')
-        recorded = recorded_frames(d, all_frames)
+        recorded = recorded_frames(d, all_frames, index_tail=True)
         times,duration = timeline(d)
         if len(times)>len(recorded) or ((d/'video_index.csv').exists() and len(times)!=len(recorded)):
             raise ValueError('Число кадров видео не совпадает с подтверждённым индексом записи')
@@ -455,7 +477,7 @@ def run():
         body = request.get_json() or {}
         if not isinstance(body, dict):
             raise ValueError('Нужен объект настроек')
-        flight(body.get('name'))
+        directory = flight(body.get('name'))
         opts = {'name': body['name'], 'mode': body.get('mode','klt'), 'log':body.get('log',''),
                 'kind':'frames' if request.path.endswith('/frames') else 'analysis', 'where':body.get('where','pc'),
                 'board_video':body.get('where','pc')=='board' and body.get('board_video',True) is not False,
@@ -472,7 +494,7 @@ def run():
         if opts['log'] and (not re.fullmatch(r'[\w. -]+\.bin',opts['log']) or not (FC_LOGS/opts['log']).is_file()):
             raise ValueError('Не найден лог контроллера')
         ranges = {'start_sec':(0,10000000,0),'end_sec':(0,10000000,10),'offset':(-60,60,0),'height':(0,10000,5),
-                  'phase_w':(32,512,128),'response':(0,1,.2),'hfov':(1,170,20.6),'h0':(0,100,.3),
+                  'phase_w':(32,512,128),'response':(0,1,.2),'hfov':(1,170,flight_hfov(directory)),'h0':(0,100,.3),
                   'acc_tol':(.01,10,.3),'gyro_tol':(.001,3,.03),'fdw':(80,960,320),
                   'feig':(.0000001,.1,.0001),'rot_max':(.1,90,1.5)}
         if opts['kind']=='frames':

@@ -1,12 +1,48 @@
-<!-- Вкладка «Переборы» — подключается в templates/index.html -->
 <section id="tab-sweep" class="tab">
-  <div class="buttons seg subtabs" id="sw-pages">
-    <button data-page="ex-setup" class="on">1. Настройка и запуск</button>
-    <button data-page="ex-charts">2. Графики</button>
-    <button data-page="ex-classic">Классические переборы</button>
+  <div class="card">
+    <h2>Перебор по записям полёта</h2>
+    <p>Выберите записи и интервал по времени плеера. Пустое поле «До» включает конец записи.</p>
+    <div class="tbl-wrap"><table><thead><tr><th>Запись</th><th>Длительность, с</th><th>С, с</th><th>До, с</th></tr></thead><tbody id="fs-flights"></tbody></table></div>
   </div>
-
-  {% include "tabs/sweep_setup.html" %}
-  {% include "tabs/sweep_charts.html" %}
-  {% include "tabs/sweep_classic.html" %}
+  <div class="card">
+    <h2>Варианты трекера</h2>
+    <p>Значения одного ключа разделяйте пробелами. Внутри метода проверяются все сочетания.</p>
+    <div class="grid">
+      <fieldset><legend><label><input type="checkbox" id="fs-klt" checked> KLT</label></legend>
+        <div class="rs-fields"><label>Ширина поиска, пикс. <input id="fs-fdws" value="320 480 640"></label>
+        <label>Порог угла (feig) <input id="fs-feigs" value="0.0001 0.0002"></label>
+        <label>Поворот опоры, ° <input id="fs-rotations" value="1.5 3"></label></div>
+      </fieldset>
+      <fieldset><legend><label><input type="checkbox" id="fs-phase" checked> Фазовая корреляция</label></legend>
+        <div class="rs-fields"><label>Ширина копии, пикс. <input id="fs-widths" value="64 128"></label>
+        <label>Минимальный отклик <input id="fs-responses" value="0.2 0.3"></label>
+        <label>Динамический порог, σ (0 — выкл.) <input id="fs-response_auto" value="0" placeholder="например, 0 8 12"></label></div>
+      </fieldset>
+    </div>
+    <div class="rs-fields"><label>Параллельных вариантов <input type="number" id="fs-workers" min="1" step="1"></label>
+      <label>Азимут верха кадра относительно носа, ° <input type="number" id="fs-mount" value="0" min="-180" max="180"></label>
+      <label><input type="checkbox" id="fs-imu" checked> Использовать углы контроллера в VO</label></div>
+    <p class="muted small">Кадры исходного размера. Для всех вариантов высота берётся с барометра с поправкой из vo.cfg. Очередь камеры RV1106 рассчитана на четыре ожидающих кадра, подготовка занимает 4 мс. Время ФК рассчитано по замерам при ширине 64 и 128 пикселей. Для KLT используется профиль RVE с поправкой на размер кадра. Влияние каждого ключа KLT на время платы отдельно не измерялось.</p>
+    <div class="buttons"><button id="fs-run" class="primary">Запустить перебор</button><button id="fs-stop" disabled>Остановить</button><span id="fs-count"></span></div>
+  </div>
+  <div class="card">
+    <h2>Результаты по записям</h2>
+    <label>Серия <select id="fs-series"></select></label>
+    <button id="fs-delete-series" class="danger" disabled>Удалить серию</button>
+    <label>Сортировать по <select id="fs-sort"><option value="rmse">RMSE положения</option><option value="delta_m">расхождению длин</option><option value="end_m">ошибке в конце</option><option value="ok_pct">доле кадров OK</option><option value="drop_pct">пропускам очереди</option></select></label>
+    <span id="fs-status" role="status"></span>
+    <p id="fs-plan-info" class="muted small"></p>
+    <div class="tbl-wrap"><table><thead><tr><th>Полёт и ключи</th><th>RMSE, м</th><th>В конце, м</th><th>VO − GPS, м</th><th>OK, %</th><th>LOST, %</th><th>DROP, %</th><th>Без OK, макс. с</th><th>ПК, мс</th><th>RV1106, мс (оценка)</th><th>Задержка, мс</th><th>GPS, с</th><th>Данные</th><th>Удаление</th></tr></thead><tbody id="fs-results"></tbody></table></div>
+    <p id="fs-detail"></p>
+    <div id="fs-map" hidden>
+      <div class="buttons">
+        <button type="button" id="fs-zoom-in" aria-label="Приблизить маршрут">＋</button>
+        <button type="button" id="fs-zoom-out" aria-label="Отдалить маршрут">−</button>
+        <button type="button" id="fs-fit">Вписать видимые треки</button>
+        <button type="button" id="fs-fullscreen">На весь экран</button>
+      </div>
+      <p class="muted small">Колесо приближает участок под курсором. Перетащите график для перемещения. Нажмите название трека в легенде, чтобы скрыть или показать его.</p>
+      <div class="fs-map-canvas"><canvas id="fs-track" aria-label="Траектории GPS, VO с платы и выбранного варианта"></canvas></div>
+    </div>
+  </div>
 </section>

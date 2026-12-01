@@ -1,0 +1,28 @@
+/** @file fc_client.h
+ * @brief Клиент контроллера для vo. UART и журналы принадлежат процессу flight_controller.
+ */
+#pragma once
+#include "../ipc/fc_packet.h"
+
+/** @brief Снимок контроллера с признаками совмещения по времени кадра. */
+struct MavState : FcTelemetry {
+    double att_used_boot_s, pos_used_boot_s; ///< время использованной оценки (исходной или интерполированной)
+    int att_alignment, pos_alignment; ///< 0 — последние без sync, 1 — удержание, 2 — интерполяция, 3 — нет данных
+};
+
+/** @brief Запускает поток IPC и контролирует дочерний процесс до fc_stop().
+ * @param[in] dev Путь к UART. @param[in] baud Скорость UART, бод.
+ * @param[in] roll_sign Знак крена. @param[in] pitch_sign Знак тангажа.
+ * @param[in] directory Каталог записи, пустая строка отключает журналы.
+ * @param[in] session_fd Блокировка сеанса (fd ≥ 4) до fc_stop или -1 на отдельном стенде.
+ * @return 0 при запуске клиента, -1 при ошибке.
+ */
+int fc_start(const char *dev,int baud,int roll_sign,int pitch_sign,const char *directory,int session_fd=-1);
+/** @brief Копирует последнее состояние. @param[out] out Снимок, нули при потере процесса. */
+void fc_latest(MavState *out);
+/** @brief Подбирает измерения для кадра без ожидания контроллера.
+ * @param[out] out Снимок и признаки совмещения. @param[in] capture_t CLOCK_MONOTONIC кадра, с.
+ */
+void fc_frame(MavState *out,double capture_t);
+/** @brief Завершает клиента и ждёт закрытия журналов дочернего процесса. Повторный вызов безопасен. */
+void fc_stop();

@@ -1,0 +1,110 @@
+# vo_desktop — отладка алгоритма vo на ПК (WSL): те же файлы src/vo, что и на плате,
+# вместо камеры и RVE — видеофайл или синтетический «пролёт» над снимком земли, KLT — OpenCV.
+# Сборка: ./desktop/build.sh  (обычный g++ и OpenCV из системы, не кросс-компилятор платы)
+cmake_minimum_required(VERSION 3.16)
+project(vo_desktop C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)    # -O2 -g: быстро и можно отлаживать
+endif()
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(OpenCV REQUIRED)
+
+add_executable(phase_synth phase_synth.cpp synth.cpp)
+target_include_directories(phase_synth PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(phase_synth ${OpenCV_LIBS})
+
+add_executable(flight_research flight_research.cpp board_timing.cpp hw_stubs.cpp remote.cpp
+    ../src/vo/feature_grid.cpp ../src/vo/motion.cpp ../src/vo/tracker.cpp ../src/vo/phase_masked.cpp
+    ../src/vo/conditions.cpp ../src/debug/overlay.cpp)
+target_include_directories(flight_research PRIVATE ../src/vo ../src/hw ../src/debug ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(flight_research ${OpenCV_LIBS} pthread)
+
+set(SRC ${CMAKE_SOURCE_DIR}/../src)
+add_executable(vo_desktop
+    vo_desktop.cpp
+    board_timing.cpp
+    synth.cpp
+    hw_stubs.cpp
+    remote.cpp
+    ${SRC}/vo/feature_grid.cpp
+    ${SRC}/vo/motion.cpp
+    ${SRC}/vo/tracker.cpp
+    ${SRC}/vo/phase_masked.cpp
+    ${SRC}/vo/conditions.cpp
+    ${SRC}/debug/overlay.cpp
+)
+target_include_directories(vo_desktop PRIVATE ${CMAKE_SOURCE_DIR} ${SRC}/vo ${SRC}/debug ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(vo_desktop ${OpenCV_LIBS} pthread)
+
+# flight_render — отладочное видео полёта «как в вебе»: сырое видео платы + снимки трекера (points.bin),
+# рисует тем же кодом (tracker_draw/tracker_text), сжимает ffmpeg/libx264 → video_debug.mp4
+add_executable(flight_render
+    flight_render.cpp
+    hw_stubs.cpp
+    ${SRC}/vo/snaplog.cpp
+    ${SRC}/vo/feature_grid.cpp
+    ${SRC}/vo/motion.cpp
+    ${SRC}/vo/tracker.cpp
+    ${SRC}/vo/phase_masked.cpp
+    ${SRC}/vo/conditions.cpp
+    ${SRC}/debug/overlay.cpp
+)
+target_include_directories(flight_render PRIVATE ${CMAKE_SOURCE_DIR} ${SRC}/vo ${SRC}/debug ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(flight_render ${OpenCV_LIBS} pthread)
+
+enable_testing()
+add_executable(tracker_test tracker_test.cpp hw_stubs.cpp remote.cpp
+    ${SRC}/vo/tracker.cpp ${SRC}/vo/phase_masked.cpp ${SRC}/vo/feature_grid.cpp
+    ${SRC}/vo/motion.cpp ${SRC}/vo/conditions.cpp ${SRC}/vo/snaplog.cpp ${SRC}/debug/overlay.cpp)
+target_include_directories(tracker_test PRIVATE ${SRC}/vo ${SRC}/hw ${SRC}/debug ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(tracker_test ${OpenCV_LIBS} pthread)
+add_test(NAME vo_core COMMAND tracker_test)
+
+add_executable(phase_buffer_probe phase_buffer_probe.cpp ../src/vo/phase_masked.cpp)
+target_include_directories(phase_buffer_probe PRIVATE ../src/vo ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(phase_buffer_probe ${OpenCV_LIBS})
+add_test(NAME phase_buffer_probe COMMAND phase_buffer_probe --self-test)
+
+add_executable(imu_geometry_probe imu_geometry_probe.cpp ../src/vo/phase_masked.cpp)
+target_include_directories(imu_geometry_probe PRIVATE ../src/vo ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(imu_geometry_probe ${OpenCV_LIBS})
+
+add_executable(flight_controller ../src/app/flight_controller_main.cpp ../src/hw/mavlink_rx.cpp)
+add_executable(mav_sync_test mav_sync_test.cpp ../src/flight_controller/fc_client.cpp
+    ../src/flight_controller/fc_history.cpp)
+add_dependencies(mav_sync_test flight_controller)
+target_include_directories(mav_sync_test PRIVATE ../src/hw)
+target_link_libraries(mav_sync_test pthread)
+add_test(NAME mav_sync COMMAND mav_sync_test)
+
+add_executable(rangefinder ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME desktop_camera_timing COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/board_timing_test.py $<TARGET_FILE:vo_desktop>)
+    add_test(NAME rangefinder_ipc COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/rangefinder_test.py $<TARGET_FILE:rangefinder>)
+endif()
+
+add_executable(range_client_probe range_client_probe.c ../src/hw/m01.c ../src/hw/m01_scale.c ../src/ipc/range_packet.c)
+target_link_libraries(range_client_probe PRIVATE pthread m)
+add_dependencies(range_client_probe rangefinder)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME range_client_restart COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/range_client_test.py $<TARGET_FILE:range_client_probe>)
+endif()
+
+add_executable(metric_track_test metric_track_test.cpp ../src/vo/metric_track.cpp ../src/hw/m01_scale.c)
+add_test(NAME metric_track COMMAND metric_track_test)
+
+if(Python3_Interpreter_FOUND)
+    add_executable(session_probe session_probe.cpp ${SRC}/app/vo_session.cpp
+        ${SRC}/flight_controller/fc_client.cpp ${SRC}/flight_controller/fc_history.cpp
+        ${SRC}/hw/m01.c ${SRC}/ipc/range_packet.c)
+    target_link_libraries(session_probe PRIVATE pthread)
+    add_dependencies(session_probe flight_controller rangefinder)
+    add_test(NAME flight_session COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/session_test.py
+        $<TARGET_FILE:session_probe>)
+    set_tests_properties(flight_session mav_sync PROPERTIES RESOURCE_LOCK mav_live)
+endif()

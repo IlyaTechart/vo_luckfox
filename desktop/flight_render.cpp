@@ -2,7 +2,7 @@
  * @file flight_render.cpp
  * @brief Отладочное видео полёта «как в вебе» из записи платы: сырое видео + снимки трекера (points.bin).
  *
- * Плата в полёте пишет сырое видео (video.h264) и на каждый кадр — снимок трекера (points.bin, src/vo/snaplog.h):
+ * Плата в полёте пишет сырое видео (video.h265, в прежних записях video.h264) и на каждый кадр — снимок трекера (points.bin, src/vo/snaplog.h):
  * точки, состояние, метры трекера, крен/тангаж/высоту контроллера. Эта программа на ПК накладывает снимки на видео
  * ТЕМ ЖЕ кодом рисования, что у платы в отладочном видео (tracker_draw, tracker_text, overlay в NV12), и сжимает
  * результат в H.264 (ffmpeg, libx264) — `video_debug.mp4` играет в браузере и в любом плеере.
@@ -15,15 +15,17 @@
  * запись есть (rec = 0), а в видео кадра нет.
  *
  * Запуск: ./desktop/build/flight_render ПАПКА_ПОЛЁТА [--out файл.mp4] [--w 960]
- *   ПАПКА_ПОЛЁТА — с video.h264 и points.bin (например video/flights/027_1112_0941); по умолчанию
+ *   ПАПКА_ПОЛЁТА — с видео камеры и points.bin (например video/flights/027_1112_0941); по умолчанию
  *   результат — ПАПКА/video_debug.mp4, ширина 960 (как отладочное видео в вебе).
  * Ход печатается строками «render: N %» (их показывает веб-интерфейс).
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -81,6 +83,36 @@ static void render_band(cv::Mat &band_y, cv::Mat &band_uv, int w, const SnapFram
 }
 
 /**
+ * @brief Читает соответствие кадров до конца индекса или нулевого хвоста после последней строки.
+ * @param[in] path Путь к индексу рядом с исходным видео.
+ * @param[out] frames Номера кадров журнала в порядке кодирования.
+ * @param[out] indexed Признак записи с отдельным индексом.
+ * @return true для корректного индекса и старых записей без индекса.
+ */
+static bool read_video_index(const std::string &path, std::vector<int> &frames, bool &indexed)
+{
+    std::ifstream index(path, std::ios::binary);
+    indexed = index.is_open();
+    if (!indexed) return errno == ENOENT;
+    std::string line;
+    if (!std::getline(index, line)) return false;
+    while (std::getline(index, line)) {
+        if (!line.empty() && line.front() == '\0') {
+            // При обрыве записи после последней полной строки может остаться нулевой хвост.
+            if (!index.eof() || line.find_first_not_of('\0') != std::string::npos) return false;
+            break;
+        }
+        int number, frame_id;
+        if (line.find('\0') != std::string::npos ||
+            sscanf(line.c_str(), "%d,%d,", &number, &frame_id) != 2 ||
+            number != (int)frames.size() || frame_id < 0 ||
+            (!frames.empty() && frame_id <= frames.back())) return false;
+        frames.push_back(frame_id);
+    }
+    return !index.bad() && !frames.empty();
+}
+
+/**
  * @brief Точка входа: разбор ключей, два ffmpeg (чтение сырого видео, запись отладочного), цикл по журналу.
  */
 int main(int argc, char **argv)
@@ -95,7 +127,9 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--out")) out = argv[++i];
         else if (!strcmp(argv[i], "--w")) W = atoi(argv[++i]) & ~1;
     }
-    std::string vpath = dir + "/video.h264", ppath = dir + "/points.bin";
+    std::string vpath = dir + "/video.h265", ppath = dir + "/points.bin";
+    struct stat st;
+    if (stat(vpath.c_str(), &st) < 0 && errno == ENOENT) vpath = dir + "/video.h264";
     int fw = 0, fh = 0;
     FILE *pf = snaplog_read_open(ppath.c_str(), fw, fh);
     if (!pf) {
@@ -105,7 +139,15 @@ int main(int argc, char **argv)
     int H = (int)lrint((double)W * fh / fw) & ~1;   // высота — с тем же соотношением сторон, чётная (NV12)
     long psize = file_size(ppath.c_str());
 
-    // Чтение: ffmpeg раскодирует сырое H.264 платы и сразу уменьшит до W×H, отдаёт серые кадры.
+    std::vector<int> confirmed;
+    bool indexed = false;
+    if (!read_video_index(dir + "/video_index.csv", confirmed, indexed)) {
+        fprintf(stderr, "flight_render: invalid video_index.csv\n");
+        fclose(pf);
+        return 1;
+    }
+
+    // Чтение: ffmpeg раскодирует видео платы и сразу уменьшит до W×H, отдаёт серые кадры.
     std::string dec = "ffmpeg -hide_banner -loglevel error -i '" + vpath + "' -f rawvideo -pix_fmt gray -s " +
                       std::to_string(W) + "x" + std::to_string(H) + " -";
     // Запись: кадры NV12 → H.264 (libx264) в mp4, faststart — чтобы браузер начинал играть сразу.
@@ -125,22 +167,6 @@ int main(int argc, char **argv)
     std::map<int, std::vector<cv::Point2f>> hist;   // хвосты: номер точки → её последние положения
     SnapFrame f;
     double t0 = -1;
-    std::vector<int> confirmed;
-    FILE *index=fopen((dir+"/video_index.csv").c_str(),"r");
-    bool indexed=index!=NULL;
-    if (index) {
-        char line[256];
-        if (!fgets(line,sizeof(line),index)) { fprintf(stderr,"flight_render: empty index\n"); return 1; }
-        while (fgets(line,sizeof(line),index)) {
-            int number, frame_id;
-            if (sscanf(line,"%d,%d,",&number,&frame_id)!=2 || number!=(int)confirmed.size() ||
-                (!confirmed.empty() && frame_id<=confirmed.back())) {
-                fprintf(stderr,"flight_render: invalid video_index.csv\n"); return 1;
-            }
-            confirmed.push_back(frame_id);
-        }
-        fclose(index);
-    }
     int n_rec = 0, n_all = 0, last_pct = -1;
     while (snaplog_read(pf, f)) {
         n_all++;

@@ -14,21 +14,117 @@ let flTrackChart = null;    // график трекера (X, Y, удалени
 /** Длительность «Х мин Y с». */
 const flDur = (s) => (s >= 60 ? `${Math.floor(s / 60)} мин ${Math.round(s % 60)} с` : `${Math.round(s)} с`);
 
-/** Состояние платы и полёты на ней; скачанные на ПК. */
-async function loadFlight() {
-  $("#fl-host").textContent = "· запрашиваю плату…";
-  const d = await (await fetch("/api/flight/info")).json().catch(() => ({ ok: false, msg: "ошибка сервера" }));
-  if (!d.ok) {
-    $("#fl-host").textContent = "· " + d.msg;
-    $("#fl-tiles").innerHTML = "";
-    $("#fl-table").innerHTML = "";
-  } else {
+let flightStatePending = false;
+let flightListPending = false;
+let flightListQueued = false;
+
+let irCutPending = false;
+const irButtons = $$("[data-ir-cut]");
+
+/** Показать отдельно сохранённый режим и подтверждение регистра камеры. */
+function showIrCut(state) {
+  const names = {"0": "ночь", "1": "день", auto: "режим камеры"};
+  const registers = {"0xfe": "ночь", "0xff": "день", "0xfc": "внешний вход"};
+  const rawCamera = state?.camera === "imx290";
+  for (const button of irButtons) {
+    button.disabled = !state || rawCamera || irCutPending;
+    button.setAttribute("aria-pressed", String(!rawCamera && button.dataset.irCut === state?.ir_cfg));
+    button.classList.toggle("primary", !rawCamera && button.dataset.irCut === state?.ir_cfg);
+  }
+  $("#fl-ir-state").textContent = rawCamera ? "IMX290 · управление фильтром VEYE недоступно" : state
+    ? `При запуске: ${names[state.ir_cfg] || "неизвестно"}. Режим камеры: ${registers[state.ir_reg] || "нет данных"}.`
+    : "Нет связи с платой";
+}
+for (const button of irButtons) button.addEventListener("click", async () => {
+  irCutPending = true;
+  irButtons.forEach(b => b.disabled = true);
+  try {
+    await post("/api/flight/ir-cut", {enabled: button.dataset.irCut === "1"});
+    cfgLoaded = false;
+  } catch (e) { toast(e.message, true); }
+  finally { irCutPending = false; await pollFlightState(); }
+});
+
+const modeButtons = $$("[data-vo-mode]");
+let modeSaving = false;
+let modeVersion = 0;
+
+/** Показать метод из конфигурации платы для следующего сеанса. */
+function showFlightMode(state) {
+  const names = {phase: "Фазовая корреляция", klt: "KLT", ccorr: "Кросс-корреляция"};
+  for (const button of modeButtons) {
+    const selected = button.dataset.voMode === state?.vo_mode;
+    button.disabled = !state?.vo_mode || modeSaving || (!state.dual && button.dataset.voMode === "klt") ||
+      (!state?.ccorr && button.dataset.voMode === "ccorr");
+    button.classList.toggle("primary", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  $("#fl-mode-state").textContent = !state ? "Нет связи с платой"
+    : !state.dual ? "Для выбора KLT установите на плату сборку с двумя трекерами."
+    : names[state.vo_mode] ? `В конфигурации платы — ${names[state.vo_mode]}.`
+    : "Не удалось определить алгоритм по vo.cfg.";
+}
+for (const button of modeButtons) button.addEventListener("click", async () => {
+  modeSaving = true;
+  ++modeVersion;
+  modeButtons.forEach(b => b.disabled = true);
+  try {
+    const result = await post("/api/flight/vo-mode", {mode: button.dataset.voMode});
+    if (result.ok) cfgLoaded = false;
+  } catch (e) { toast(e.message, true); }
+  finally {
+    modeSaving = false;
+    ++modeVersion;
+    await pollFlightState();
+  }
+});
+
+/** Текущая запись и журнал на плате без чтения CSV прошлых полётов. */
+async function pollFlightState() {
+  if (flightStatePending || document.hidden || !$("#tab-flight").classList.contains("active")) return;
+  flightStatePending = true;
+  const version = modeVersion;
+  try {
+    const d = await fetch("/api/flight/info?live=1", {cache:"no-store"}).then(r => r.json());
+    if (!d.ok) throw new Error(d.msg);
     $("#fl-host").textContent = "· через " + (d.host === "luckfox-usb" ? "USB" : "Wi-Fi");
+    showIrCut(d);
+    if (!modeSaving && version === modeVersion) showFlightMode(d);
+    const label = d.active ? (d.video ? "идёт" : "запускается") : d.rec ? "ожидает запуска vo" : "нет";
     tiles2("#fl-tiles", [[d.auto ? "ВКЛ" : "выкл", "автозапуск при включении"],
-      [d.rec ? (d.vo ? "идёт" : "ожидает запуска vo") : "нет", "запись сейчас"],
+      [label, d.active ? "запись · " + d.active : "запись сейчас"],
       [(d.free_mb / 1024).toFixed(1) + " ГБ", `свободно (~${Math.round(d.free_mb / 30)} мин видео)`],
-      [d.flights.length, "полётов на плате"]]);
+      [d.count, "полётов на плате"]]);
     $("#fl-runlog").textContent = d.log.join("\n") || "(журнала записи ещё нет)";
+  } catch (e) {
+    $("#fl-host").textContent = "· " + e.message;
+    $("#fl-tiles").replaceChildren();
+    showIrCut(null);
+    if (!modeSaving && version === modeVersion) showFlightMode(null);
+  } finally {
+    flightStatePending = false;
+  }
+}
+setInterval(pollFlightState, 3000);
+
+/** Обновить таблицы полётов. Одновременно плату опрашивает только один запрос статистики. */
+async function loadFlight() {
+  pollFlightState();
+  if (flightListPending) { flightListQueued = true; return; }
+  flightListPending = true;
+  try {
+    await loadFlightTables();
+  } finally {
+    flightListPending = false;
+    if (flightListQueued) { flightListQueued = false; loadFlight(); }
+  }
+}
+
+async function loadFlightTables() {
+  const d = await fetch("/api/flight/info").then(r => r.json()).catch(() => ({ ok: false, msg: "ошибка связи" }));
+  if (!d.ok) {
+    $("#fl-table").textContent = d.msg;
+  } else {
     const rows = d.flights.slice().reverse().map((f) => `<tr><td><b>${f.name}</b></td><td>${flDur(f.dur)}</td>
       <td>${f.ok_pct} %</td><td>${f.video_mb} МБ</td><td>${f.mav_lines ? "✓ " + f.mav_lines : "—"}</td>
       <td title="${f.track ? `пройденный путь ${Math.round(f.track.dist)} м` : "нет track.csv"}">${f.track ? Math.round(Math.hypot(f.track.x, f.track.y)) + " м" : "—"}</td>
@@ -39,16 +135,17 @@ async function loadFlight() {
       (rows.join("") || '<tr><td colspan="7" class="muted">полётов пока нет</td></tr>');
   }
   const loc = await (await fetch("/api/flight/local")).json();
-  $("#fl-local").innerHTML = "<tr><th>полёт</th><th>скачан</th><th>размер</th><th></th></tr>" +
-    (loc.map((f) => `<tr><td><b>${f.name}</b></td><td>${f.time}</td><td>${f.size_mb} МБ</td><td>
+  $("#fl-local").innerHTML = "<tr><th>полёт</th><th>скачан</th><th>размер</th><th></th><th></th></tr>" +
+    (loc.map((f) => `<tr><td><b>${f.name}</b></td><td>${f.time}</td><td>${f.size_mb} МБ</td>
+      <td><button class="danger" data-fl-local-delete="${f.name}">Удалить с ПК</button></td><td>
       <button data-fl-plot="${f.name}">Графики</button>
       ${f.compare ? `<button class="primary" data-fl-cmp-open="${f.name}" title="траектории vo и GPS контроллера, путь, расхождение — откроется в новой вкладке">Сравнение с GPS</button>` : ""}
-      ${f.mav ? `<button data-fl-cmp="${f.name}" title="построить сравнение с GPS по логу контроллера (.bin)">${f.compare ? "Пересчитать с GPS" : "Сравнить с GPS"}</button>` : ""}
+      ${f.board_gps || f.mav ? `<button data-fl-cmp="${f.name}" data-board-gps="${!!f.board_gps}" title="${f.board_gps ? "GPS из gps_track.csv этого полёта" : "GPS из внешнего лога контроллера (.bin)"}">${f.compare ? "Пересчитать с GPS" : "Сравнить с GPS"}</button>` : ""}
       ${f.debug ? `<button class="primary" data-fl-play="${f.name}/video_debug.mp4">▶ Отладочное видео</button>` : ""}
       ${f.mp4 ? `<button data-fl-play="${f.name}/video.mp4">▶ Видео</button>` : ""}
-      ${f.points ? `<button data-fl-render="${f.name}" title="собрать video_debug.mp4 заново (из video.h264 и points.bin)">${f.debug ? "Пересобрать" : "Собрать отладочное"}</button>` : ""}
+      ${f.points ? `<button data-fl-render="${f.name}" title="собрать video_debug.mp4 заново (из видео камеры и points.bin)">${f.debug ? "Пересобрать" : "Собрать отладочное"}</button>` : ""}
       ${f.mp4 ? `<button data-fl-stand="${f.mp4}">На стенде</button>` : ""}</td></tr>`).join("") ||
-     '<tr><td colspan="4" class="muted">ещё ничего не скачано</td></tr>');
+     '<tr><td colspan="5" class="muted">ещё ничего не скачано</td></tr>');
   $$("[data-fl-plot]").forEach((b) => b.addEventListener("click", () => flPlot(b.dataset.flPlot)));
   $$("[data-fl-get]").forEach((b) => b.addEventListener("click", async () => {
     await post("/api/flight/get", { name: b.dataset.flGet });
@@ -58,9 +155,10 @@ async function loadFlight() {
   $$("[data-fl-render]").forEach((b) => b.addEventListener("click", () => post("/api/flight/render", { name: b.dataset.flRender })));
   $$("[data-fl-cmp-open]").forEach((b) => b.addEventListener("click", () =>
     window.open(`/flightfile/${encodeURIComponent(b.dataset.flCmpOpen)}/track_compare.html`, "_blank")));
-  $$("[data-fl-cmp]").forEach((b) => b.addEventListener("click", () => flCompare(b.dataset.flCmp)));
+  $$("[data-fl-cmp]").forEach((b) => b.addEventListener("click", () => flCompare(b.dataset.flCmp, b.dataset.boardGps === "true")));
   $$("[data-fl-del]").forEach((b) => b.addEventListener("click", () => flDelete({ name: b.dataset.flDel },
     `Удалить полёт ${b.dataset.flDel} с платы? Видео и журналы пропадут (скачанная на ПК копия останется).`)));
+  $$("[data-fl-local-delete]").forEach(b => b.addEventListener("click", () => flDeleteLocal(b)));
   $$("[data-fl-stand]").forEach((b) => b.addEventListener("click", async () => {
     const d2 = await post("/api/stand/run", { source: b.dataset.flStand, where: "pc", gui: true });
     if (d2.ok) toast("прогон записи полёта на ПК-стенде — окна OpenCV, итог на вкладке «Стенд»");
@@ -68,20 +166,24 @@ async function loadFlight() {
 }
 
 /**
- * Построить сравнение трекера vo с GPS: выбрать лог контроллера (.bin) из папки логов и запустить track_compare.
+ * Построить сравнение с GPS записи или выбрать внешний лог для старого полёта.
+ * @param boardGps есть ли пригодные GPS-точки в записи
  * @param name имя скачанного полёта
  */
-async function flCompare(name) {
-  const d = await (await fetch("/api/fclogs")).json();
-  if (!d.logs.length) { toast("нет логов контроллера (.bin) в папке " + d.dir); return; }
-  let log = d.logs[0].name;                       // самый новый
-  if (d.logs.length > 1) {
-    const list = d.logs.map((l, i) => `${i + 1}) ${l.name}  (${l.size_mb} МБ, ${l.time})`).join("\n");
-    const ans = prompt(`Лог контроллера для полёта ${name} (папка ${d.dir}).\nНомер:\n${list}`, "1");
-    if (ans === null) return;
-    const i = parseInt(ans, 10) - 1;
-    if (!(i >= 0 && i < d.logs.length)) { toast("нет такого номера"); return; }
-    log = d.logs[i].name;
+async function flCompare(name, boardGps) {
+  let log = "";
+  if (!boardGps) {
+    const d = await (await fetch("/api/fclogs")).json();
+    if (!d.logs.length) { toast("нет логов контроллера (.bin) в папке " + d.dir); return; }
+    log = d.logs[0].name;                       // самый новый
+    if (d.logs.length > 1) {
+      const list = d.logs.map((l, i) => `${i + 1}) ${l.name}  (${l.size_mb} МБ, ${l.time})`).join("\n");
+      const ans = prompt(`Лог контроллера для полёта ${name} (папка ${d.dir}).\nНомер:\n${list}`, "1");
+      if (ans === null) return;
+      const i = parseInt(ans, 10) - 1;
+      if (!(i >= 0 && i < d.logs.length)) { toast("нет такого номера"); return; }
+      log = d.logs[i].name;
+    }
   }
   const r = await post("/api/flight/compare", { name, log });
   if (!r.ok) return;
@@ -90,7 +192,10 @@ async function flCompare(name) {
     const j = await (await fetch("/api/job")).json();
     if (!j.running || Date.now() - t0 > 600000) {
       clearInterval(timer);
-      toast(j.code === 0 ? "сравнение с GPS готово — кнопка «Сравнение с GPS»" : "сравнение не построено — см. лог на вкладке «Плата»");
+      if (j.name === "Сравнение с GPS " + name && !j.running) {
+        const reason = (j.lines || []).filter(line => line && !line.startsWith("$ ") && !line.startsWith("—")).pop();
+        toast(j.code === 0 ? "Сравнение с GPS готово" : (reason || "Ошибка сравнения — см. лог на вкладке «Плата»"), j.code !== 0);
+      }
       loadFlight();
     }
   }, 3000);
@@ -106,6 +211,37 @@ async function flDelete(body, question) {
   toast("удаляю…");
   await post("/api/flight/delete", body);     // post сам покажет ответ («N deleted, free … MB»)
   loadFlight();
+}
+
+/**
+ * @brief Удалить выбранную локальную копию и закрыть связанные с ней результаты.
+ * @param button Кнопка в строке скачанного полёта.
+ */
+async function flDeleteLocal(button) {
+  const name = button.dataset.flLocalDelete;
+  if (!confirm(`Удалить с ПК папку ${name} вместе с видео, логами и отчётами? Копия на плате сохранится, если она там есть.`)) return;
+  button.disabled = true;
+  try {
+    const result = await post("/api/flight/local/delete", {name});
+    if (!result.ok) return;
+    if ($("#fl-video").getAttribute("src")?.startsWith(`/flightfile/${name}/`)) $("#fl-player-close").click();
+    if (flCur === name) {
+      flCur = "";
+      flCharts.forEach(chart => chart.destroy());
+      flCharts = [];
+      flTrackChart?.destroy();
+      flTrackChart = null;
+      flDrawTrack({x: [], y: []});
+      flDrawPath({x: [], y: [], mode: []});
+      $("#fl-comparison").hidden = true;
+      $("#fl-comparison-frame").removeAttribute("src");
+      for (const id of ["fl-sum", "fl-tk-src", "fl-tk-sum", "fl-log"]) $("#" + id).replaceChildren();
+      $("#fl-sel").textContent = "— выберите в таблице «Графики»";
+    }
+    button.closest("tr").remove();
+    await loadFlight();
+  } catch (e) { toast(e.message, true); }
+  finally { button.disabled = false; }
 }
 
 /**
@@ -193,6 +329,7 @@ function flDrawTrack(T) {
 async function flTrack(name) {
   const T = await (await fetch("/api/flight/track?name=" + encodeURIComponent(name))).json()
     .catch(() => ({ ok: false, msg: "ошибка сервера" }));
+  if (flCur !== name) return;
   if (flTrackChart) { flTrackChart.destroy(); flTrackChart = null; }
   if (!T.ok) {
     $("#fl-tk-src").textContent = "— " + T.msg;
@@ -204,7 +341,7 @@ async function flTrack(name) {
   $("#fl-tk-src").textContent = `— ${T.source}; угол обзора ${P.hfov_deg ?? "?"}°, высота: контроллер ${S.mav_pct} % точек`;
   tiles2("#fl-tk-sum", [[`${S.end_r} м`, `от старта в конце (X ${S.end_x >= 0 ? "+" : ""}${S.end_x}, Y ${S.end_y >= 0 ? "+" : ""}${S.end_y})`],
     [`${S.dist} м`, "пройденный путь"], [`${S.far_r} м`, `дальше всего от старта (на ${flDur(S.far_t)})`],
-    [`${S.h_max} м`, "наибольшая высота H"], [`${S.lost_pct} %`, "точек в LOST (путь стоит)"]]);
+    [S.h_max == null ? "—" : `${S.h_max} м`, "наибольшая высота H"], [`${S.lost_pct} %`, "точек в LOST (путь стоит)"]]);
   flDrawTrack(T);
   const grid = css("--line"), xy = (ys) => T.t.map((t, i) => ({ x: t, y: ys[i] }));
   const lin = (label, ys, color, axis) => ({ label, data: xy(ys), borderColor: color, backgroundColor: color,
@@ -242,6 +379,7 @@ async function flPlot(name) {
   flComparison(name);
   $("#fl-sel").textContent = "— " + name + " · загружаю…";
   const D = await (await fetch("/api/flight/data?name=" + encodeURIComponent(name))).json();
+  if (flCur !== name) return;
   if (!D.ok) { $("#fl-sel").textContent = "— " + D.msg; return; }
   $("#fl-sel").textContent = `— ${name} · ${D.n} точек графика (каждый 5-й кадр)`;
   const cnt = (m) => D.mode.filter((x) => x === m).length;
@@ -273,6 +411,7 @@ async function flPlot(name) {
     lin("высота, м", D.alt_rel_m, "#6250d6", "y2")] }, options: opts("градусы", "метры") }));
 
   const L = await (await fetch("/api/flight/log?name=" + encodeURIComponent(name))).json();
+  if (flCur !== name) return;
   $("#fl-log").textContent = L.ok ? L.text : "(журнал доступен, пока плата видна: " + (L.msg || L.text || "") + ")";
 }
 

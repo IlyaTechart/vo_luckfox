@@ -1,0 +1,17 @@
+{
+    "configurations": [
+        {
+            "name": "Luckfox (arm uClibc)",
+            "compilerPath": "${workspaceFolder}/../luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf-g++",
+            "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+            "includePath": [
+                "${workspaceFolder}/src/**",
+                "${workspaceFolder}/third_party/opencv-mobile-4.13.0-luckfox-pico/include/opencv4"
+            ],
+            "cStandard": "c11",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "linux-gcc-arm"
+        }
+    ],
+    "version": 4
+}

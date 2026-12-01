@@ -12,7 +12,7 @@ setInterval(pollStatus, 1500);
 setInterval(pollMav, 250);       // контроллер в реальном времени (только на вкладке «Плата»)
 setInterval(pollLog, 700);
 setInterval(pollStand, 1000);
-setInterval(pollSweep, 1500);
+setInterval(pollFlightSweep, 1500);
 
 // Вкладка из адреса (например, http://localhost:8080/#docs) — и адрес меняется при переключении вкладок.
 $$("#tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => history.replaceState(null, "", "#" + b.dataset.tab)));
@@ -22,8 +22,4 @@ if (location.hash) {
   if (tab === "flight" && sub) setTimeout(() => flPlot(sub), 300);     // «#flight/001_1110_1609» — графики полёта
   const b = document.querySelector(`#tabs button[data-tab="${tab}"]`);
   if (b) b.click();
-  if (tab === "sweep" && sub) {        // «#sweep/charts» — сразу подстраница «Графики» (setup, charts, classic)
-    const pg = document.querySelector(`#sw-pages [data-page="ex-${sub}"]`);
-    if (pg) pg.click();
-  }
 }

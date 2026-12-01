@@ -37,6 +37,12 @@ $$("button[data-action]").forEach((b) =>
     await post("/api/action/" + b.dataset.action);
   }));
 
+$("#video-native").addEventListener("click", event => {
+  const native = $("#board-preview").classList.toggle("native-size");
+  event.currentTarget.setAttribute("aria-pressed", String(native));
+  event.currentTarget.textContent = native ? "Вписать в окно" : "Масштаб 1:1";
+});
+
 $("#btn-stream").addEventListener("click", async () => {
   const rec = $("#rec").checked
     ? ($("#rec-name").value.trim() || "debug_" + new Date().toISOString().replace(/[-:T]/g, "").slice(0, 15).replace(/(\d{8})(\d{6})/, "$1_$2"))
@@ -51,8 +57,8 @@ $("#btn-run").addEventListener("click", async () => {
   await post("/api/action/run", { keys: $("#keys").value });
 });
 $("#btn-stop").addEventListener("click", async () => {
-  await post("/api/action/stop_board");
-  setVideo(false);
+  const result = await post("/api/action/stop_board");
+  if (result.ok) setVideo(false);
 });
 
 // ---------------- Полётный контроллер в реальном времени ----------------

@@ -47,7 +47,7 @@ def main():
         writer.writerow(['t','roll','yaw','pitch','alt','ax','ay','az','gx','gy','gz','frame'])
         writer.writerows(meta)
     config = [args.mode,args.height,args.phase_width,.2,int(args.imu),int(args.imu),int(args.imu),
-              1,1,1,20.6,.3,0,.3,.03,320,.0001,1.5,int(args.imu),0,'phase','klt']
+              1,1,1,research.flight_hfov(directory),.3,0,.3,.03,320,.0001,1.5,int(args.imu),0,'phase','klt']
     command=[str(ROOT/'desktop/build/flight_research'),str(output),*map(str,config),'--raw-stdin']
     env=dict(os.environ,VO_CORE='1',VO_PHASE_MIN_PSR='0',VO_METRICS_ONLY='0' if args.debug else '1')
     started=time.monotonic()

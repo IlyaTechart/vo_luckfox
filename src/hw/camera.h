@@ -15,7 +15,7 @@
  *   while (...) {
  *       int idx = camera_wait();        // ждём кадр
  *       ... camera_fd(idx) или camera_ptr(idx) ...
- *       camera_put(idx);                // возвращаем буфер камере
+ *       if (camera_put(idx) < 0) break; // при ошибке закрываем захват
  *   }
  *   camera_close();
  *   RK_MPI_SYS_Exit();
@@ -24,6 +24,7 @@
 #ifndef CAMERA_H
 #define CAMERA_H
 
+#define CAMERA_SESSION_LOCK "/run/vo-session.lock" ///< Общая блокировка vo и захвата калибровочного кадра.
 #define CAM_W   1920    ///< ширина кадра с камеры, пикселей
 #define CAM_H   1080    ///< высота кадра с камеры, пикселей
 #define CAM_FPS 30      ///< кадров в секунду
@@ -34,13 +35,20 @@
  */
 int camera_open(void);
 
+/** @brief Проверить, что загрузчик драйверов выбрал указанный профиль CSI.
+ * @param[in] model Имя профиля imx290 или imx462.
+ * @return 1 при наличии привязанного драйвера выбранной камеры.
+ */
+int camera_profile_ready(const char *model);
+
 /**
  * @brief Дождаться следующего кадра.
  *
  * Пока буфер у программы, камера в него не пишет. Его нужно вернуть через camera_put().
- * @return номер буфера с кадром или -1 при ошибке / прерывании (Ctrl+C)
+ * @param[in] timeout_ms Максимальное ожидание в мс, -1 для неограниченного ожидания.
+ * @return Индекс кадра или -1. EAGAIN означает тайм-аут, EINTR — сигнал.
  */
-int camera_wait(void);
+int camera_wait(int timeout_ms = -1);
 
 /**
  * @brief Указатель на кадр UYVY для чтения процессором (перед этим обновляется кэш).
@@ -67,9 +75,10 @@ double camera_time(int index);
 
 /**
  * @brief Вернуть буфер камере, чтобы она записала в него новый кадр.
- * @param index номер буфера из camera_get()
+ * @param[in] index Индекс выделенного буфера при запуске или индекс из camera_wait().
+ * @return 0 при постановке в очередь, -1 при ошибке. Владелец завершает захват через camera_close().
  */
-void camera_put(int index);
+int camera_put(int index);
 
 /**
  * @brief Включить на камере чёрно-белый («ночной») режим или вернуть цветной.

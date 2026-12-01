@@ -1,0 +1,172 @@
+/** @file metric_track.cpp
+ * @brief Выбор масштаба JC02-1 / относительная высота ФК для интервала движения.
+ */
+#include "metric_track.h"
+#include <algorithm>
+
+double metric_fc_height(double capture, double received, bool aligned, double relative, double offset)
+{
+    if (!(received > 0) || !std::isfinite(relative + offset)) return NAN;
+    // При TIMESYNC fc_frame уже ограничил возраст исходной опоры до 0,5 с.
+    if (!aligned && !(capture >= received && capture - received <= 0.5)) return NAN;
+    return std::max(0.1, relative + offset);
+}
+
+double metric_beam_down(double roll, double pitch)
+{
+    const double down = std::cos(roll) * std::cos(pitch);
+    return down > 1e-6 ? down : NAN;
+}
+
+/** @brief Проецирует каждый ответ до проверки скачков и усреднения высоты.
+ * @param[in] laser Сырые ответы по времени приёма. @param[in] frame Углы для обновления истории.
+ * @return История вертикальных расстояний в мм, -1 при отсутствии опоры.
+ */
+M01History MetricTrack::project(const M01History &laser, const MetricFrame &frame)
+{
+    constexpr double max_age = 0.2; // Тот же предел удержания углов, что в fc_frame.
+    if (have_previous && previous.fc_epoch != frame.fc_epoch) tilts.clear();
+    if (std::isfinite(frame.tilt_t) && (tilts.empty() || frame.tilt_t > tilts.back().t))
+        tilts.push_back({frame.tilt_t, frame.down});
+    // Две дополнительные пары нужны сглаживателю дальности перед ожидающим шагом.
+    while (!tilts.empty() && frame.t - tilts.front().t > 4*M01_MAX_GAP_S + max_age)
+        tilts.pop_front();
+
+    M01History vertical = laser;
+    for (size_t i = 0; i < vertical.count; ++i) {
+        auto &sample = vertical.samples[i];
+        if (sample.mm <= 0) continue;
+        auto after = std::upper_bound(tilts.begin(), tilts.end(), sample.t,
+            [](double t, const Tilt &pose) { return t < pose.t; });
+        const int slant_mm = sample.mm;
+        sample.mm = -1;
+        if (after == tilts.begin()) continue;
+        const auto &before = *std::prev(after);
+        const double age = sample.t - before.t;
+        if (age > max_age) continue;
+        double down = before.down;
+        if (age > 0 && after != tilts.end() && after->t - before.t <= max_age)
+            down += (after->down - before.down) * age / (after->t - before.t);
+        if (down > 0 && down <= 1) sample.mm = (int)std::lround(slant_mm * down);
+    }
+    return vertical;
+}
+
+void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writer writer)
+{
+    if (have_previous && !(frame.t > previous.t)) {
+        finish(writer);
+        have_previous = false;
+    }
+    const char *skip = nullptr;
+    if (!frame.tracked) skip = "tracking_lost";
+    else if (!have_previous || !previous.tracked || frame.initialized) skip = "new_reference";
+    else if (!(focal > 0) || !std::isfinite(focal)) skip = "invalid_focal";
+    double fc = have_previous && previous.fc_epoch == frame.fc_epoch ? (previous.fc_m + frame.fc_m) * 0.5 : NAN;
+    pending.push_back({frame,previous.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip});
+    const auto vertical = project(laser, frame);
+    previous = frame;
+    have_previous = true;
+    resolve(laser,vertical,frame.t,false,writer);
+}
+
+void MetricTrack::finish(Writer writer)
+{
+    resolve(M01History{},M01History{},0,true,writer);
+    have_previous = false;
+    measured.clear();
+    tilts.clear();
+}
+
+/** @brief Завершает шаги ровно один раз. Для интерполяции необходим ответ до начала шага.
+ * @param[in] laser Сырые измерения. @param[in] vertical Проекция тех же измерений. @param[in] now Время последнего кадра.
+ * @param[in] closing Завершить без ожидания. @param[in] writer Получатель результата.
+ */
+void MetricTrack::resolve(const M01History &laser, const M01History &vertical, double now, bool closing, Writer writer)
+{
+    while (!pending.empty()) {
+        const Step &s = pending.front();
+        const M01Reading *left = nullptr, *right = nullptr;
+        for (size_t i = 0; i < laser.count; ++i) {
+            const auto &v = laser.samples[i];
+            if (v.t <= s.begin) left = &v;
+            if (v.t >= s.frame.t) { right = &v; break; }
+        }
+        const bool active = left && left->mm > 0 && s.frame.t - left->t <= M01_MAX_GAP_S;
+        if (!s.skip && active && !right && !closing && now-left->t <= M01_MAX_GAP_S &&
+            laser.samples[laser.count-1].mm > 0) break;
+
+        total.t = s.frame.t;
+        total.frame = s.frame.id;
+        total.mode = s.frame.mode;
+        total.fc_m = s.fc_m;
+        total.frame_fc_m = s.frame.fc_m;
+        total.recent_laser_m = s.recent_laser_m;
+        total.laser_m = s.skip ? NAN : m01_interval_scale(&laser,s.begin,s.frame.t);
+        total.laser_vertical_m = s.skip ? NAN : m01_interval_scale(&vertical,s.begin,s.frame.t);
+        total.h = NAN;
+        total.src = "missing";
+        total.reason = s.skip;
+        const auto *sample = right ? right : left;
+        total.laser_session = sample ? sample->session : 0;
+        total.laser_seq = sample ? sample->seq : 0;
+        if (!s.skip) {
+            if (std::isfinite(total.laser_vertical_m)) {
+                total.h = total.laser_vertical_m;
+                total.src = "jc02";
+                total.reason = "laser_confirmed";
+            } else {
+                total.reason = closing ? "end_of_stream" : right && left ? "laser_rejected" : "laser_unavailable";
+                if (std::isfinite(s.fc_m)) {
+                    total.h = s.fc_m;
+                    total.src = "fc_relative";
+                }
+            }
+            if (std::isfinite(total.h)) {
+                const double k = total.h / focal;
+                total.x += s.dx*k;
+                total.y += s.dy*k;
+                total.dist += std::hypot(s.dx,s.dy)*k;
+            }
+        }
+        if (predict_loss) update_prediction(s);
+        if (writer) writer(total);
+        pending.pop_front();
+    }
+}
+
+/** @brief Сохранить метрический OK-шаг или продолжить трек по средней скорости.
+ * @param[in] step Завершённый интервал в порядке экспозиций. На первой паре после
+ * потери старое пиксельное смещение может охватывать уже спрогнозированный участок. */
+void MetricTrack::update_prediction(const Step &step)
+{
+    const double dt = step.frame.t - step.begin;
+    if (step.frame.initialized || !(dt > 0 && dt <= 0.2)) {
+        measured.clear();
+        return;
+    }
+    if (!step.skip && step.frame.mode == TM_OK && std::isfinite(total.h)) {
+        const double scale = total.h / focal;
+        const double dx = step.dx * scale, dy = step.dy * scale;
+        if (measured.size() == 5) measured.pop_front();
+        measured.push_back({dx, dy, std::hypot(dx, dy), dt});
+        return;
+    }
+    const bool recovery = step.frame.mode == TM_OK && step.skip && step.frame.tracked;
+    if ((step.frame.mode == TM_LOST || recovery) && !measured.empty()) {
+        MeasuredStep sum{};
+        for (const auto &sample : measured) {
+            sum.dx += sample.dx;
+            sum.dy += sample.dy;
+            sum.distance += sample.distance;
+            sum.dt += sample.dt;
+        }
+        const double fraction = dt / sum.dt;
+        total.x += sum.dx * fraction;
+        total.y += sum.dy * fraction;
+        total.dist += sum.distance * fraction;
+        total.mode = TM_PRED;
+        total.reason = "mean_ok_speed";
+    }
+    if (step.frame.mode != TM_LOST) measured.clear();
+}

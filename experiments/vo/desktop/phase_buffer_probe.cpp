@@ -1,0 +1,187 @@
+/** @file phase_buffer_probe.cpp
+ * @brief ПК-эксперимент: соседняя пара против буфера пяти кадров, без изменения vo.
+ * Сборка: cmake --build desktop/build --target phase_buffer_probe.
+ * Запуск: phase_buffer_probe meta.csv result.csv < gray_960x540.raw; --self-test — известный сдвиг.
+ * GPS не читается. Углы и время — из meta.csv. Размер фазы 64, порог 0,2.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <deque>
+#include <string>
+#include <opencv2/opencv.hpp>
+#include "phase_masked.h"
+
+struct Sample {
+    double t=0,h=NAN,roll=0,pitch=0,yaw=0; ///< Время, высота и углы в радианах.
+    bool imu=false; ///< Доступны все три угла.
+};
+struct Entry {
+    MaskedPhaseState image; ///< Маленькое изображение и ориентация опорного.
+    Sample sample; ///< Метаданные опорного.
+    cv::Point2d pose[3]; ///< Положение каждого варианта в момент кадра, метры.
+    bool valid[3]={false,false,false}; ///< Положение обновлено измерением либо это начало.
+    int index=0; ///< Порядковый номер кадра.
+};
+struct Result {
+    cv::Point2d pose[3]; ///< Соседняя пара, восстановление, восстановление с проверкой.
+    const char *status[3]={"INIT","INIT","INIT"}; ///< Статус каждой оценки.
+    double response=0,long_response=0,error[2]={NAN,NAN}; ///< Отклики и невязки в малых пикселях.
+    double base_ms=0,extra_ms=0; ///< Базовое вычисление и дополнительная работа буфера.
+    int calls=0,age=0,reset=0; ///< Число сравнений, возраст выбранного опорного, сброс.
+};
+struct Experiment {
+    std::deque<Entry> history; ///< Не более четырёх прошлых кадров плюс текущий на время шага.
+    cv::Point2d pose[3]; ///< Текущие координаты трёх вариантов.
+    cv::Point2d last_step; ///< Последнее принятое перемещение текстуры в малых пикселях.
+    double last_dt=0,previous_t=-1,heading=0,yaw_offset=0; ///< Время и непрерывность курса.
+    int index=0; ///< Счётчик для периодической проверки.
+    bool previous_imu=false; ///< Доступность углов на предыдущем кадре.
+};
+
+/** @brief Время выполнения от отметки. @param tick отметка OpenCV @return миллисекунды. */
+static double elapsed(double tick) { return (cv::getTickCount()-tick)*1000/cv::getTickFrequency(); }
+
+/** @brief Перевести смещение текстуры в перемещение камеры в общих осях.
+ * @param r результат фазы @param h высота @param focal фокус малой копии @return метры. */
+static cv::Point2d ground_step(const MaskedPhaseResult &r,double h,double focal)
+{
+    double c=cos(r.reference_yaw),s=sin(r.reference_yaw);
+    return cv::Point2d(-c*r.delta.x+s*r.delta.y,-s*r.delta.x-c*r.delta.y)*(h/focal);
+}
+
+/** @brief Один шаг трёх заранее заданных вариантов.
+ * @param e состояние @param gray кадр @param a телеметрия @param focal фокус исходного кадра
+ * @return координаты, статусы, вычислительная стоимость. */
+static Result update(Experiment &e,const cv::Mat &gray,Sample a,double focal)
+{
+    Result out;int index=e.index++;
+    for(int k=0;k<3;k++) out.pose[k]=e.pose[k];
+    double begin=cv::getTickCount(),dt=a.t-e.previous_t;
+    if(!std::isfinite(a.h)||a.h<=0||!std::isfinite(a.t)) {
+        e.history.clear();e.previous_t=-1;e.last_dt=0;
+        for(auto &s:out.status) s="NO_HEIGHT";
+        out.reset=1;out.base_ms=elapsed(begin);return out;
+    }
+    bool reset=e.history.empty()||dt<=0||dt>.2||a.imu!=e.previous_imu;
+    if(reset) { e.history.clear();e.last_dt=0;out.reset=1; }
+    if(a.imu && reset) e.yaw_offset=e.heading-a.yaw;
+    a.yaw=a.imu?a.yaw+e.yaw_offset:e.heading;
+    e.heading=a.yaw;e.previous_t=a.t;e.previous_imu=a.imu;
+    // Уменьшаем один раз; все проверки используют сохранённые маленькие копии.
+    cv::Mat small;cv::resize(gray,small,cv::Size(64,cvRound(gray.rows*64./gray.cols)),0,0,cv::INTER_AREA);
+    double f=focal*64./gray.cols;
+    MaskedPhaseState current;
+    if(!e.history.empty()) current=e.history.back().image;
+    else masked_phase_init(current,64,.2,.5,.2,0);
+    // State.previous изменяется через copyTo: отделяем память от сохранённого опорного.
+    current.previous=current.previous.clone();
+    MaskedPhaseResult near;
+    masked_phase_update(current,small,f,a.imu,a.roll,a.pitch,a.yaw,near);
+    out.calls=near.ready?1:0;out.response=near.response;
+    cv::Point2d step=ground_step(near,a.h,f);
+    out.base_ms=elapsed(begin);
+    double extra_begin=cv::getTickCount();
+    int selected=-1;
+    if(near.ready && (!near.accepted || index%3==0)) {
+        // Самый давний пригодный опорный; не сравниваем все пять изображений.
+        for(size_t j=0;j+1<e.history.size();j++) {
+            const Entry &ref=e.history[j];double age=a.t-ref.sample.t;
+            double predicted=e.last_dt>0?cv::norm(e.last_step)*age/e.last_dt:0;
+            if(age<=.2 && age>0 && fabs(a.h-ref.sample.h)<=.1*ref.sample.h &&
+               predicted<=.25*small.rows && ref.valid[0]) {
+                selected=j;break;
+            }
+        }
+    }
+    MaskedPhaseResult far;
+    if(selected>=0) {
+        MaskedPhaseState reference=e.history[selected].image;
+        reference.previous=reference.previous.clone();
+        masked_phase_update(reference,small,f,a.imu,a.roll,a.pitch,a.yaw,far);
+        out.calls++;out.age=index-e.history[selected].index;out.long_response=far.response;
+    }
+    for(int k=0;k<3;k++) {
+        out.status[k]=near.ready?(near.accepted?"OK":"LOST"):"INIT";
+        cv::Point2d candidate=e.pose[k]+(near.accepted?step:cv::Point2d());
+        if(k>0 && selected>=0 && far.accepted && e.history[selected].valid[k]) {
+            // Координата от старого опорного, а не повторное сложение уже учтённого пути.
+            cv::Point2d target=e.history[selected].pose[k]+ground_step(far,a.h,f);
+            out.error[k-1]=cv::norm(target-candidate)*f/a.h;
+            if(!near.accepted) { candidate=target;out.status[k]="RECOVER"; }
+            else if(k==2 && out.error[k-1]>1.5+.2*cv::norm(far.delta)) {
+                candidate=e.pose[k];out.status[k]="CONFLICT";
+            }
+        }
+        e.pose[k]=candidate;out.pose[k]=candidate;
+    }
+    if(near.accepted && dt>0) {e.last_step=near.delta;e.last_dt=dt;}
+    Entry saved;saved.image=current;saved.sample=a;saved.index=index;
+    for(int k=0;k<3;k++) {
+        saved.pose[k]=e.pose[k];
+        saved.valid[k]=!strcmp(out.status[k],"INIT")||!strcmp(out.status[k],"OK")||!strcmp(out.status[k],"RECOVER");
+    }
+    e.history.push_back(saved);if(e.history.size()>4)e.history.pop_front();
+    out.extra_ms=elapsed(extra_begin);return out;
+}
+
+/** @brief Проверка восстановления через плохой кадр и сбросов на известном движении.
+ * @return 0 — проверки прошли. */
+static int self_test()
+{
+    cv::Mat texture(540,1400,CV_8U);cv::RNG rng(12345);rng.fill(texture,cv::RNG::UNIFORM,0,255);
+    cv::GaussianBlur(texture,texture,cv::Size(),3);
+    Experiment e;Result r;double f=960/(2*tan(20.6*CV_PI/360));
+    for(int i=0;i<16;i++) {
+        cv::Mat frame=texture(cv::Rect(i*15,0,960,540)).clone();
+        if(i==7) frame.setTo(127);
+        Sample s;s.t=i/30.;s.h=3;
+        r=update(e,frame,s,f);
+        if(i==8 && (strcmp(r.status[1],"RECOVER")||strcmp(r.status[2],"RECOVER"))) return 11;
+        if(r.calls>2||e.history.size()>4) return 12;
+    }
+    double truth=225*3/f;
+    printf("known shift: truth %.6f m baseline %.6f rescue %.6f checked %.6f\n",truth,r.pose[0].x,r.pose[1].x,r.pose[2].x);
+    if(fabs(r.pose[1].x-truth)>3*3/f||fabs(r.pose[2].x-truth)>3*3/f) return 13;
+    if(r.pose[1].x-r.pose[0].x<20*3/f) return 14;
+    cv::Point2d before=r.pose[1];Sample s;s.t=1;s.h=3;
+    r=update(e,texture(cv::Rect(225,0,960,540)),s,f);
+    if(strcmp(r.status[1],"INIT")||cv::norm(r.pose[1]-before)>1e-9) return 15;
+    s.t+=1./30;s.imu=true;r=update(e,texture(cv::Rect(225,0,960,540)),s,f);
+    if(strcmp(r.status[1],"INIT")) return 16;
+    s.h=NAN;s.t+=1./30;r=update(e,texture(cv::Rect(225,0,960,540)),s,f);
+    if(strcmp(r.status[1],"NO_HEIGHT")||!e.history.empty()) return 17;
+    puts("buffer self-test passed");return 0;
+}
+
+/** @brief Прочитать серый поток и метаданные; записать все варианты в один CSV.
+ * @param argc число аргументов @param argv meta.csv result.csv @return код завершения. */
+int main(int argc,char **argv)
+{
+    cv::setNumThreads(1);
+    if(argc==2 && !strcmp(argv[1],"--self-test"))return self_test();
+    if(argc!=3)return 1;
+    std::ifstream meta(argv[1]);FILE *out=fopen(argv[2],"w");if(!meta||!out)return 2;
+    fprintf(out,"index,t,height,base_x,base_y,base_status,rescue_x,rescue_y,rescue_status,checked_x,checked_y,checked_status,response,long_response,ref_age,rescue_error_px,checked_error_px,calls,base_ms,extra_ms\n");
+    std::string line;std::getline(meta,line);Experiment e;int index=0;
+    cv::Mat gray(540,960,CV_8U);double yaw=0,previous_yaw=NAN;
+    while(std::getline(meta,line)) {
+        std::stringstream fields(line);std::string field;std::vector<double> v;
+        while(std::getline(fields,field,','))v.push_back(field.empty()?NAN:atof(field.c_str()));
+        if(v.size()<5||fread(gray.data,1,gray.total(),stdin)!=gray.total())return 3;
+        Sample s;s.t=v[0];s.h=std::isfinite(v[4])&&v[4]+.3>0?v[4]+.3:NAN;
+        if(std::isfinite(v[2])) {
+            double a=v[2]*CV_PI/180;if(std::isfinite(previous_yaw))yaw+=std::remainder(a-previous_yaw,2*CV_PI);previous_yaw=a;
+        }
+        s.imu=std::isfinite(v[1])&&std::isfinite(v[2])&&std::isfinite(v[3]);
+        s.roll=s.imu?v[1]*CV_PI/180:0;s.pitch=s.imu?v[3]*CV_PI/180:0;s.yaw=yaw;
+        Result r=update(e,gray,s,960/(2*tan(20.6*CV_PI/360)));
+        fprintf(out,"%d,%.6f,%.5f",index++,s.t,s.h);
+        for(int k=0;k<3;k++)fprintf(out,",%.8f,%.8f,%s",std::isfinite(s.h)?r.pose[k].x:NAN,std::isfinite(s.h)?r.pose[k].y:NAN,r.status[k]);
+        fprintf(out,",%.6f,%.6f,%d,%.5f,%.5f,%d,%.6f,%.6f\n",r.response,r.long_response,r.age,r.error[0],r.error[1],r.calls,r.base_ms,r.extra_ms);
+    }
+    fclose(out);return index>0?0:4;
+}

@@ -1,0 +1,129 @@
+{
+    "version": "2.0.0",
+    "options": {
+        "env": { "BOARD_IP": "${config:luckfox.ip}" }
+    },
+    "tasks": [
+        {
+            "label": "0. Web UI (browser)",
+            "detail": "Web interface: board, debug video, vo.cfg — http://localhost:8080",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/webui.sh",
+            "isBackground": true,
+            "problemMatcher": []
+        },
+        {
+            "label": "1. Build",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/build.sh",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": {
+                "base": "$gcc",
+                "fileLocation": "absolute"
+            }
+        },
+        {
+            "label": "2. Deploy to board",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/deploy.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "3. Run on board",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/run.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "Build + Deploy + Run",
+            "dependsOrder": "sequence",
+            "dependsOn": ["1. Build", "2. Deploy to board", "3. Run on board"],
+            "problemMatcher": []
+        },
+        {
+            "label": "9. Send vo.cfg to board",
+            "detail": "Copy the settings file vo.cfg to /userdata/vo.cfg (vo reads it at start)",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/send_cfg.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "6. Stream video to PC",
+            "detail": "Run vo -s on the board, show the debug video in an ffplay window",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/stream.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "6. Stream video to PC + record",
+            "detail": "Same as 6, and also save the debug video to video/debug_<date>.mp4",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/stream.sh -r",
+            "problemMatcher": []
+        },
+        {
+            "label": "Build + Deploy + Stream",
+            "dependsOrder": "sequence",
+            "dependsOn": ["1. Build", "2. Deploy to board", "6. Stream video to PC"],
+            "problemMatcher": []
+        },
+        {
+            "label": "7. Record video (H.264 -> video/*.mp4)",
+            "detail": "Build, then record 1920x1080 from the board camera; Ctrl+C in the terminal stops",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/record.sh",
+            "dependsOn": ["1. Build"],
+            "problemMatcher": []
+        },
+        {
+            "label": "4. Debug: start gdbserver",
+            "detail": "Build + deploy + gdbserver on the board (used by F5)",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/gdbserver.sh",
+            "dependsOrder": "sequence",
+            "dependsOn": ["1. Build", "2. Deploy to board"],
+            "isBackground": true,
+            "problemMatcher": {
+                "owner": "gdbserver",
+                "pattern": { "regexp": "^__never_matches__$" },
+                "background": {
+                    "activeBegins": true,
+                    "beginsPattern": "Process .* created",
+                    "endsPattern": "Listening on port"
+                }
+            }
+        },
+        {
+            "label": "Debug: stop gdbserver",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/stop.sh",
+            "problemMatcher": [],
+            "presentation": { "reveal": "silent" }
+        },
+        {
+            "label": "5. Clean",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/clean.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "5. Clean (+ remove from board)",
+            "type": "shell",
+            "command": "${workspaceFolder}/scripts/clean.sh --board",
+            "problemMatcher": []
+        },
+        {
+            "label": "8. Desktop: build vo_desktop",
+            "type": "shell",
+            "command": "${workspaceFolder}/desktop/build.sh",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "8. Desktop: run (desktop/vo_desktop.cfg)",
+            "type": "shell",
+            "dependsOn": "8. Desktop: build vo_desktop",
+            "command": "${workspaceFolder}/desktop/build/vo_desktop",
+            "problemMatcher": []
+        }
+    ]
+}

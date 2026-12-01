@@ -4,8 +4,8 @@
 #
 #   1. ждёт до DELAY секунд работы Linux (камера и система просыпаются) — светодиод мигает ЧАСТО;
 #   2. создаёт папку /flights/NNN_ММДД_ЧЧММ и запускает /userdata/vo -rec ПАПКА:
-#      video.h264 (сырое видео 1920×1080), frames.csv (журнал по кадрам), vo.log (сообщения vo);
-#   3. пока идёт запись и video.h264 растёт — светодиод мигает РЕДКО (раз в секунду);
+#      video.h265 (сырое видео 1920×1080), frames.csv (журнал по кадрам), vo.log (сообщения vo);
+#   3. пока идёт запись и video.h265 растёт — светодиод мигает РЕДКО (раз в секунду);
 #      файл не растёт > 5 с или места < MIN_FREE_MB — светодиод ГОРИТ (ошибка), запись не прерывается;
 #   4. vo вышла сама (сбой) — через 2 с новый запуск в новую папку (не больше MAX_RESTARTS раз),
 #      потом светодиод горит постоянно.
@@ -21,6 +21,7 @@ MAX_RESTARTS=5          # сколько раз перезапускать уп�
 
 led_mode_manual() { echo none > $LED/trigger 2>/dev/null; }
 led() { echo "$1" > $LED/brightness 2>/dev/null; }
+session_busy() { pidof vo >/dev/null || ! flock -n /run/vo-session.lock true; }
 free_mb() { df -m / | awk 'NR==2 {print $4}'; }
 log() { echo "$(date '+%H:%M:%S') $*" >> $DIR/flight_run.log; }
 
@@ -28,7 +29,7 @@ log() { echo "$(date '+%H:%M:%S') $*" >> $DIR/flight_run.log; }
 exec 9>/run/vo-flight.lock
 flock -n 9 || exit 0
 mkdir -p $DIR
-rm -f /tmp/flight.stop
+[ -f /tmp/flight.stop ] && exit 0
 led_mode_manual
 log "start (record at boot uptime $DELAY s)"
 
@@ -43,6 +44,7 @@ done
 
 restarts=0
 while :; do
+    [ -f /tmp/flight.stop ] && { log "stopped"; led 0; exit 0; }
     if [ "$(free_mb)" -lt $MIN_FREE_MB ]; then
         log "no space: $(free_mb) MB free"
         led 1
@@ -50,38 +52,44 @@ while :; do
     fi
     # Камера занята другой vo (запуск из веб-интерфейса «Запустить с видео») — ждём, пока она закончит,
     # а не стартуем впустую: иначе каждая попытка — пустая папка полёта и в конце «too many restarts».
-    if pidof vo > /dev/null; then
+    if session_busy; then
         log "camera busy (another vo is running), waiting"
-        while pidof vo > /dev/null; do
+        while session_busy; do
             led 1; sleep 1; led 0; sleep 1               # медленное мигание 1 раз в 2 с — ждём камеру
             [ -f /tmp/flight.stop ] && { log "stopped while waiting for camera"; exit 0; }
         done
         log "camera free"
         sleep 2
     fi
+    [ -f /tmp/flight.stop ] && { led 0; exit 0; }
     # номер = наибольший существующий + 1 (не «число папок + 1»: после удаления старых номера бы повторились)
     last=$(ls -d $DIR/[0-9][0-9][0-9]_* 2>/dev/null | tail -1)
     n=$(basename "${last:-000_}" | cut -c1-3 | sed 's/^0*//')
     d=$DIR/$(printf %03d $((${n:-0} + 1)))_$(date +%m%d_%H%M)
-    mkdir -p "$d" || exit 1
+    mkdir "$d" || exit 1
     cp /userdata/vo.cfg "$d/vo.cfg" || exit 1
     {
         echo "schema=2"
         echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
         echo "launch_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
         echo "clock=V4L2_MONOTONIC_plus_MAVLink_TIMESYNC"
+        echo "video_codec=hevc"
         echo "video_mapping=video_index.csv"
-        sha256sum "$VO" "$d/vo.cfg"
+        sha256sum "$VO" /userdata/vo_phase /userdata/vo_klt /userdata/vo_ccorr /userdata/flight_controller /userdata/rangefinder "$d/vo.cfg"
     } > "$d/manifest.txt"
     log "vo -> $d"
     cd /userdata
-    $VO -rec $d > $d/vo.log 2>&1 &
+    "$VO" "$d/vo.cfg" -rec "$d" > "$d/vo.log" 2>&1 9>&- &
     pid=$!
 
     # 3. Пока vo жива: светодиод мигает раз в секунду, если видео растёт.
     last=0; still=0; on=0; disk_full=0
-    while kill -0 $pid 2>/dev/null; do
-        size=$(ls -l $d/video.h264 2>/dev/null | awk '{print $5}')
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ -f /tmp/flight.stop ]; then
+            kill -TERM "$pid" 2>/dev/null
+            break
+        fi
+        size=$(ls -l $d/video.h265 2>/dev/null | awk '{print $5}')
         size=${size:-0}
         if [ "$size" -gt "$last" ]; then still=0; else still=$((still + 1)); fi
         last=$size
@@ -100,6 +108,10 @@ while :; do
     done
     wait $pid
     rc=$?
+    {
+        echo "vo_exit_code=$rc"
+        echo "end_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
+    } >> "$d/manifest.txt"
     log "vo exited, code $rc"
     [ "$disk_full" -eq 1 ] && { led 1; exit 1; }
     [ -f /tmp/flight.stop ] && { log "stopped"; led 0; exit 0; }

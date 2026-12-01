@@ -1,0 +1,56 @@
+<!-- Подстраница «Переборы → Классические переборы (desktop/sweep.py)» (подключается в tabs/sweep.html) -->
+<div class="page" id="ex-classic">
+<div class="grid">
+  <div class="card">
+    <h2>Новый перебор <span class="muted small">(desktop/sweep.py, на ПК)</span></h2>
+    <label class="field">Что сравниваем
+      <select id="sw-mode">
+        <option value="auto">постоянные пороги против автоподстройки (4 варианта)</option>
+        <option value="grid">сетка fdw × feig (20 вариантов)</option>
+        <option value="oat">по одному коэффициенту от базы (18 вариантов)</option>
+      </select>
+    </label>
+    <label class="field">Полёт
+      <select id="sw-scenario">
+        <option value="plane">как маленький самолёт (развороты, крен 20°, болтанка, вибрация)</option>
+        <option value="simple">простой (без разворотов и крена)</option>
+      </select>
+    </label>
+    <div class="row3">
+      <label class="field">seed (через пробел)<input id="sw-seeds" value="1 2"></label>
+      <label class="field">скорость, px/с<input id="sw-speed" value="320"></label>
+      <label class="field">не дольше, с<input id="sw-maxdur" value="150"></label>
+      <label class="field">параллельно<input id="sw-j" value="14"></label>
+    </div>
+    <div class="row-between">
+      <span class="muted small">Снимки: <span id="sw-count"></span></span>
+      <span class="buttons" style="margin:0">
+        <button id="sw-all1080">все 1920×1080</button><button id="sw-none">ни одного</button>
+      </span>
+    </div>
+    <div id="sw-maps" class="maplist"></div>
+    <label class="field">Продолжить прерванный (тот же режим и снимки)
+      <select id="sw-resume"><option value="">— новый перебор —</option></select>
+    </label>
+    <div class="buttons">
+      <button class="primary" id="sw-run">▶ Запустить перебор</button>
+      <button class="danger" id="sw-stop">■ Остановить</button>
+    </div>
+    <div class="progress"><div id="sw-bar"></div></div>
+    <p class="muted small" id="sw-prog">—</p>
+  </div>
+  <div class="card">
+    <h2>Отчёты</h2>
+    <div id="sw-list" class="list"></div>
+  </div>
+</div>
+<div class="card">
+  <h2>Отчёт <span class="muted small" id="sw-rep-name"></span></h2>
+  <div id="sw-report" class="report"><p class="muted">Выберите отчёт справа вверху.</p></div>
+</div>
+<div class="card">
+  <h2>Лог перебора</h2>
+  <pre id="sw-log" class="log"></pre>
+</div>
+
+</div>

@@ -1,10 +1,27 @@
 """@file research_distance.py
 @brief Сравнение длины GPS/POS и VO на общих секундных интервалах, без подгонки масштаба.
 """
-import csv
 import math
 import numpy as np
-from flight_timing import measurement_time
+from flight_timing import measurement_time, log_rows
+
+
+def gps_samples(mav_path):
+    """@brief Позиции с 3D фиксацией на шкале времени камеры, (с, широта, долгота)."""
+    gps, fix, fix_t = [], 0, -math.inf
+    for row in log_rows(mav_path):
+        receive_t = float(row['t'])
+        t = measurement_time(row)
+        if row['msg'] == 'GPS':
+            fix, fix_t = int(row['fix'] or 0), receive_t
+        if row['msg'] == 'POS' and t is not None and fix >= 3 and 0 <= receive_t-fix_t < 2:
+            try:
+                lat, lon = float(row['lat']), float(row['lon'])
+            except (ValueError, TypeError):
+                continue
+            if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+                gps.append((t, lat, lon))
+    return gps
 
 
 def compare_distance(frames, mav_path):
@@ -15,20 +32,7 @@ def compare_distance(frames, mav_path):
     unavailable = {'available': False, 'reason': 'Нет общего участка с GPS и высотой VO'}
     if len(frames) < 2 or not mav_path.is_file():
         return unavailable
-    gps, fix, fix_t = [], 0, -math.inf
-    with mav_path.open() as stream:
-        for row in csv.DictReader(stream):
-            receive_t = float(row['t'])
-            t = measurement_time(row)
-            if row['msg'] == 'GPS':
-                fix, fix_t = int(row['fix'] or 0), receive_t
-            if row['msg'] == 'POS' and t is not None and fix >= 3 and 0 <= receive_t-fix_t < 2:
-                try:
-                    lat, lon = float(row['lat']), float(row['lon'])
-                except (ValueError, TypeError):
-                    continue
-                if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
-                    gps.append((t, lat, lon))
+    gps = gps_samples(mav_path)
     if len(gps) < 2:
         return unavailable
     g = np.array(gps)

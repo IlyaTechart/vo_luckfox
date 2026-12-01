@@ -13,7 +13,7 @@
       </div>
       <h2>Запуск</h2>
       <label class="field">Дополнительные ключи (поверх vo.cfg)
-        <input id="keys" placeholder="например: -fdw 640 -rve-mineig 30">
+        <input id="keys" placeholder="например: -phase-width 64 -phase-response 0.2">
       </label>
       <label class="check"><input type="checkbox" id="rec"> записать видео в video/
         <input id="rec-name" placeholder="имя (по умолчанию debug_дата_время)"></label>
@@ -22,13 +22,14 @@
         <button id="btn-run">Запустить без видео</button>
         <button class="danger" id="btn-stop">■ Остановить</button>
       </div>
-      <p class="muted small">На время просмотра автономная запись полёта останавливается; автозапуск после включения питания сохраняется. Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
+      <p class="muted small">После проверки оптики нажмите «Остановить», затем на вкладке «Полёт» нажмите «Автозапуск ВКЛ». Плата начнёт автономную запись и будет записывать при следующих включениях. Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
         плата там видна (быстрее), иначе Wi-Fi.</p>
     </div>
 
     <div class="card video-card">
       <h2>Видео с платы <span id="v-state" class="muted small"></span></h2>
-      <div class="video-box"><img id="video" alt=""><div id="video-empty">Видео не запущено</div></div>
+      <div class="video-box" id="board-preview"><img id="video" alt="Отладочная трансляция с камеры"><div id="video-empty">Видео не запущено</div></div>
+      <button id="video-native" aria-controls="board-preview" aria-pressed="false" disabled>Масштаб 1:1</button>
       <pre id="v-last" class="status-line"></pre>
     </div>
   </div>

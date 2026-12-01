@@ -1,0 +1,12 @@
+{
+    // IP of the Luckfox board (used by tasks and the debugger)
+    "luckfox.ip": "192.168.10.141",
+
+    // build through our tasks, not through the CMake Tools extension
+    "cmake.configureOnOpen": false,
+    "cmake.automaticReconfigure": false,
+
+    "files.associations": {
+        "*.cmake": "cmake"
+    }
+}

@@ -1,0 +1,24 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            // F5: build -> copy to the board -> gdbserver -> stop in main()
+            "name": "Debug on Luckfox",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/vo",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "stopAtEntry": true,
+            "MIMode": "gdb",
+            "miDebuggerPath": "${workspaceFolder}/../luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf-gdb",
+            "miDebuggerServerAddress": "${config:luckfox.ip}:2345",
+            "setupCommands": [
+                { "description": "Pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true },
+                { "description": "Board libraries", "text": "set sysroot ${workspaceFolder}/../luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/arm-rockchip830-linux-uclibcgnueabihf/sysroot" }
+            ],
+            "preLaunchTask": "4. Debug: start gdbserver",
+            "postDebugTask": "Debug: stop gdbserver"
+        }
+    ]
+}

@@ -1,0 +1,1 @@
+select='between(n,894,4103)+between(n,4137,16486)',extractplanes=y

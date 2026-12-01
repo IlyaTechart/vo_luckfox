@@ -1,0 +1,18 @@
+#!/bin/sh
+# /etc/init.d/S99vo_flight — при включении питания запускает запись полёта (/userdata/flight_run.sh),
+# но только если есть файл /userdata/flight.enable (включает/выключает scripts/flight.sh on|off).
+
+case "$1" in
+    start)
+        if [ -f /userdata/flight.enable ] && [ -x /userdata/flight_run.sh ]; then
+            exec /userdata/flight_control.sh start
+        fi
+        ;;
+    stop)
+        exec /userdata/flight_control.sh stop
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}"
+        ;;
+esac
+exit 0

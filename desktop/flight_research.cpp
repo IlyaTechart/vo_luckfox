@@ -18,6 +18,11 @@
 #include <vector>
 #include <opencv2/opencv.hpp>
 #include "tracker.h"
+#include "sensor_filter.h"
+#ifndef RESEARCH_BOARD
+#include "board_timing.h"
+#include <memory>
+#endif
 #include "feature_grid.h"
 #include "remote.h"
 #include "phase_masked.h"
@@ -28,6 +33,22 @@
 #include "rk_mpi_sys.h"
 #endif
 
+#ifdef RESEARCH_BOARD
+/** @brief Владеет ячейками RVE одного прогона, включая досрочный выход из run_frames. */
+struct ResearchRve {
+    RveLk *full = nullptr;   ///< Кадры для точного поиска.
+    RveLk *small = nullptr;  ///< Уменьшенные кадры для грубой оценки.
+
+    /** @brief Дождаться последнего читателя кадров до освобождения ячеек. */
+    ~ResearchRve() {
+        tracker_stop_fill();
+        rve_lk_close(small);
+        rve_lk_close(full);
+    }
+};
+#endif
+
+static constexpr int INPUT_SWEEP_BLOCK = 4;  ///< Общий блок декодированных кадров для процессов ПК.
 static const int RESEARCH_PORT = 9001;  ///< Отдельный порт исследования; 9000 занят протоколом синтетики.
 
 /** @brief Передать блок с длиной uint32. @param fd сокет @param data данные @param size байт @return 0 / -1. */
@@ -226,15 +247,17 @@ static int emit_result(const std::string &dir,int fd,int metrics_only,int local_
 }
 
 /** @brief Обработать фрагмент; результат по каждой паре кадров и изображения с точками.
- * @param argc число аргументов @param argv параметры запуска @return 0 при успехе */
-static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, int local_video = 0)
+ * @param argc число аргументов @param argv параметры запуска @param fd сокет платы или -1
+ * @param metrics_only вывод только чисел @param local_video источник пикселей
+ * @param width ширина входного кадра @param height высота кадра @return 0 при успехе */
+static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, int local_video = 0, int width = 960, int height = 540)
 {
     if (argc != 24) { fprintf(stderr, "flight_research: expected 23 arguments\n"); return 1; }
     cv::setNumThreads(1);
     std::string dir = argv[1], mode = argv[2];
     double threshold = atof(argv[3]), min_response = atof(argv[5]);
     int pw = atoi(argv[4]);
-    int core=getenv("VO_CORE") && atoi(getenv("VO_CORE"))==1;
+    const bool core = local_video == INPUT_SWEEP_BLOCK || (getenv("VO_CORE") && atoi(getenv("VO_CORE"))==1);
     if (getenv("VO_METRICS_ONLY")) metrics_only=atoi(getenv("VO_METRICS_ONLY"))!=0;
     int use_masked = getenv("VO_PHASE_MASKED") && atoi(getenv("VO_PHASE_MASKED"))==1;
     double masked_overlap = getenv("VO_PHASE_MIN_OVERLAP") ? atof(getenv("VO_PHASE_MIN_OVERLAP")) : 0.5;
@@ -242,6 +265,8 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     double masked_psr = getenv("VO_PHASE_MIN_PSR") ? atof(getenv("VO_PHASE_MIN_PSR")) : (pw>=128 ? 60 : 40);
     MaskedPhaseState masked;
     masked_phase_init(masked,pw,min_response,masked_overlap,masked_crop,masked_psr);
+    masked.imu_axes = ImuAxes::BodyFRD;
+    tracker_params()->imu_axes = ImuAxes::BodyFRD;
     int use_r = atoi(argv[6]), use_p = atoi(argv[7]), use_y = atoi(argv[8]);
     double sr = atof(argv[9]), sp = atof(argv[10]), sy = atof(argv[11]);
     double hfov = atof(argv[12]), h0 = atof(argv[13]);
@@ -253,7 +278,11 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     tracker_params()->heading_imu = atoi(argv[20]);
     tracker_params()->fill_async = 0;
     tracker_params()->auto_tune = atoi(argv[21]);
+    const char *tilt_ms = getenv("VO_TILT_FILTER_MS");
+    if (tilt_ms && tracker_option("tilt-filter-ms", tilt_ms) != 1) return 1;
     if (core) {
+        const char *auto_response = getenv("VO_PHASE_RESPONSE_AUTO");
+        if (auto_response && tracker_option("phase-response-auto", auto_response) != 1) return 1;
         if (stop) { fprintf(stderr,"VO core: stillness gate is available only in comparison mode\n"); return 1; }
         TrackerParams *tp=tracker_params();
         tp->algorithm=mode=="phase"?VO_PHASE:mode=="height"?VO_HEIGHT:VO_KLT;
@@ -267,16 +296,31 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     FILE *out = fd>=0 ? tmpfile() : fopen((dir + "/result.csv").c_str(), "w");
     if ((fd<0 && !meta) || !out) return 2;
     const char *header = "index,t,height,algorithm,status,dx,dy,klt_dx,klt_dy,phase_dx,phase_dy,response,inliers,ms,x_px,y_px,x_m,y_m,imu,stationary,klt_ms,phase_ms,klt_status,masked_dx,masked_dy,masked_response,masked_overlap,masked_crop,masked_psr,masked_ms,masked_ref_yaw,masked_status,raw_camera_dx,raw_camera_dy,min_response,min_overlap,min_crop,min_psr\n";
+#ifndef RESEARCH_BOARD
+    const bool sweep = local_video == INPUT_SWEEP_BLOCK;
+    // В пакетном режиме stdin/stdout передают только размер блока и подтверждение.
+    const auto close_block = [](FILE *file) { fclose(file); };
+    std::unique_ptr<FILE, decltype(close_block)> block(
+        sweep ? fopen((dir+"/../frames.gray").c_str(),"rb") : nullptr, close_block);
+    if (sweep && (!block || setvbuf(block.get(), nullptr, _IONBF, 0))) return 2;
+    int left_in_block=0;
+    BoardTiming budget;
+    if (sweep) header = "t,status,x_m,y_m,pc_ms,board_ms,lat_ms,phase_response,phase_min_response\n";
+#endif
     if (fd>=0) send_block(fd,header,strlen(header)); else fputs(header,out);
     std::string line;
     std::getline(meta, line);
     cv::Mat prev, window;
     double last_x = 0, last_y = 0, x = 0, y = 0, xm = 0, ym = 0;
+    TiltFilter comparison_tilt; ///< Углы для экспериментальных фазовых методов вне общего трекера.
+    double acceleration_error = 0, acceleration_time = NAN; ///< Отклонение модуля от g, м/с², и время, с.
     double prev_yaw = NAN, yaw = 0;
     int prev_imu = -1;  ///< Смена доступности углов требует новой пары кадров фазы.
     int height_low = -1;  ///< -1 — высоты ещё не было, 0 — верхний диапазон, 1 — нижний.
     int n = 0;
-    RveLk *lk = NULL, *lk_small = NULL;
+#ifdef RESEARCH_BOARD
+    ResearchRve rve;
+#endif
     double replay_wall=0, replay_time=0; ///< Начало воспроизведения по записанным часам платы.
     while (fd>=0 ? (recv_block(fd,line,4096)==0 && !line.empty()) : (bool)std::getline(meta, line)) {
         auto v = numbers(line);
@@ -291,8 +335,18 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             if (local_video==1) {
                 if (fread(gray.data,1,gray.total(),stdin)!=gray.total()) return 18;
             } else if (remote_recv(fd,gray.data,gray.total())) return 18;
+#ifndef RESEARCH_BOARD
+        } else if (sweep) {
+            if (!left_in_block) {
+                left_in_block=getchar();
+                if (left_in_block<=0 || fseek(block.get(),0,SEEK_SET)) return 18;
+            }
+            gray.create(height,width,CV_8UC1);
+            if (fread(gray.data,1,gray.total(),block.get())!=gray.total()) return 18;
+            if (!--left_in_block) { putchar(1); fflush(stdout); }
+#endif
         } else if (local_video==3) {
-            gray.create(540,960,CV_8UC1);
+            gray.create(height,width,CV_8UC1);
             if (fread(gray.data,1,gray.total(),stdin)!=gray.total()) return 18;
         } else gray = cv::imread(dir + file, cv::IMREAD_GRAYSCALE);
         if (gray.empty()) { fclose(out); return 4; }
@@ -315,20 +369,26 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             imu = {1, use_r ? sr*v[1]*CV_PI/180 : 0, use_p ? sp*v[3]*CV_PI/180 : 0, use_y ? yaw : 0};
         int slot = -1;
 #ifdef RESEARCH_BOARD
-        if (!lk) {
+        if (!rve.full) {
             rve_lk_set_min_eig(40);
-            lk = rve_lk_open(gray.cols,gray.rows);
-            lk_small = rve_lk_open(gray.cols/6,gray.rows/6);
-            if (!lk || !lk_small) return 19;
-            tracker_use_rve(lk,lk_small);
+            rve.full = rve_lk_open(gray.cols,gray.rows);
+            rve.small = rve_lk_open(gray.cols/6,gray.rows/6);
+            if (!rve.full || !rve.small) return 19;
+            tracker_use_rve(rve.full,rve.small);
         }
         slot = tracker_next_slot();
-        gray.copyTo(rve_lk_slot_mat(lk,slot));
-        rve_lk_slot_written(lk,slot);
-        gray = rve_lk_slot_mat(lk,slot);
+        gray.copyTo(rve_lk_slot_mat(rve.full,slot));
+        rve_lk_slot_written(rve.full,slot);
+        gray = rve_lk_slot_mat(rve.full,slot);
 #endif
         if (core) {
             double h=std::isfinite(v[4]) && v[4]+h0>0 ? v[4]+h0 : NAN;
+#ifndef RESEARCH_BOARD
+            if (sweep && !budget.accepts(v[0]*1000, 4)) {
+                fprintf(out,"%.9f,DROP,%.6f,%.6f,0,0,0,,\n",v[0],xm,ym);
+                continue;
+            }
+#endif
             tracker_update(gray,slot,v[0],imu.valid?&imu:NULL,h);
             const TrackerState *s=tracker_state();
             double dx=s->X-last_x, dy=s->Y-last_y;
@@ -338,6 +398,15 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             const char *status=s->no_height?"NO_HEIGHT":s->initialized?"INIT":
                                s->mode==TM_OK?"OK":s->mode==TM_PRED?"PRED":"LOST";
             double ms=(cv::getTickCount()-begin)*1000/cv::getTickFrequency();
+#ifndef RESEARCH_BOARD
+            if (sweep) {
+                const double cost = board_tracker_ms(budget.processed,phase,imu.valid,width,height,pw);
+                const double latency = budget.finish(v[0]*1000,cost+4.0);
+                fprintf(out,"%.9f,%s,%.6f,%.6f,%.4f,%.4f,%.4f,%.6f,%.6f\n",v[0],status,xm,ym,ms,cost,latency,
+                        std::isfinite(s->phase_min_response)?s->phase.response:NAN,s->phase_min_response);
+                continue;
+            }
+#endif
             const PhaseInfo &q=s->phase;
             // Не вычислявшийся метод обозначаем NaN / OFF, а не ложным нулевым сдвигом.
             char row[2048];
@@ -353,6 +422,7 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             continue;
         }
         tracker_update(gray, slot, v[0], imu.valid ? &imu : NULL);
+        imu = comparison_tilt.update(imu, v[0], tracker_params()->tilt_filter_ms);
         double phase_begin = cv::getTickCount();
         double klt_ms = (phase_begin-begin)*1000/cv::getTickFrequency();
         const TrackerState *s = tracker_state();
@@ -361,11 +431,10 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
         // Фаза сравнивает соседние кадры. Выравнивание по углам даёт ту же геометрию лучей, что и IMU трекера.
         cv::Mat aligned = gray;
         if (imu.valid) {
-            double cr=cos(imu.roll), rr=sin(imu.roll), cp=cos(imu.pitch), pp=sin(imu.pitch);
             double cy=cos(imu.yaw), yy=sin(imu.yaw);
             cv::Matx33d K(f,0,gray.cols/2.0, 0,f,gray.rows/2.0, 0,0,1);
             cv::Matx33d R = cv::Matx33d(cy,-yy,0,yy,cy,0,0,0,1) *
-                cv::Matx33d(cp,0,pp,0,1,0,-pp,0,cp) * cv::Matx33d(1,0,0,0,cr,-rr,0,rr,cr);
+                camera_tilt(imu.roll,imu.pitch,ImuAxes::BodyFRD);
             aligned.release();
             cv::warpPerspective(gray, aligned, cv::Mat(K*R*K.inv()), gray.size());
         }
@@ -417,7 +486,14 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             double acc = sqrt(v[5]*v[5]+v[6]*v[6]+v[7]*v[7]);
             double gyr = sqrt(v[8]*v[8]+v[9]*v[9]+v[10]*v[10]);
             // Спокойная IMU бывает и при равномерном полёте: без проверки картинки остановку не объявляем.
-            stationary = fabs(acc-9.80665)<acc_tol && gyr<gyro_tol && selected_response>=min_response && cv::norm(selected_delta)<0.5;
+            const double deviation = fabs(acc-9.80665);
+            const double weight = imu_previous_weight(v[0]-acceleration_time, 20);
+            acceleration_error = deviation + weight*(acceleration_error-deviation);
+            acceleration_time = v[0];
+            stationary = deviation<acc_tol && acceleration_error<acc_tol && gyr<gyro_tol &&
+                         selected_response>=min_response && cv::norm(selected_delta)<0.5;
+        } else {
+            acceleration_time = NAN;
         }
         if (n == 1 || std::string(status)=="LOST" || std::string(status)=="NO_HEIGHT" || stationary) dx=dy=0;
         if (stationary) status = "STILL";
@@ -436,10 +512,6 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
         if (code) { fclose(out); return code; }
     }
     fclose(out);
-#ifdef RESEARCH_BOARD
-    rve_lk_close(lk_small);
-    rve_lk_close(lk);
-#endif
     return n >= 2 ? 0 : 6;
 }
 
@@ -447,6 +519,13 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
  * @param argc число аргументов @param argv параметры @return код завершения. */
 int main(int argc, char **argv)
 {
+#ifndef RESEARCH_BOARD
+    if (argc==27 && !strcmp(argv[24],"--sweep-block")) {
+        int width=atoi(argv[25]), height=atoi(argv[26]);
+        if (width<=0 || height<=0 || width>4096 || height>4096) return 1;
+        return run_frames(24,argv,-1,1,INPUT_SWEEP_BLOCK,width,height);
+    }
+#endif
     if (argc==25 && !strcmp(argv[24],"--raw-stdin"))
         return run_frames(24,argv,-1,0,3);
     if (argc==26 && !strcmp(argv[24],"--board-stream"))

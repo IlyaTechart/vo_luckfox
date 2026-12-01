@@ -1,0 +1,59 @@
+<!doctype html>
+<!-- Каркас страницы: шапка, вкладки (templates/tabs/*.html), скрипты (static/js/*.js по порядку).
+     Собирает Flask (render_template); правки видны после Ctrl+F5. -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vo_luckfox</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">vo_luckfox</div>
+  <nav id="tabs">
+    <button data-tab="board" class="active">Плата</button>
+    <button data-tab="cfg">Настройки платы</button>
+    <button data-tab="stand">Стенд</button>
+    <button data-tab="sweep">Переборы</button>
+    <button data-tab="hist">История</button>
+    <button data-tab="flight">Полёт</button>
+    <button data-tab="research">Исследование полёта</button>
+    <button data-tab="calibration">Калибровка камеры</button>
+    <button data-tab="docs">Документация</button>
+  </nav>
+  <div class="chips">
+    <span class="chip" id="chip-usb">USB 172.32.0.93</span>
+    <span class="chip" id="chip-wifi">Wi-Fi 192.168.10.141</span>
+    <span class="chip" id="chip-vo">vo</span>
+  </div>
+</header>
+
+<main>
+  {% include "tabs/board.html" %}
+  {% include "tabs/cfg.html" %}
+  {% include "tabs/stand.html" %}
+  {% include "tabs/sweep.html" %}
+  {% include "tabs/hist.html" %}
+  {% include "tabs/flight.html" %}
+  {% include "tabs/research.html" %}
+  {% include "tabs/calibration.html" %}
+  {% include "tabs/docs.html" %}
+</main>
+
+<div id="toast"></div>
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/js/common.js"></script>
+<script src="/static/js/board.js"></script>
+<script src="/static/js/cfg.js"></script>
+<script src="/static/js/stand.js"></script>
+<script src="/static/js/sweep_track.js"></script>
+<script src="/static/js/flight_sweeps.js"></script>
+<script src="/static/js/history.js"></script>
+<script src="/static/js/flight.js"></script>
+<script src="/static/js/research.js"></script>
+<script src="/static/js/docs.js"></script>
+<script src="/static/js/calibration.js"></script>
+<script src="/static/js/main.js"></script>
+</body>
+</html>

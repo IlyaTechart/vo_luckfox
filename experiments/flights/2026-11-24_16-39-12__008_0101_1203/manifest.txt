@@ -1,0 +1,7 @@
+schema=2
+boot_id=20ae644a-4b09-4490-b240-d003c73993b7
+launch_uptime_s=202.15
+clock=V4L2_MONOTONIC_plus_MAVLink_TIMESYNC
+video_mapping=video_index.csv
+cc21f8c2839f2a7a25eee426451e4f08495c0a7349a6d1f0ad3227225aa3d36f  /userdata/vo
+5f9288d7f72f8ab76b84ed5cff8140223bf5ee3aeccd7a6cc8b3bab2c32e8fdc  /flights/008_0101_1203/vo.cfg

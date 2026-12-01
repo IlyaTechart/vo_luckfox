@@ -5,7 +5,21 @@ import csv
 import math
 
 
-def recorded_frames(directory, frames):
+def log_rows(path):
+    """@brief Прочитать завершённые строки журнала до нулевого хвоста после потери питания."""
+    with path.open() as stream:
+        def lines():
+            for line in stream:
+                if "\0" in line:
+                    break
+                if not line.startswith("#"):
+                    yield line
+        for row in csv.DictReader(lines()):
+            if None not in row and None not in row.values():
+                yield row
+
+
+def recorded_frames(directory, frames, index_tail=False):
     """@brief Связать видеокадры с VO по подтверждениям кодера, без сдвига после пропуска.
     @param directory папка записи @param frames строки frames.csv @return строки в порядке видео.
     """
@@ -15,17 +29,24 @@ def recorded_frames(directory, frames):
             raise ValueError('Новая запись требует video_index.csv; скачайте всю папку полёта')
         return [r for r in frames if r.get('rec') == '1']
     by_id = {int(r['frame']): r for r in frames}
-    result, previous = [], -1
-    with path.open() as stream:
-        for index, row in enumerate(csv.DictReader(stream)):
-            frame = int(row['frame'])
-            if int(row['video_index']) != index or frame <= previous or frame not in by_id:
-                raise ValueError('Повреждён video_index.csv: нельзя точно сопоставить кадры')
+    last_logged = max(by_id,default=-1)
+    result, previous, last_capture = [], -1, -1
+    for index, row in enumerate(log_rows(path)):
+        frame = int(row['frame'])
+        capture = int(row['capture_ns'])
+        if int(row['video_index']) != index or frame <= previous or capture <= last_capture:
+            raise ValueError('Повреждён video_index.csv: нельзя точно сопоставить кадры')
+        if frame not in by_id:
+            if not index_tail or frame <= last_logged or not result:
+                raise ValueError('Нет подтверждённой временной привязки кадра')
+            # После обрыва frames.csv индекс кодера ещё содержит время съёмки.
+            source = {'frame':str(frame), 'capture_ns':row['capture_ns']}
+        else:
             source = by_id[frame]
-            if int(row['capture_ns']) != int(source['capture_ns']):
-                raise ValueError('Метка камеры в video_index.csv не совпадает с frames.csv')
-            result.append(dict(source, t=str(int(row['capture_ns'])*1e-9)))
-            previous = frame
+        if capture != int(source['capture_ns']):
+            raise ValueError('Метка камеры в video_index.csv не совпадает с frames.csv')
+        result.append(dict(source, t=str(capture*1e-9)))
+        previous, last_capture = frame, capture
     return result
 
 

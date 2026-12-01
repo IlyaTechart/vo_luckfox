@@ -51,7 +51,10 @@ function rsSource() {
   if (Number($('#rs-form [name=end_sec]').value) > s.duration)
     $('#rs-form [name=end_sec]').value = (Math.floor(s.duration*1000)/1000).toFixed(3);
   const url = `/flightfile/${encodeURIComponent(s.name)}/video.mp4`;
-  if ($('#rs-video').getAttribute('src') !== url) $('#rs-video').src = url;
+  if ($('#rs-video').getAttribute('src') !== url) {
+    $('#rs-video').src = url;
+    $('#rs-form [name=hfov]').value = s.hfov;
+  }
   rsRange();
 }
 

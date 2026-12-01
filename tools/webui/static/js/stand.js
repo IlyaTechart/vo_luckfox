@@ -8,7 +8,7 @@
 
 // ---------------- Стенд ----------------
 // Всё, что летит, — из формы vo_desktop.cfg (п. 4); снимок — из галереи (только 1920×1080); режим — ПК или плата.
-let standLoaded = false, srcList = [], srcSel = "", where = "pc", dcfgOrig = {};
+let standLoaded = false, srcList = [], srcSel = "", where = "model", dcfgOrig = {};
 
 /** Галерея и настройки стенда (при первом открытии вкладки и по «Перечитать»). */
 async function loadStand() {
@@ -16,12 +16,28 @@ async function loadStand() {
   srcList = await (await fetch("/api/sources")).json();
   const d = await (await fetch("/api/dcfg")).json();
   $("#dcfg-time").textContent = "· изменён " + d.time;
+  const flight = d.sections.find(section => section.items.some(item => item.key === "--period"));
+  if (flight) flight.title = "Полёт по восьмёрке";
   dcfgOrig = buildForm($("#dcfg-form"), d.sections);
+  const period = $("#dcfg-form [data-key='--period']");
+  const duration = $("#dcfg-form [data-key='--dur']");
+  duration.type = "number";
+  duration.step = "any";
+  duration.min = "0";
+  period.type = "hidden";
+  const row = period.closest(".cfg-item");
+  row.querySelector("code").textContent = "Кругов за прогон";
+  const count = document.createElement("output");
+  count.id = "st-laps";
+  count.setAttribute("aria-live", "polite");
+  period.after(count);
+  duration.closest(".cfg-item").after(row);
   $("#dcfg-form").querySelectorAll("[data-key]").forEach((i) => i.addEventListener("input", standWhat));
   if (!srcSel || !srcList.find((x) => x.path === srcSel)) {     // по умолчанию — снимок из vo_desktop.cfg
     const cur = srcList.find((x) => x.name === d.map);
     srcSel = cur ? cur.path : (srcList[0] || {}).path || "";
   }
+  lapRequest = "";
   drawGallery();
 }
 
@@ -31,13 +47,59 @@ function dcfgVal(key) {
   return i ? i.getValue() : "";
 }
 
+const LAP_SPEED = 3000; // Средняя скорость базовой восьмёрки в пикселях камеры за секунду.
+const lapGeometry = ["-w", "-h", "--scale", "--fov", "--crop", "--size", "--yaw-follow",
+                     "--rot", "--bank", "--tilt", "--shake", "--shake-rot"];
+const lapNumber = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
+let lapRequest = "", lapTimer, lapLength = 0, lapMessage = "";
+
+/** Обновить геометрию только при смене снимка или формы восьмёрки. Длительность меняет число кругов сразу. */
+function updateLaps() {
+  const geometry = Object.fromEntries(lapGeometry.map(key => [key, dcfgVal(key)]));
+  const payload = JSON.stringify({ source: srcSel, geometry });
+  if (payload !== lapRequest) {
+    clearTimeout(lapTimer);
+    lapRequest = payload;
+    lapLength = 0;
+    lapMessage = srcSel ? "Расчёт…" : "Выберите снимок.";
+    if (srcSel) lapTimer = setTimeout(async () => {
+      let length = 0, message = "";
+      try {
+        const res = await fetch("/api/stand/lap", { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: payload });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.msg);
+        length = data.length_px;
+      } catch (e) { message = e.message || "Не удалось рассчитать круг."; }
+      if (payload !== lapRequest) return;
+      lapLength = length;
+      lapMessage = message;
+      standWhat();
+    }, 150);
+  }
+  const dur = Number(dcfgVal("--dur"));
+  const period = lapLength / LAP_SPEED;
+  const laps = dur / period;
+  const valid = period > 0 && dur > 0 && Number.isFinite(laps);
+  const field = $("#dcfg-form [data-key='--period']");
+  field.value = valid ? String(period) : "";
+  $("#st-laps").textContent = valid ? lapNumber.format(laps) : "—";
+  field.closest(".cfg-item").querySelector(".cfg-help").textContent = valid ?
+    `Средняя скорость 3 000 пикс/с · ${lapNumber.format(period)} с на круг · ${Math.round(lapLength)} пикс. за круг` :
+    (lapMessage || "Введите длительность больше нуля.");
+  $("#st-run").disabled = $("#dcfg-save").disabled = !valid;
+  return valid ? ` · кругов: ${lapNumber.format(laps)} при 3 000 пикс/с` : "";
+}
+
 /** Строка «что полетит»: снимок, где считать и главные настройки полёта из формы. */
 function standWhat() {
+  if (!$("#st-laps")) return;
+  const laps = updateLaps();
   const cur = srcList.find((x) => x.path === srcSel);
   const name = cur ? cur.name.replace(/^1920x1080_/, "").replace(/\.\w+$/, "") : "—";
-  $("#st-what").textContent = `Полетит: снимок ${name}, ${where === "board" ? "трекер на плате" : "трекер на ПК"}` +
+  $("#st-what").textContent = `Полетит: снимок ${name}, ${where === "board" ? "трекер на плате" : where === "model" ? "ПК с моделью времени Luckfox" : "трекер на ПК"}` +
     (where === "board" && $("#st-rt").checked ? " (как камера)" : "") +
-    ` · кадр ${dcfgVal("-w")}×${dcfgVal("-h")}, scale ${dcfgVal("--scale")}, круг ${dcfgVal("--period")} с,` +
+    ` · кадр ${dcfgVal("-w")}×${dcfgVal("-h")}, scale ${dcfgVal("--scale")}${laps},` +
     ` прогон ${dcfgVal("--dur")} с, ${dcfgVal("--fps")} кадров/с`;
 }
 
@@ -70,6 +132,7 @@ $("#st-rt").addEventListener("change", standWhat);
 
 /** Сохранить изменения формы в vo_desktop.cfg (если есть). @return false — ошибка сохранения */
 async function dcfgSave(quiet) {
+  if (!dcfgVal("--period")) return false;
   const values = formChanges($("#dcfg-form"), dcfgOrig);
   if (!Object.keys(values).length) { if (!quiet) toast("ничего не изменено"); return true; }
   const d = await post("/api/dcfg", { values });
@@ -158,7 +221,8 @@ async function pollStand() {
       tiles([[m.ok != null ? m.ok.toFixed(1) + " %" : "—", "OK кадров"],
              [m.rms_pct != null ? m.rms_pct.toFixed(3) + " %" : "—", "средняя ошибка (rms), % пути"],
              [m.final != null ? m.final.toFixed(3) + " %" : "—", "ошибка в конце, % пути"],
-             [m.trk != null ? m.trk.toFixed(1) + " мс" : "—", "трекер на кадр"]].concat(m.drop_pct != null ? [
+             [m.trk != null ? m.trk.toFixed(1) + " мс" : "—", m.model_ms != null ? "трекер на ПК" : "трекер на кадр"]].concat(m.model_ms != null ? [
+             [m.model_ms.toFixed(1) + " мс", "оценка трекера Luckfox на кадр"]] : []).concat(m.drop_pct != null ? [
              [m.drop_pct.toFixed(1) + " %", "кадров пропущено (как камера)"],
              [`${m.lat.toFixed(0)} / ${m.lat_max.toFixed(0)} мс`, "задержка съёмка → результат: средняя / наибольшая"]] : []));
       if (!S.running) $("#st-sum-box").open = true;

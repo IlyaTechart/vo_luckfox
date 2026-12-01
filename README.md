@@ -4,6 +4,8 @@
 OpenCV: `third_party/opencv-mobile-4.13.0-luckfox-pico` (статические библиотеки, модули
 core, imgproc, features2d, video, highgui, photo; **calib3d нет**).
 
+[Документация проекта](docs/README.md) — запись полёта, датчики, алгоритм и отчёты экспериментов.
+
 Открыть в VS Code именно эту папку (`File → Open Folder → vo_luckfox`).
 
 | Что | VS Code | Терминал |

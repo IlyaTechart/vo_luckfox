@@ -3,6 +3,7 @@
  */
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -13,6 +14,7 @@ extern "C" {
 typedef struct {
     double t;    ///< Время приёма ответа, CLOCK_MONOTONIC, с.
     int mm;      ///< Дальность вдоль оси камеры, мм, или -1 при потере отражения.
+    uint64_t session, seq; ///< Ссылка на событие в range.csv.
 } M01Reading;
 
 typedef struct {
@@ -20,13 +22,13 @@ typedef struct {
     size_t count;                        ///< Число заполненных элементов.
 } M01History;
 
-/** @brief Средняя дальность за интервал движения с линейной интерполяцией.
+/** @brief Средняя сглаженная дальность за интервал движения с линейной интерполяцией.
  * @param[in] h Снимок истории до момента обрабатываемого кадра.
  * @param[in] begin Начало интервала, с. @param[in] end Конец интервала, с.
  * @return Метры или NaN при неполном покрытии, скачке либо пропуске.
  */
 double m01_interval_scale(const M01History *h, double begin, double end);
-/** @brief Последняя дальность для выбора режима трекера до прихода следующего ответа.
+/** @brief Последняя сглаженная дальность для выбора режима трекера до прихода следующего ответа.
  * @param[in] h История до времени кадра. @param[in] t Время кадра, с.
  * @return Метры или NaN, если нет пары согласованных свежих ответов.
  */

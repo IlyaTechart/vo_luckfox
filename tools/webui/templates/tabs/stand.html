@@ -4,11 +4,11 @@
   <div class="card">
     <h2>1. Где считать</h2>
     <div class="buttons seg" id="where">
-      <button data-where="pc" class="on">На ПК</button>
+      <button data-where="model" class="on">На ПК · время Luckfox</button>
+      <button data-where="pc">На ПК · все кадры</button>
       <button data-where="board">На плате (USB)</button>
     </div>
-    <p class="muted small">Кадры пролёта в обоих случаях рисует ПК по одним настройкам (п. 4). «На ПК» — трекер считает
-      ноутбук (OpenCV); «На плате» — каждый кадр уходит по USB на плату, там его считает RVE (~30 кадров/с).</p>
+    <p class="muted small">В режиме «время Luckfox» ПК моделирует очередь камеры по покадровым замерам платы. Для ФК есть замеры ширины 64 и 128 пикселей, для других ширин время оценивается по размеру рабочей копии.</p>
     <label class="check"><input type="checkbox" id="st-gui"> окна OpenCV на ПК (кадр с точками, пауза — пробел)</label>
     <div id="st-rt-box" class="hidden">
       <label class="check"><input type="checkbox" id="st-rt"> как камера: плата получает кадры 30/с и пропускает

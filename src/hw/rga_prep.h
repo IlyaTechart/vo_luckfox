@@ -37,7 +37,7 @@ int rga_prep_open(int src_w, int src_h, int src_stride_px, int dst_w, int dst_h)
 int rga_prep_run(int src_fd, int dst_fd);
 
 /**
- * @brief Закрыть модуль (своих буферов у него нет, функция оставлена для порядка).
+ * @brief Освободить промежуточные DMA-буферы фазовой копии до остановки Rockchip MPI.
  */
 void rga_prep_close(void);
 
@@ -51,5 +51,13 @@ void rga_prep_close(void);
  * @return 0 — успех, -1 — ошибка RGA
  */
 int rga_scale_gray(int src_fd, int sw, int sh, int dst_fd, int dw, int dh);
+
+/** @brief Синхронно уменьшить яркость 1920×1080 до 64×36 через 320×180.
+ * @param[in] gray_fd Дескриптор заполненного Y400 с шагом input.width байт, принадлежит вызывающему.
+ * @param[in] input Размер исходной яркости, 1920×1080 либо уже уменьшенные 320×180.
+ * @param[out] copy При успехе содержит независимую копию для CPU, действительную после возврата.
+ * @return true при успехе. Вызывать последовательно между инициализацией MPI и rga_prep_close().
+ */
+bool rga_phase_copy(int gray_fd, cv::Size input, cv::Mat &copy);
 
 #endif

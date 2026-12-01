@@ -51,6 +51,10 @@ input, textarea { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1
   display: flex; align-items: center; justify-content: center; }
 .video-box img { width: 100%; height: 100%; object-fit: contain; display: none; }
 .video-box img.on { display: block; }
+.video-card { min-width: 0; }
+.video-box.native-size:has(img.on) { display: block; overflow: auto; contain: size; }
+.video-box.native-size img.on { width: auto; height: auto; max-width: none; }
+#video-native { margin-top: 8px; }
 #video-empty { color: #8a94a0; }
 pre { margin: 0; }
 .status-line { margin-top: 8px; font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--muted);
@@ -59,6 +63,7 @@ pre { margin: 0; }
   padding: 10px 12px; border-radius: 8px; height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .log .err { color: #ff7b72; }
 .log .ok { color: #7ee787; }
+.flight-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 0 18px; }
 .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .cfg-item { display: grid; grid-template-columns: 170px 150px 1fr; gap: 10px; align-items: center;
   padding: 6px 4px; border-bottom: 1px solid var(--line); }
@@ -134,6 +139,8 @@ select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid 
 .docs-grid { display: grid; grid-template-columns: 300px 1fr; gap: 16px; align-items: start; }
 @media (max-width: 900px) { .docs-grid { grid-template-columns: 1fr; } }
 .docs-grid > .card:first-child { position: sticky; top: 64px; }
+#doc-list summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+#doc-list .list-item { display: block; color: inherit; text-decoration: none; }
 .doc { max-width: 1000px; font-size: 15px; line-height: 1.6; }
 .doc h1 { font-size: 22px; margin-top: 4px; }
 .doc h2 { font-size: 18px; margin-top: 28px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
@@ -191,3 +198,17 @@ select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid 
 .rs-playback label { display:flex; align-items:center; gap:6px; }
 .rs-playback select { min-width:76px; margin-top:0; }
 #rs-phase-detail { white-space:pre-wrap; }
+
+.fs-map-canvas { position: relative; height: clamp(320px, 52vh, 640px); }
+#fs-track { touch-action: none; cursor: grab; }
+#fs-track.dragging { cursor: grabbing; }
+#fs-map:fullscreen { display: flex; flex-direction: column; background: var(--card); padding: 12px; }
+#fs-map:fullscreen .fs-map-canvas { flex: 1; min-height: 0; }
+
+/* Размер клетки задаётся целым числом CSS-пикселей на всё время серии. */
+#cal-target { padding: 0; border: 0; margin: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; background: white; }
+.cal-target-body { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; overflow: auto; }
+#cal-board { flex: none; display: block; }
+.cal-target-controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; padding: 6px; background: var(--card); color: var(--text); }
+.cal-target-controls input { width: 6em; }
+#tab-calibration .cal-message { min-height: 1.5em; }

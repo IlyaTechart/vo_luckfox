@@ -1,0 +1,35 @@
+<section class="tab" id="tab-calibration">
+  <div class="grid">
+    <div class="card">
+      <h2>Калибровка камеры <span id="cal-camera"></span></h2>
+      <p>Покажите камере доску 10×7 клеток на плоском экране или на бумаге. Измерьте линейкой ширину всех 10 клеток без белой рамки. Сохраняйте фокус, масштаб экрана и размер доски до конца серии.</p>
+      <div class="buttons"><button id="cal-target-open">Открыть мишень на весь экран</button></div>
+      <label class="field">Ширина 10 клеток, мм <input class="cal-width" type="number" min="1" max="3000" step="any"></label>
+      <p>Снимите минимум 12 неподвижных ракурсов. Меняйте расстояние, наклон вокруг обеих осей и положение доски у краёв кадра. Оставляйте видимой белую рамку.</p>
+      <div class="buttons"><button class="primary" id="cal-view">Снять ракурс с платы</button><button id="cal-scale">Измерить масштаб</button></div>
+      <p class="small muted">Для масштаба расположите доску параллельно камере. Значение в мм/пикс действует на этой дистанции. Для съёмки с платы освободите камеру от записи и просмотра.</p>
+      <label>Или загрузить ракурсы с этой камеры (1920×1080)
+        <input type="file" id="cal-files" accept="image/png,image/jpeg,image/bmp" multiple></label>
+      <div class="buttons"><button id="cal-solve">Рассчитать и сохранить</button><button id="cal-reset">Начать новую серию</button></div>
+      <div class="cal-progress" aria-live="polite"></div>
+      <p id="cal-scale-value"></p>
+      <p id="cal-result"></p><button id="cal-apply" hidden>Записать калибровку в локальный vo.cfg</button> <a id="cal-download" href="/api/calibration/profile" hidden>Скачать профиль JSON</a>
+    </div>
+    <div class="card">
+      <h2>Последний кадр</h2>
+      <p class="cal-message" role="status"></p>
+      <img id="cal-preview" hidden alt="Кадр камеры с найденными углами" style="width:100%;height:auto">
+    </div>
+  </div>
+  <dialog id="cal-target" aria-label="Калибровочная доска">
+    <div class="cal-target-body">
+      <canvas id="cal-board" aria-label="Шахматная доска 10 на 7 клеток с белым полем"></canvas>
+      <div class="cal-target-controls">
+        <label>10 клеток, мм <input class="cal-width" type="number" min="1" max="3000" step="any"></label>
+        <button id="cal-target-view">Снять · пробел</button><button id="cal-target-scale">Масштаб · 1</button>
+        <button id="cal-target-solve">Рассчитать · Enter</button><button id="cal-target-close">Закрыть</button>
+        <span class="cal-progress"></span><span class="cal-message" role="status"></span>
+      </div>
+    </div>
+  </dialog>
+</section>

@@ -1,0 +1,22 @@
+<!-- Вкладка «История» — подключается в templates/index.html -->
+<section id="tab-hist" class="tab">
+  <div class="card">
+    <div class="row-between">
+      <h2>Прогоны стенда <span class="muted small" id="h-count"></span></h2>
+      <div class="buttons" style="margin:0">
+        <input id="h-filter" placeholder="фильтр: снимок, ПК/плата…">
+        <button id="h-reload">Обновить</button>
+        <button class="primary" id="h-compare" disabled>Сравнить отмеченные (2)</button>
+        <button class="danger" id="h-delete" disabled>Удалить отмеченные (0)</button>
+      </div>
+    </div>
+    <p class="muted small">Клик по строке — полный итог; клик по заголовку — сортировка; галочки — сравнить два прогона или удалить отмеченные (галочка в заголовке — отметить все).
+      Ошибка — средняя ошибка положения за полёт (rms), % пути.</p>
+    <div class="tbl-wrap"><table id="h-table" class="tbl"></table></div>
+  </div>
+  <div class="card">
+    <h2 id="h-detail-title">Подробно</h2>
+    <div id="h-diff"></div>
+    <pre id="h-detail" class="log"></pre>
+  </div>
+</section>

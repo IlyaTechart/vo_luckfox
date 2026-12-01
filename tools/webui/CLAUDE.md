@@ -8,20 +8,21 @@
 
 - `app.py` — всё серверное: опрос платы (поток `monitor`, раз в 3 с: ping USB/Wi-Fi, `pidof vo` по ssh; USB в приоритете),
   **три слота команд** `jobs = {action, stand, sweep}` (`Job.start/stop`, своя группа процессов, `/api/job?kind=`),
-  видео `Stream` (ssh `vo -s` → ffmpeg H.264→MJPEG → `/video.mjpg`, запись в `video/`), разбор/запись cfg
+  видео `Stream` (ssh `vo -s` → ffmpeg HEVC→MJPEG → `/video.mjpg`, запись в `video/`), разбор/запись cfg
   (`parse_cfg`/`write_cfg`: разделы `# ---- … ----`, подсказки из комментариев, 0/1 с «1 —» = переключатель).
 - **Страница — шаблоны Jinja** (`render_template`, `TEMPLATES_AUTO_RELOAD`): `templates/index.html` — каркас (шапка,
-  `{% include "tabs/…" %}`, скрипты по порядку); `templates/tabs/<вкладка>.html` — board, cfg, stand, sweep (+ подстраницы
-  sweep_setup / sweep_charts / sweep_classic), hist, docs. **В шаблонах нельзя писать `{{ }}` / `{% %}` даже в
+  `{% include "tabs/…" %}`, скрипты по порядку); `templates/tabs/<вкладка>.html` — board, cfg, stand, sweep, hist, docs. **В шаблонах нельзя писать `{{ }}` / `{% %}` даже в
   HTML-комментариях** — Jinja их выполнит (так было: include сам себя → RecursionError).
 - **JS — `static/js/*.js`, обычные скрипты (не модули), общие глобальные имена**, порядок важен: `common` ($, post,
-  toast, вкладки, шапка, buildForm, fmt/logTick/tiles2) → `board`, `cfg`, `stand`, `explore` (+PRESETS), `charts`,
-  `sweep` (классические), `history`, `docs` → `main` (опрос, вкладка из адреса). Код, выполняемый при загрузке, не должен
+  toast, вкладки, шапка, buildForm, fmt/logTick/tiles2) → `board`, `cfg`, `stand`, `flight_sweeps`, `history`, `docs` → `main` (опрос, вкладка из адреса). Код, выполняемый при загрузке, не должен
   трогать `let/const` из файлов ниже по порядку.
 - `static/style.css`; `static/vendor/chart.umd.min.js` — Chart.js 4.4.1 (локально, без интернета).
-- Ссылки: `#вкладка`, `#docs/имя`, `#sweep/setup|charts|classic`.
+- Ссылки: `#вкладка`, `#docs/имя`, `#sweep`.
 
 ## API (кратко)
+
+Вкладка «Переборы» использует `sweep_routes.py` (GET/POST `/api/flight-sweeps`, состояние серии, остановка и скачивание результатов), `flight_sweep.py` (группы процессов общего VO с моделью RV1106), `sweep_metrics.py` (единые интервалы GPS и высоты). Постоянное хранилище — `desktop/logs/flight_sweeps/`. Записи и временная привязка общие с разделом исследований. Старые API синтетических серий перечислены ниже для существующих клиентов.
+
 
 «Исследование полёта»: `research.py` (Blueprint), `templates/tabs/research.html`, `static/js/research.js`;
 `where=pc|board`: плата — SSH luckfox-usb, отдельный бинарник build/flight_research, TCP 9001.
@@ -49,12 +50,12 @@ POST `/api/research/cache/clear`: `{id: hex32}` — один результат,
 `/api/mav/live` (контроллер в реальном времени: одно ssh читает `/tmp/mav_live.txt` 5 раз/с, закрывается через 15 с без запросов), `/api/mav/listen` (POST: mav_test на 2 мин, если vo не идёт),
 `/api/history`, `/api/history/<name>`, `/api/history/delete`, `/api/docs`, `/api/doc/<name>`, `/docs/img/<file>`,
 «Полёт»: `/api/flight/info|log|data|local|track` (track — маршрут в метрах по track.csv, иначе из frames.csv), `/api/flight/get` (скачать + собрать `video_debug.mp4`), `/api/flight/render` (пересобрать), `/api/flight/delete` (POST, `{name}` / `{all}` → `flight.sh rm`), `/flightfile/ИМЯ/video.mp4|video_debug.mp4|track_compare.html` (плеер, Range; страница сравнения), `/api/fclogs` (логи контроллера .bin в `FC_LOGS` = Рабочий стол/Visual Odometry/Logs_controller), `/api/flight/compare` (POST `{name, log}` → `tools/track_compare.py` → `track_compare.html`: vo ↔ GPS), действия `flight_install|on|off|start|stop`
-(через `scripts/flight.sh`); имя полёта — строго `^\d{3}_\d{4}_\d{4}$`; `#flight/ИМЯ` — сразу графики.
+(через `scripts/flight.sh`); имена на ПК проверяются через LOCAL_FLIGHT в flight_names.py, новые начинаются с даты и времени скачивания; имя на плате — строго `^\d{3}_\d{4}_\d{4}$`; `#flight/ИМЯ` — сразу графики.
 
 ## Правила и грабли
 
 - «Стенд»: настройки полёта — только форма `vo_desktop.cfg` (сохраняется при «Запустить»); поля ключей и сценариев
-  там нет намеренно (раньше перебивали файл незаметно). Сценарии `PRESETS` остались только в «Переборах».
+  там нет намеренно (раньше перебивали файл незаметно). Сетка вкладки «Переборы» относится к скачанным полётам.
 - **После правки `app.py` сервер надо перезапустить** (иначе страница зовёт несуществующие адреса → «ошибка сервера»);
   после правки templates/ и static/ — Ctrl+F5.
 - Проверять на **отдельном порту**: `WEBUI_PORT=8091 setsid tools/webui/.venv/bin/python tools/webui/app.py &`, потом

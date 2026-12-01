@@ -1,0 +1,236 @@
+/** @file tracker_test.cpp
+ * @brief Проверки общего VO без платы: сдвиг, переключение, пропуски, снимки.
+ * Запуск: ctest --test-dir desktop/build --output-on-failure.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <opencv2/imgproc.hpp>
+#include "tracker.h"
+#include "sensor_filter.h"
+#include "snaplog.h"
+#include "remote.h"
+#include "phase_masked.h"
+
+/** @brief Завершить проверку с объяснением, в том числе в сборке Release. */
+static void check(bool ok,const char *message)
+{
+    if (!ok) { fprintf(stderr,"FAIL: %s\n",message); exit(1); }
+}
+
+/** @brief Получить кадр с известным сдвигом текстуры вправо. */
+static cv::Mat shifted(const cv::Mat &base,double x)
+{
+    cv::Mat result;
+    cv::warpAffine(base,result,cv::Mat(cv::Matx23d(1,0,x,0,1,0)),base.size(),cv::INTER_LINEAR,cv::BORDER_REFLECT);
+    return result;
+}
+
+/** @brief Проверить бинарный снимок новой фазы и чтение старого журнала. */
+static void snapshots(void)
+{
+    tracker_snapshot();
+    TrackerState a,b;
+    std::vector<TrackerDrawPoint> points,received;
+    tracker_get_snapshot(a,points);
+    int fd[2]; check(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0,"socketpair");
+    check(remote_send_result(fd[0],a,1,points)==0,"send snapshot");
+    float ms=0;
+    check(remote_recv_result(fd[1],b,ms,received)==0,"receive snapshot");
+    check(b.algorithm==VO_PHASE && fabs(b.phase.dx-a.phase.dx)<1e-5 && b.X==a.X,"network phase and path");
+    check(b.ref_age==a.ref_age,"network preserves recovery span");
+    close(fd[0]);close(fd[1]);
+    char path[]="/tmp/vo-snap-XXXXXX";
+    int tmp=mkstemp(path); check(tmp>=0,"temporary snapshot"); close(tmp);
+    check(snaplog_open(path,960,540)==0,"open snapshot writer");
+    SnapExtra extra={}; snaplog_write(1,1,1,extra); snaplog_close();
+    int w,h; SnapFrame frame;
+    FILE *f=snaplog_read_open(path,w,h);
+    check(f && snaplog_read(f,frame)==1,"read v2 snapshot");
+    check(frame.s.algorithm==VO_PHASE && fabs(frame.s.phase.dx-a.phase.dx)<1e-5,"file phase");
+    check(frame.s.ref_age==a.ref_age,"file preserves recovery span"); fclose(f);
+    f=fopen(path,"wb"); SnapFileHdr hd={SNAP_MAGIC,1,960,540,0};
+    SnapRec r={}; r.magic=SNAP_REC_MAGIC; r.X=12;
+    fwrite(&hd,sizeof(hd),1,f);fwrite(&r,sizeof(r),1,f);fclose(f);
+    f=snaplog_read_open(path,w,h);
+    check(f && snaplog_read(f,frame)==1 && frame.s.algorithm==VO_KLT && frame.s.X==12,"old v1 snapshot");
+    fclose(f);unlink(path);
+}
+
+/** @brief Проверяет короткую дугу, неизменный курс, пропуск IMU и смену шкалы времени. */
+static void test_tilt_filter()
+{
+    TiltFilter filter;
+    const double rad = CV_PI / 180;
+    filter.update({1,179*rad,0,0}, 1, 20);
+    const ImuSample next = filter.update({1,-179*rad,rad,1}, 1.02, 20);
+    const double weight = std::exp(-1.0);
+    check(fabs(next.roll/rad - (-179-2*weight))<1e-8, "roll wraps across 180 degrees");
+    check(fabs(next.pitch/rad - (1-weight))<1e-8 && next.yaw==1, "tilt smoothing preserves yaw");
+    filter.update({}, 1.04, 20);
+    check(filter.update({1,0,rad,0}, 1.06, 20).roll==0, "missing attitude resets history");
+    check(filter.update({1,rad,0,0}, 2, 20).pitch==0, "long gap resets tilt");
+    check(filter.update({1,0,rad,0}, 1, 20).roll==0, "backwards clock resets tilt");
+    check(filter.update({1,rad,rad,0}, 1.02, 0).roll==rad, "disabled tilt returns raw input");
+}
+
+/** @brief Проверить остановку поиска на заимствованном кадре и повторный запуск потока.
+ * @param[in] texture Текстура с достаточным числом точек для фонового поиска.
+ */
+static void test_fill_shutdown(const cv::Mat &texture)
+{
+    TrackerParams *params = tracker_params();
+    params->algorithm = VO_KLT;
+    params->fill_async = 1;
+    params->min_keep = 1;
+    for (int session = 0; session < 2; ++session) {
+        tracker_reset();
+        std::vector<unsigned char> storage(texture.total());
+        cv::Mat frame(texture.size(), CV_8UC1, storage.data());
+        texture.copyTo(frame);
+        for (int i = 0; i < 4; ++i)
+            tracker_update(frame, tracker_next_slot(), i / 30.0);
+        check(tracker_state()->ms_fill_bg > 0, "background fill ran on borrowed pixels");
+        tracker_stop_fill();
+        tracker_stop_fill();  // Повторная остановка до освобождения storage.
+    }
+}
+
+/** @brief Выполнить детерминированные проверки. @return 0 при успехе. */
+int main(void)
+{
+    test_tilt_filter();
+    cv::setNumThreads(1);
+    cv::Mat base(540,960,CV_8U); cv::RNG rng(123); rng.fill(base,cv::RNG::UNIFORM,0,255);
+    cv::GaussianBlur(base,base,cv::Size(9,9),2);
+    TrackerParams *p=tracker_params(); p->algorithm=VO_PHASE; p->phase_width=128;
+    p->auto_tune=0; p->fill_async=1;
+    tracker_set_focal(2000); tracker_reset();
+    tracker_update(base,-1,0);
+    check(tracker_state()->initialized && tracker_state()->X==0,"first frame no displacement");
+    for(int i=1;i<=10;i++) tracker_update(shifted(base,15*i),-1,i/30.);
+    const TrackerState *s=tracker_state();
+    printf("known translation: X %.3f (truth -150) Y %.3f\n",s->X,s->Y);
+    check(s->ok && fabs(s->X+150)<6 && fabs(s->Y)<3,"phase translation sign and scale");
+    check(s->points==0 && s->ms_klt==0 && s->ms_fill==0,"phase does not execute KLT");
+    snapshots();
+    double x=s->X;
+    ImuSample imu={1,0,0,1.7};
+    tracker_update(shifted(base,165),-1,11/30.,&imu);
+    check(s->initialized && s->X==x,"IMU appearance cannot create a jump");
+    tracker_update(shifted(base,180),-1,12/30.,&imu);
+    check(s->ok && fabs(s->X-x+15)<2,"IMU heading origin kept continuous");
+    x=s->X; tracker_update(base,-1,2,&imu);
+    check(s->initialized && s->X==x,"time gap does not bridge missing frames");
+    tracker_reset();
+    imu={1,0,0,0}; tracker_update(base,-1,0,&imu);
+    cv::Mat rotated;
+    cv::warpAffine(base,rotated,cv::getRotationMatrix2D(cv::Point2f(480,270),3,1),base.size());
+    imu.yaw=3*M_PI/180;
+    tracker_update(rotated,-1,.04,&imu);
+    check(s->ok && hypot(s->X,s->Y)<3 && fabs(s->psi-imu.yaw)<1e-6,"pure yaw is compensated, not integrated as translation");
+    // Несколько наклонов подряд проверяют сохранение исходной ориентации опорного.
+    // Одной пары недостаточно: перезапись маленького кадра проявляется на следующем шаге.
+    tracker_reset();
+    cv::Matx33d K(2000,0,480,0,2000,270,0,0,1);
+    double worst=0;
+    for(int i=0;i<=60;i++) {
+        double roll=2*sin(i*.1)*M_PI/180;
+        cv::Matx33d R(1,0,0,0,cos(roll),-sin(roll),0,sin(roll),cos(roll));
+        cv::Mat image;
+        cv::warpPerspective(base,image,cv::Mat(K*R.t()*K.inv()),base.size());
+        imu={1,roll,0,0};tracker_update(image,-1,i/30.,&imu);
+        if(i)check(s->ok,"pure roll sequence accepted");
+        worst=std::max(worst,hypot(s->X,s->Y));
+    }
+    printf("pure roll sequence max false position: %.3f px\n",worst);
+    check(worst<5,"repeated tilt does not corrupt reference orientation");
+    p->algorithm=VO_HEIGHT; tracker_reset();
+    tracker_update(base,-1,0,NULL,8);
+    check(s->algorithm==VO_PHASE,"height chooses phase");
+    tracker_update(shifted(base,15),-1,.04,NULL,10.9);
+    check(s->algorithm==VO_PHASE && s->ok,"hysteresis retains phase"); x=s->X;
+    tracker_update(base,-1,.08,NULL,11.1);
+    check(s->algorithm==VO_KLT && s->initialized && s->X==x,"switch preserves path");
+    tracker_update(shifted(base,1),-1,.12,NULL,9.1);
+    check(s->algorithm==VO_KLT,"hysteresis retains KLT");
+    tracker_update(shifted(base,2),-1,.16,NULL,11);
+    x=s->X;
+    tracker_update(base,-1,.20,NULL,8.9);
+    check(s->algorithm==VO_PHASE && s->initialized && s->X==x,"switch joins pending fill safely");
+    tracker_update(shifted(base,15),-1,.24,NULL,NAN);
+    check(s->no_height && s->X==x && !s->ok,"unknown height pauses");
+    tracker_update(base,-1,.28,NULL,10);
+    check(s->initialized && s->algorithm==VO_PHASE && s->X==x,"height recovery restarts pair, keeps band");
+    p->height_threshold=14; p->algorithm=VO_HEIGHT; tracker_reset();
+    tracker_update(base,-1,0,NULL,14.9);
+    check(s->algorithm==VO_PHASE,"startup below 15 chooses phase");
+    tracker_update(base,-1,.04,NULL,15);
+    check(s->algorithm==VO_KLT && s->initialized,"exactly 15 activates KLT");
+    tracker_update(base,-1,.08,NULL,13);
+    check(s->algorithm==VO_KLT,"exactly 13 retains KLT");
+    tracker_update(base,-1,.12,NULL,12.99);
+    check(s->algorithm==VO_PHASE && s->initialized,"below 13 activates phase");
+    tracker_update(base,-1,.16,NULL,14.99);
+    check(s->algorithm==VO_PHASE,"phase retained below 15");
+    tracker_reset(); tracker_update(base,-1,0,NULL,15);
+    check(s->algorithm==VO_KLT,"startup at 15 chooses KLT");
+    p->algorithm=VO_PHASE; tracker_reset();
+    cv::Mat blank(base.size(),CV_8U,cv::Scalar(80));
+    // После двух нечитаемых кадров измеряем полный мост, а не только последний шаг.
+    tracker_reset();
+    tracker_update(base,-1,0);
+    tracker_update(shifted(base,15),-1,.03);
+    x=s->X;
+    tracker_update(blank,-1,.06); tracker_update(blank,-1,.09);
+    check(!s->ok && s->X==x,"LOST holds position before recovery");
+    tracker_update(shifted(base,60),-1,.12);
+    check(s->ok && s->ref_age==3 && fabs(s->X+60)<4,"bridge recovers missing displacement");
+    check(fabs(s->vx-500)<35,"recovered velocity uses full interval");
+    snapshots();
+    tracker_update(shifted(base,75),-1,.15);
+    check(s->ok && s->ref_age==1 && fabs(s->X+75)<5,"next pair does not double count bridge");
+    // Нельзя измерять мост через слишком длинную потерю или смену доступности IMU.
+    tracker_reset();tracker_update(base,-1,0);tracker_update(blank,-1,.04);
+    tracker_update(shifted(base,60),-1,.24);
+    check(!s->ok && s->X==0,"expired anchor cannot recover");
+    tracker_update(shifted(base,75),-1,.27);
+    check(s->ok && fabs(s->X+15)<2,"normal tracking resumes after expired gap");
+    tracker_reset();tracker_update(base,-1,0);tracker_update(blank,-1,.03);
+    imu={1,0,0,0};tracker_update(shifted(base,30),-1,.06,&imu);
+    check(s->initialized && s->X==0,"IMU change cancels recovery anchor");
+    tracker_reset();tracker_update(base,-1,0,&imu);tracker_update(blank,-1,.03,&imu);
+    cv::warpAffine(base,rotated,cv::getRotationMatrix2D(cv::Point2f(480,270),3,1),base.size());
+    imu.yaw=3*M_PI/180;tracker_update(rotated,-1,.06,&imu);
+    check(s->ok && s->ref_age==2 && hypot(s->X,s->Y)<3,"recovery compensates full IMU rotation");
+    p->phase_response=0; tracker_reset();
+    tracker_update(blank,-1,0); tracker_update(blank,-1,.04);
+    check(!s->ok && s->X==0 && s->Y==0,"no texture must not integrate");
+    // Подсказка неточна специально: измерение обязано вернуть полный сдвиг,
+    // а не сам прогноз, и не менять следующую исходную опору.
+    MaskedPhaseState hinted; MaskedPhaseResult hr;
+    masked_phase_init(hinted,128,.2,.5,.2,0);
+    masked_phase_update(hinted,base,2000,0,0,0,0,hr);
+    masked_phase_update(hinted,shifted(base,60),2000,0,0,0,0,hr,0,cv::Point2d(40,0));
+    check(hr.accepted && fabs(hr.delta.x-60)<3,"prediction plus measured residual equals full displacement");
+    masked_phase_update(hinted,shifted(base,75),2000,0,0,0,0,hr);
+    check(hr.accepted && fabs(hr.delta.x-15)<2,"prediction warp does not overwrite source reference");
+    masked_phase_update(hinted,blank,2000,0,0,0,0,hr,0,cv::Point2d(10,0));
+    check(!hr.accepted,"prediction alone cannot accept textureless measurement");
+    check(tracker_option("--phase-width","nan")==-1 && tracker_option("--vo-mode","bad")==-1,"reject invalid configuration");
+    tracker_reset();
+    check(tracker_option("--phase-response-auto","-1")==-1, "reject negative adaptive threshold");
+    p->algorithm=VO_PHASE;
+    p->phase_psr=0;
+    p->phase_response=.01f;
+    check(tracker_option("-phase-response-auto","0")==1, "disable adaptive threshold");
+    tracker_reset(); tracker_update(base,-1,0); tracker_update(shifted(base,15),-1,.03);
+    check(s->ok && s->phase_min_response==p->phase_response, "fixed response floor");
+    check(tracker_option("--phase-response-auto","10000")==1, "enable adaptive threshold");
+    tracker_reset(); tracker_update(base,-1,0); tracker_update(shifted(base,15),-1,.03);
+    check(!s->ok && s->phase_min_response>s->phase.response, "background raises effective threshold");
+    test_fill_shutdown(base);
+    puts("VO core checks passed"); return 0;
+}

@@ -1,11 +1,10 @@
 /**
  * @file vo_desktop.cpp
- * @brief vo_desktop — алгоритм vo на ПК: те же файлы src/vo (точки, KLT, RANSAC, путь), что и на
+ * @brief vo_desktop — алгоритм vo на ПК: те же файлы src/vo (фазовая корреляция и путь), что и на
  *        плате, но кадры — из синтетического пролёта над снимком земли или из видеофайла.
  *
  * Зачем: на ПК можно остановить кадр, пройти по шагам, поменять параметры и сразу увидеть
  * результат; а на синтетике путь камеры известен точно — видно, на сколько ошибся алгоритм.
- * KLT здесь считает OpenCV (как `vo -cpu` на плате; результаты RVE совпадают до сотых пикселя).
  *
  * Запуск (из папки проекта, после ./desktop/build.sh):
  *   ./desktop/build/vo_desktop [ключи]              — все настройки из ОДНОГО файла desktop/vo_desktop.cfg
@@ -48,10 +47,11 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/videoio.hpp>
 #include "tracker.h"
+#include "board_timing.h"
 #include "overlay.h"
 #include "synth.h"
 #include "remote.h"
-#include "feature_grid.h"
+
 
 #define DISP_W     1280     ///< ширина окна с кадром, пикселей
 #define LOG_DIR    "logs"   ///< папка логов рядом с папкой сборки: desktop/logs
@@ -266,14 +266,14 @@ int main(int argc0, char **argv0)
     double dur = -1, fps = 30;
     int gui = 1;
     const char *board_host = NULL;  // ПК: трекер — на плате по этому адресу (кадры по сети, scripts/synth_usb.sh)
-    int rve_mineig = 100;           // порог «цепкости» RVE (на ПК — передаётся плате при --board)
     int prefilter = 0;              // >= 3 — сгладить кадр фильтром Гаусса K×K до трекера (против шума камеры)
-    int realtime = 0;               // --board: 1 — «как камера» (плата моделирует камеру 30 к/с с пропусками кадров)
+    int realtime = 0;               // Очередь камеры: на ПК по профилю RV1106, на плате по измеренному времени.
     int cam_queue = 4;              // …очередь камеры, кадров
     float prep_ms = 4;              // …время подготовки кадра в vo (RGA), мс
     int gyro = 0;       // 1 — трекер получает углы эмулированного гироскопа (включают ключи --gyro-…)
     int gyro_set = -1;  // --gyro 1 / 0 — явно включить или выключить (сильнее, чем --gyro-…); -1 — не задано
     double input_height=-1; ///< Явная высота для испытания диспетчера; не читается из MP4.
+    bool lap_plan = false;          // Только геометрия восьмёрки для калькулятора стенда.
     int nolog = 0;      // 1 — не писать логи в desktop/logs
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -285,13 +285,13 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "-w")) { sp.w = atoi(v); i++; }
         else if (!strcmp(a, "-h")) { sp.h = atoi(v); i++; }
         else if (!strcmp(a, "--scale")) { sp.scale = (float)atof(v); i++; }
+        else if (!strcmp(a, "--lap-plan")) lap_plan = true;
         else if (!strcmp(a, "--period")) { sp.period = atof(v); i++; }
         else if (!strcmp(a, "--rot")) { sp.rot_deg = atof(v); i++; }
         else if (!strcmp(a, "--size")) { sp.size = atof(v); i++; }
         else if (!strcmp(a, "--blur")) { sp.blur = atof(v); i++; }
         else if (!strcmp(a, "--blur-k")) { sp.blur_k = atoi(v); i++; }
         else if (!strcmp(a, "--prefilter")) { prefilter = atoi(v); i++; }
-        else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); i++; }   // только для платы (--board)
         else if (!strcmp(a, "--noise")) { sp.noise = atof(v); i++; }
         else if (!strcmp(a, "--shake")) { sp.shake = atof(v); i++; }
         else if (!strcmp(a, "--shake-rot")) { sp.shake_rot = atof(v); i++; }
@@ -307,18 +307,11 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--gyro-noise")) { sp.gyro_noise = atof(v); gyro = 1; i++; }
         else if (!strcmp(a, "--gyro-bias")) { sp.gyro_bias = atof(v); gyro = 1; i++; }
         else if (!strcmp(a, "--nolog")) nolog = onoff(argv, argc, i);
-        else if (!strcmp(a, "--rot-max")) { tracker_params()->rot_max_deg = (float)atof(v); i++; }
-        else if (!strcmp(a, "--min-keep")) { tracker_params()->min_keep = atoi(v); i++; }
-        else if (!strcmp(a, "--shift-frac")) { tracker_params()->shift_frac = (float)atof(v); i++; }
-        else if (!strcmp(a, "--rve-guess")) tracker_params()->shift_only_guess = onoff(argv, argc, i);
-        else if (!strcmp(a, "--fill-async")) tracker_params()->fill_async = onoff(argv, argc, i);
-        else if (!strcmp(a, "--auto-tune")) tracker_params()->auto_tune = onoff(argv, argc, i);
-        else if (!strcmp(a, "--heading-imu")) tracker_params()->heading_imu = onoff(argv, argc, i);
-        else if (!strcmp(a, "--fdw")) { features_params()->detect_w = atoi(v); i++; }
-        else if (!strcmp(a, "--fq")) { features_params()->quality = (float)atof(v); i++; }
-        else if (!strcmp(a, "--fcq")) { features_params()->cell_quality = (float)atof(v); i++; }
-        else if (!strcmp(a, "--feig")) { features_params()->min_eig = (float)atof(v); i++; }
-        else if (!strcmp(a, "--fedge")) { features_params()->edge_ratio = (float)atof(v); i++; }
+        else if (!strcmp(a,"--rve-guess") || !strcmp(a,"--fill-async") ||
+                 !strcmp(a,"--auto-tune") || !strcmp(a,"--heading-imu")) onoff(argv,argc,i);
+        else if (!strcmp(a,"--rot-max") || !strcmp(a,"--min-keep") || !strcmp(a,"--shift-frac") ||
+                 !strcmp(a,"--fdw") || !strcmp(a,"--fq") || !strcmp(a,"--fcq") ||
+                 !strcmp(a,"--feig") || !strcmp(a,"--fedge") || !strcmp(a,"--rve-mineig")) ++i;
         else if (!strcmp(a, "--crop")) { sscanf(v, "%d,%d,%d,%d", &sp.crop[0], &sp.crop[1], &sp.crop[2], &sp.crop[3]); i++; }
         else if (!strcmp(a, "--dur")) { dur = atof(v); i++; }
         else if (!strcmp(a, "--fps")) { fps = atof(v); i++; }
@@ -331,6 +324,11 @@ int main(int argc0, char **argv0)
         else if (a[0] != '-') input = a;
         else { fprintf(stderr, "unknown option %s\n", a); return 1; }
     }
+    if (realtime && (cam_queue < 1 || !std::isfinite(prep_ms) || prep_ms < 0 ||
+                     !std::isfinite(fps) || fps <= 0)) {
+        fprintf(stderr, "camera model requires queue >= 1, finite prep >= 0 and fps > 0\n");
+        return 1;
+    }
     if (gyro_set >= 0) gyro = gyro_set;
     if (!input) {
         fprintf(stderr, "usage: vo_desktop <map.jpg | video.mp4> [options] (see vo_desktop.cpp)\n");
@@ -338,6 +336,12 @@ int main(int argc0, char **argv0)
     }
     sp.w &= ~1;
     sp.h &= ~1;     // чётные размеры — для рисования в NV12
+
+    if (lap_plan) {
+        if (synth_open(input, sp) < 0) return 1;
+        printf("%.12f\n", synth_lap_length_px());
+        return 0;
+    }
 
     // Логи: desktop/logs/<дата_время>_<снимок>.txt (команда + итог) и .csv (все кадры).
     std::string csv_auto;
@@ -367,7 +371,7 @@ int main(int argc0, char **argv0)
     // Источник кадров: видео (по расширению) или пролёт над снимком.
     const char *ext = strrchr(input, '.');
     int is_video = ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".avi") || !strcasecmp(ext, ".mkv") ||
-                           !strcasecmp(ext, ".mov") || !strcasecmp(ext, ".h264"));
+                           !strcasecmp(ext, ".mov") || !strcasecmp(ext, ".h264") || !strcasecmp(ext, ".h265"));
     cv::VideoCapture cap;
     if (is_video) {
         if (!cap.open(input)) { fprintf(stderr, "cannot open video %s\n", input); return 1; }
@@ -389,10 +393,9 @@ int main(int argc0, char **argv0)
         if (!csv) { perror(csv_path); return 1; }
         fprintf(csv, "frame,t,true_x,true_y,true_psi_deg,vo_x,vo_y,vo_psi_deg,err_px,mode,points,tracked,inliers,refs,"
                      "true_roll_deg,true_pitch_deg,step_err_x,step_err_y,step_err_psi_deg,true_speed_px,cells,rms,"
-                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms,noise\n");
+                     "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms,noise,tracker_ms,rv1106_est_ms\n");
     }
 
-    tracker_use_rve(NULL, NULL);    // KLT — OpenCV, без железа платы
     // --board: трекер — на плате; ПК только рисует кадры, шлёт их и принимает результат.
     int bfd = -1;
     TrackerState rst = TrackerState();          // результат платы на этом кадре
@@ -402,21 +405,37 @@ int main(int argc0, char **argv0)
     double rt_lat_sum = 0, rt_lat_max = 0;      // …задержка «съёмка → результат», мс
     int    frame_dropped = 0;                   // этот кадр пропущен (для CSV)
     float  frame_lat = 0;                       // задержка этого кадра, мс (для CSV)
+    const bool model = realtime && !board_host;
+    BoardTiming timing;
+    double model_ms_sum = 0, model_ms_max = 0;
+    if (model)
+        say("  RV1106 timing model: recorded timing series, queue %d, prep %.1f ms; "
+            "phase width %d (%s), estimated board time excludes PC rendering\n",
+            cam_queue, prep_ms, tracker_params()->phase_width,
+            tracker_params()->phase_width == 64 || tracker_params()->phase_width == 128
+                ? "profile width" : "estimated width");
     if (board_host) {
         // Плата могла только что запустить vo_synth (переборы запускают его на каждый прогон) — пробуем до 10 с.
         for (int k = 0; k < 100 && (bfd = remote_connect(board_host, REMOTE_PORT, k < 99)) < 0; k++) usleep(100000);
         if (bfd < 0) { fprintf(stderr, "cannot connect to the board %s:%d (is vo_synth --listen running?)\n", board_host, REMOTE_PORT); return 1; }
         remote_mode = 1;
         // Настройки трекера и поиска — плате: она считает с теми же, что заданы здесь.
-        const FeatureParams *fp = features_params();
         const TrackerParams *tp = tracker_params();
-        RemoteConfig c = { REMOTE_CONFIG_MAGIC, fp->detect_w, fp->quality, fp->cell_quality, fp->min_eig, fp->edge_ratio,
-                           tp->rot_max_deg, tp->shift_frac, tp->min_keep, tp->shift_only_guess, tp->fill_async,
-                           tp->auto_tune, rve_mineig, realtime, cam_queue,
-                           tp->algorithm,tp->phase_width,tp->heading_imu,tp->height_threshold,
-                           tp->phase_response,tp->phase_overlap,tp->phase_crop,tp->phase_psr,prep_ms };
-        if (remote_send(bfd, &c, sizeof(c)) < 0) { fprintf(stderr, "board: cannot send settings\n"); return 1; }
-        say("  KLT: RVE on the board %s (frames over the network), RVE MinEigThr %d, %s\n", board_host, rve_mineig,
+        RemoteConfig c{};
+        c.magic=REMOTE_CONFIG_MAGIC;
+        c.algorithm=VO_PHASE;
+        c.phase_width=tp->phase_width;
+        c.phase_response=tp->phase_response;
+        c.phase_overlap=tp->phase_overlap;
+        c.phase_crop=tp->phase_crop;
+        c.phase_psr=tp->required_phase_psr();
+        c.realtime=realtime;
+        c.cam_queue=cam_queue;
+        c.prep_ms=prep_ms;
+        if (tp->tilt_filter_ms > 0) c.magic = REMOTE_CONFIG_TILT_MAGIC;
+        if (remote_send(bfd, &c, sizeof(c)) < 0 ||
+            (c.magic == REMOTE_CONFIG_TILT_MAGIC && remote_send(bfd, &tp->tilt_filter_ms, sizeof(float)) < 0)) { fprintf(stderr, "board: cannot send settings\n"); return 1; }
+        say("  Phase tracker on board %s (frames over the network), %s\n", board_host,
             realtime ? cv::format("like a camera (%.0f frames/s, queue %d, prep %.1f ms)", fps, cam_queue, prep_ms).c_str()
                      : "every frame (lockstep)");
     }
@@ -439,9 +458,9 @@ int main(int argc0, char **argv0)
     double prev_tpsi = 0, prev_epsi = 0;
     double last_epsi = 0;                   // ошибка курса за последний шаг, ° (для CSV)
     // Разбор дрейфа: ошибки шагов по группам кадров (их векторная сумма по всем группам = итоговая ошибка).
-    enum { G_OK, G_SWITCH, G_PRED, G_LOST, G_RESET, G_N };
+    enum { G_OK, G_SWITCH, G_PRED, G_LOST, G_RESET, G_DROP, G_N };
     static const char *grp_name[G_N] = { "OK", "OK + new reference", "PRED (coarse/prediction)", "LOST (dead reckoning)",
-                                         "LOST + reference reset" };
+                                         "LOST + reference reset", "camera queue full" };
     cv::Point2d grp_err[G_N];               // сумма ошибок шагов (вектор), px
     double grp_abs[G_N] = { 0 }, grp_psi[G_N] = { 0 };  // сумма модулей ошибок шагов, px; сумма ошибок курса, °
     int    grp_n[G_N] = { 0 };
@@ -479,14 +498,14 @@ int main(int argc0, char **argv0)
         if (prefilter >= 3) cv::GaussianBlur(gray, gray, cv::Size(prefilter | 1, prefilter | 1), 0);
 
         cv::Mat in = gray;          // кадр для трекера
-        int slot = -1;              // его ячейка RVE (-1 — ПК, KLT на OpenCV)
         ImuSample imu = {};
         if (gyro) {
             SynthImu g = synth_imu(t);
             imu = { 1, g.roll, g.pitch, g.yaw };
         }
         int64 tt0 = cv::getTickCount();
-        double tt;                  // время трекера на кадр, мс
+        double board_estimate = 0;
+        double tt = 0;              // измеренное время трекера на обработанном кадре, мс
         if (bfd >= 0) {
             // Кадр на плату, ответ — состояние её трекера и точки.
             RemoteFrame h = { REMOTE_FRAME_MAGIC, in.cols, in.rows, 0, t, gyro ? (float)synth_focal() : 0.0f,
@@ -513,19 +532,39 @@ int main(int argc0, char **argv0)
             }
             frame_lat = lat;
             tt = ms_board;
+        } else if (model && !timing.accepts(t * 1000, cam_queue)) {
+            frame_dropped = 1;
+            frame_lat = 0;
+            ++rt_dropped;
         } else {
-            tracker_update(in,slot,t,imu.valid?&imu:NULL,input_height);
+            frame_dropped = 0;
+            tracker_update(in,-1,t,imu.valid?&imu:NULL,input_height);
             tt = (cv::getTickCount() - tt0) * 1000.0 / cv::getTickFrequency();
+            if (model) {
+                const TrackerState *state = tracker_state();
+                const double cost = state->no_height ? 0.0 :
+                    board_tracker_ms(timing.processed, state->algorithm == VO_PHASE, imu.valid,
+                                     in.cols, in.rows, tracker_params()->phase_width);
+                board_estimate = cost;
+                model_ms_sum += cost;
+                model_ms_max = std::max(model_ms_max, cost);
+                frame_lat = timing.finish(t * 1000, cost + prep_ms);
+                rt_lat_sum += frame_lat;
+                rt_lat_max = std::max(rt_lat_max, double(frame_lat));
+            }
         }
         const TrackerState *tsn = bfd >= 0 ? &rst : tracker_state();
         t_trk_sum += tt;
         t_trk_max = std::max(t_trk_max, tt);
-        t_klt_sum += tsn->ms_klt;
-        t_fill_sum += tsn->ms_fill;
-        t_bg_sum += tsn->ms_fill_bg;
-        t_coarse_sum += tsn->ms_coarse;
-        if (tsn->noise >= 0) { noise_sum += tsn->noise; noise_n++; }
+        if (!frame_dropped) {
+            t_klt_sum += tsn->ms_klt;
+            t_fill_sum += tsn->ms_fill;
+            t_bg_sum += tsn->ms_fill_bg;
+            t_coarse_sum += tsn->ms_coarse;
+            if (tsn->noise >= 0) { noise_sum += tsn->noise; noise_n++; }
+        }
         const TrackerState *ts = tsn;
+        const char *frame_mode = frame_dropped ? "DROP" : mode_name[ts->mode];
         est_path.push_back(cv::Point2d(ts->X, ts->Y));
 
         double err = 0;
@@ -553,6 +592,7 @@ int main(int argc0, char **argv0)
             int switched = ts->refs != prev_refs;
             int g = ts->mode == TM_OK ? (switched ? G_SWITCH : G_OK) : ts->mode == TM_PRED ? G_PRED :
                     (switched ? G_RESET : G_LOST);
+            if (frame_dropped) g = G_DROP;
             if (i > 0) {
                 grp_err[g] += e_step;
                 grp_abs[g] += jump;
@@ -564,7 +604,7 @@ int main(int argc0, char **argv0)
                     b.frame = i;
                     snprintf(b.info, sizeof(b.info), "step err %.2f px, psi %+.2f deg | %s, pts %d found %d inl %d cells %d rms %.2f, "
                              "true step %.1f px, roll %+.1f, ref age %d%s%s, coarse %s",
-                             jump, e_psi, mode_name[ts->mode], ts->points, ts->tracked, ts->m.inliers, ts->cells, ts->m.rms,
+                             jump, e_psi, frame_mode, ts->points, ts->tracked, ts->m.inliers, ts->cells, ts->m.rms,
                              speed, tp.roll * 180 / M_PI, ts->ref_age, switched ? " NEW REF: " : "",
                              switched && ts->ref_why ? ts->ref_why : "", ts->coarse == 1 ? "ok" : ts->coarse == 2 ? "fail" : "-");
                     worst.push_back(b);
@@ -595,7 +635,7 @@ int main(int argc0, char **argv0)
             }
         }
         // Самая длинная серия кадров LOST (движение в это время теряется).
-        lost_run = ts->mode == TM_LOST ? lost_run + 1 : 0;
+        lost_run = !frame_dropped && ts->mode == TM_LOST ? lost_run + 1 : 0;
         if (lost_run > lost_run_max) { lost_run_max = lost_run; lost_run_frame = i - lost_run + 1; }
         n++;
         if (csv) {
@@ -608,14 +648,14 @@ int main(int argc0, char **argv0)
                 spd = hypot(truth_path[k2].x - truth_path[k2 - 1].x, truth_path[k2].y - truth_path[k2 - 1].y);
             }
             fprintf(csv, "%d,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%d,%.3f,"
-                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d,%d,%.1f,%.2f\n", i, t, pp.x, pp.y,
-                    pp.psi * 180 / M_PI, ts->X, ts->Y, ts->psi * 180 / M_PI, err, mode_name[ts->mode],
+                         "%d,%s,%s,%.2f,%.2f,%.3f,%.2f,%.2f,%.3f,%d,%.3g,%d,%d,%.1f,%.2f,%.3f,%.3f\n", i, t, pp.x, pp.y,
+                    pp.psi * 180 / M_PI, ts->X, ts->Y, ts->psi * 180 / M_PI, err, frame_mode,
                     ts->points, ts->tracked, ts->m.inliers, ts->refs, pp.roll * 180 / M_PI, pp.pitch * 180 / M_PI,
                     sx, sy, last_epsi, spd, ts->cells, ts->m.rms, ts->ref_age,
                     ts->ref_age == 0 && ts->ref_why ? ts->ref_why : "-",
                     ts->coarse == 1 ? "ok" : ts->coarse == 2 ? "fail" : "-",
                     ts->guess.dx, ts->guess.dy, ts->guess.theta * 180 / M_PI, ts->m.dx, ts->m.dy, ts->m.theta * 180 / M_PI, ts->imu,
-                    ts->feig, ts->fdw, frame_dropped, frame_lat, ts->noise);
+                    ts->feig, ts->fdw, frame_dropped, frame_lat, ts->noise, tt, board_estimate);
             if (i % 10 == 0) fflush(csv);   // CSV читают на ходу (веб-интерфейс рисует путь) — не копить долго
         }
 
@@ -653,17 +693,21 @@ int main(int argc0, char **argv0)
     say("frames %d (%.1f s): OK %.1f %%, PRED %d, LOST %d (longest %d frames from frame %d), reference frames %d\n",
            n, n / fps, n > 1 ? 100.0 * ts->frames_ok / (n - 1) : 0, ts->frames_pred, ts->frames_lost,
            lost_run_max, lost_run_frame, ts->refs);
-    if (n > 0)
+    const int processed = n - rt_dropped;
+    if (processed > 0)
         say("tracker time per frame: %.1f ms avg, %.1f ms max (klt %.1f, coarse %.1f, fill %.1f, fill in background %.1f); "
-            "rendering the synthetic frame %.1f ms\n", t_trk_sum / n, t_trk_max, t_klt_sum / n, t_coarse_sum / n,
-            t_fill_sum / n, t_bg_sum / n, t_render_sum / n);
+            "rendering the synthetic frame %.1f ms\n", t_trk_sum / processed, t_trk_max, t_klt_sum / processed, t_coarse_sum / processed,
+            t_fill_sum / processed, t_bg_sum / processed, t_render_sum / n);
     if (noise_n > 0)
         say("noise estimate (conditions analyzer, MAD): %.2f avg, %.2f last%s\n", noise_sum / noise_n, ts->noise,
             is_video ? "" : cv::format(" (synthetic noise is %.2f)", sp.noise).c_str());
     if (bfd >= 0 && n > 0)
         say("board round trip per frame (send frame + track + reply): %.1f ms avg -> %.1f frames/s\n",
             rtt_sum / n, 1000.0 * n / std::max(rtt_sum, 1.0));
-    if (bfd >= 0 && realtime && n > 0)
+    if (model && processed > 0)
+        say("RV1106 estimated tracker time: %.2f ms avg, %.2f ms max (PC tracker measured separately)\n",
+            model_ms_sum / processed, model_ms_max);
+    if (realtime && n > 0)
         say("like a camera: %d of %d frames dropped (%.1f %%), latency (capture -> result) %.0f ms avg, %.0f ms max\n",
             rt_dropped, n, 100.0 * rt_dropped / n, n > rt_dropped ? rt_lat_sum / (n - rt_dropped) : 0, rt_lat_max);
     if (!is_video && n > 1) {
@@ -683,6 +727,7 @@ int main(int argc0, char **argv0)
         say("  %-24s %6s %14s %16s %14s\n", "group", "frames", "net error, px", "sum |step|, px", "heading, deg");
         cv::Point2d tot(0, 0);
         for (int g = 0; g < G_N; g++) {
+            if (g == G_DROP && !realtime) continue;
             tot += grp_err[g];
             say("  %-24s %6d %14.1f %16.1f %+14.2f\n", grp_name[g], grp_n[g], hypot(grp_err[g].x, grp_err[g].y),
                    grp_abs[g], grp_psi[g]);

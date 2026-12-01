@@ -5,12 +5,11 @@
 case "$1" in
     start)
         if [ -f /userdata/flight.enable ] && [ -x /userdata/flight_run.sh ]; then
-            /userdata/flight_run.sh > /dev/null 2>&1 &
+            exec /userdata/flight_control.sh start
         fi
         ;;
     stop)
-        touch /tmp/flight.stop
-        killall -INT vo 2>/dev/null
+        exec /userdata/flight_control.sh stop
         ;;
     *)
         echo "Usage: $0 {start|stop}"

@@ -1,0 +1,64 @@
+<!-- Вкладка «Плата» — подключается в templates/index.html -->
+<section id="tab-board" class="tab active">
+  <div class="grid">
+    <div class="card">
+      <h2>Программа</h2>
+      <p class="muted">Собрана: <b id="t-build">—</b> · ПК-стенд: <b id="t-desktop">—</b> · vo.cfg: <b id="t-cfg">—</b></p>
+      <div class="buttons">
+        <button class="primary" data-action="build">Собрать (Release)</button>
+        <button data-action="build_debug">Собрать (Debug)</button>
+        <button data-action="deploy">Залить на плату</button>
+        <button data-action="send_cfg">Отправить vo.cfg</button>
+        <button data-action="build_desktop">Собрать ПК-стенд</button>
+      </div>
+      <h2>Запуск</h2>
+      <label class="field">Дополнительные ключи (поверх vo.cfg)
+        <input id="keys" placeholder="например: -fdw 640 -rve-mineig 30">
+      </label>
+      <label class="check"><input type="checkbox" id="rec"> записать видео в video/
+        <input id="rec-name" placeholder="имя (по умолчанию debug_дата_время)"></label>
+      <div class="buttons">
+        <button class="primary" id="btn-stream">▶ Запустить с видео</button>
+        <button id="btn-run">Запустить без видео</button>
+        <button class="danger" id="btn-stop">■ Остановить</button>
+      </div>
+      <p class="muted small">На время просмотра автономная запись полёта останавливается; автозапуск после включения питания сохраняется. Перед запуском на плату копируются свежие build/vo и vo.cfg. Связь — через USB, если
+        плата там видна (быстрее), иначе Wi-Fi.</p>
+    </div>
+
+    <div class="card video-card">
+      <h2>Видео с платы <span id="v-state" class="muted small"></span></h2>
+      <div class="video-box"><img id="video" alt=""><div id="video-empty">Видео не запущено</div></div>
+      <pre id="v-last" class="status-line"></pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Полётный контроллер — в реальном времени <span id="mv-state" class="muted small"></span></h2>
+    <div class="mav-live">
+      <canvas id="mv-horizon" width="240" height="240" title="авиагоризонт: крен — наклон линии, тангаж — её сдвиг"></canvas>
+      <div>
+        <div id="mv-tiles" class="tiles"></div>
+        <div class="buttons">
+          <button id="mv-listen" title="если vo не запущена: на плате 2 мин работает mav_test (порт и скорость — из vo.cfg)">Слушать контроллер (без vo)</button>
+        </div>
+        <p class="muted small">Показания идут от <code>vo</code> (запись полёта / запуск), а если она не запущена — от
+          <code>mav_test</code> по кнопке. Проверка: наклонить сборку вправо — крен растёт (+), нос вверх — тангаж
+          растёт (+), поднять на 1 м — высота +1 м. Курс без компаса медленно уплывает.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Лазерная линейка JC02-1 <span id="m01-state" class="muted small">· проверка связи</span></h2>
+    <p>Расстояние до поверхности: <strong id="m01-distance">—</strong></p>
+    <p>Обмен по UART3 · время от загрузки платы</p>
+    <pre id="m01-trace" aria-label="Последняя команда и последние ответы UART3">Ожидание пакетов…</pre>
+    <div class="buttons"><button id="m01-listen">Слушать линейку (без vo)</button></div>
+  </div>
+
+  <div class="card">
+    <h2>Лог <span id="job-name" class="muted small"></span></h2>
+    <pre id="log" class="log"></pre>
+  </div>
+</section>

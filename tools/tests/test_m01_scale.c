@@ -24,6 +24,12 @@ int main(void)
     h.samples[2]=(M01Reading){3.1,1100};
     assert(isnan(m01_interval_scale(&h,1.6,2)));
     h.samples[2]=(M01Reading){2,1000};
-    assert(fabs(m01_interval_scale(&h,1.25,1.75)-1.075)<1e-8);
+    assert(fabs(m01_recent_scale(&h,2)-1.010)<1e-8);
+    assert(fabs(m01_interval_scale(&h,1.25,1.75)-1.07625)<1e-8);
+    h.samples[2].session = 1;
+    assert(isnan(m01_recent_scale(&h,2)));
+    h.samples[3]=(M01Reading){2.1,1050,1,2};
+    h.count=4;
+    assert(fabs(m01_recent_scale(&h,2.1)-1.05)<1e-8);
     return 0;
 }

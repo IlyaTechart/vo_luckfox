@@ -1,0 +1,17 @@
+<!-- Вкладка «Настройки платы» — подключается в templates/index.html -->
+<section id="tab-cfg" class="tab">
+  <div class="card">
+    <div class="row-between">
+      <h2>vo.cfg <span class="muted small" id="cfg-time"></span></h2>
+      <div class="buttons">
+        <button id="cfg-reload">Перечитать</button>
+        <button id="cfg-raw-toggle">Текстом</button>
+        <button id="cfg-save">Сохранить</button>
+        <button class="primary" id="cfg-send">Сохранить и отправить на плату</button>
+      </div>
+    </div>
+    <p class="muted small">Значения применяются при следующем запуске vo. Изменённые поля подсвечены.</p>
+    <div id="cfg-form"></div>
+    <textarea id="cfg-raw" class="hidden" spellcheck="false"></textarea>
+  </div>
+</section>

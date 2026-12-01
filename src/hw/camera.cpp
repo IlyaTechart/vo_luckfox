@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/videodev2.h>
@@ -32,10 +34,22 @@ static MB_BLK  blks[NUM_BUFS];              ///< буферы кадров (ка
 static int     fd = -1;                     ///< дескриптор /dev/video0 (-1 — не открыт)
 static double  stamps[NUM_BUFS];            ///< время съёмки кадра в каждом буфере, секунды
 
+int camera_profile_ready(const char *model)
+{
+    const char *driver = strcmp(model, "imx290") == 0
+        ? "/sys/bus/i2c/drivers/imx290/4-001a"
+        : "/sys/bus/i2c/drivers/veyecam2m/4-003b";
+    if (access(driver, F_OK) == 0) return 1;
+    fprintf(stderr, "Camera %s unavailable (%s). Check CSI and reboot after changing -camera.\n", model, driver);
+    return 0;
+}
+
 int camera_open(void)
 {
-    fd = open(DEV_NAME, O_RDWR);
-    if (fd < 0) { perror("open " DEV_NAME); return -1; }
+    const bool raw = access("/sys/bus/i2c/drivers/imx290/4-001a", F_OK) == 0;
+    const char *device = raw ? "/dev/v4l/by-path/platform-rkisp-vir0-video-index1" : DEV_NAME;
+    fd = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { perror(device); return -1; }
 
     // Формат кадра: UYVY 1920×1080. Драйвер rkcif понимает только «многоплоскостной»
     // вариант API (MPLANE), поэтому везде V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE.
@@ -48,6 +62,13 @@ int camera_open(void)
     fmt.fmt.pix_mp.field       = V4L2_FIELD_NONE;
     fmt.fmt.pix_mp.num_planes  = 1;
     if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) { perror("VIDIOC_S_FMT"); return -1; }
+    if (fmt.fmt.pix_mp.width != CAM_W || fmt.fmt.pix_mp.height != CAM_H ||
+        fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_UYVY || fmt.fmt.pix_mp.num_planes != 1 ||
+        fmt.fmt.pix_mp.plane_fmt[0].bytesperline < CAM_W * 2) {
+        fprintf(stderr, "%s: expected single-plane UYVY %dx%d, got %ux%u fourcc %#x\n",
+                device, CAM_W, CAM_H, fmt.fmt.pix_mp.width, fmt.fmt.pix_mp.height, fmt.fmt.pix_mp.pixelformat);
+        return -1;
+    }
     int stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     // rkcif требует буфер на высоту, округлённую вверх до кратной 16 (1088 строк),
     // иначе VIDIOC_QBUF вернёт EINVAL.
@@ -57,7 +78,8 @@ int camera_open(void)
     // каждым чтением кэш надо обновлять (см. camera_get).
     MB_POOL_CONFIG_S pc;
     memset(&pc, 0, sizeof(pc));
-    pc.u64MBSize   = size;
+    pc.u64MBSize   = size < fmt.fmt.pix_mp.plane_fmt[0].sizeimage ? fmt.fmt.pix_mp.plane_fmt[0].sizeimage : size;
+    size = pc.u64MBSize;
     pc.u32MBCnt    = NUM_BUFS;
     pc.enAllocType = MB_ALLOC_TYPE_DMA;
     pc.enRemapMode = MB_REMAP_MODE_CACHED;
@@ -75,7 +97,7 @@ int camera_open(void)
     for (int i = 0; i < NUM_BUFS; i++) {
         blks[i] = RK_MPI_MB_GetMB(pool, size, RK_TRUE);
         if (!blks[i]) { fprintf(stderr, "RK_MPI_MB_GetMB failed\n"); return -1; }
-        camera_put(i);      // пустой буфер — в очередь камеры
+        if (camera_put(i) < 0) return -1;
     }
 
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -83,8 +105,14 @@ int camera_open(void)
     return stride;
 }
 
-int camera_wait(void)
+int camera_wait(int timeout_ms)
 {
+    pollfd camera = {fd, POLLIN, 0};
+    int ready = poll(&camera, 1, timeout_ms);
+    if (ready < 0) return -1;
+    if (ready == 0) { errno = EAGAIN; return -1; }
+    if (!(camera.revents & POLLIN)) { errno = EIO; return -1; }
+
     // VIDIOC_DQBUF: забрать у камеры заполненный буфер. Если кадра ещё нет — ждём.
     struct v4l2_buffer buf;
     struct v4l2_plane  planes[1];
@@ -119,7 +147,7 @@ int camera_fd(int index)
     return RK_MPI_MB_Handle2Fd(blks[index]);
 }
 
-void camera_put(int index)
+int camera_put(int index)
 {
     // VIDIOC_QBUF: отдать буфер камере (её dma-buf дескриптор и размер).
     struct v4l2_buffer buf;
@@ -133,11 +161,17 @@ void camera_put(int index)
     buf.length   = 1;
     planes[0].m.fd   = RK_MPI_MB_Handle2Fd(blks[index]);
     planes[0].length = RK_MPI_MB_GetSize(blks[index]);
-    if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) perror("VIDIOC_QBUF");
+    int result;
+    do {
+        result = ioctl(fd, VIDIOC_QBUF, &buf);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) perror("VIDIOC_QBUF");
+    return result;
 }
 
 int camera_set_mono(int mono)
 {
+    if (access("/sys/bus/i2c/drivers/imx290/4-001a", F_OK) == 0) { errno = ENOTSUP; return -1; }
     // /dev/i2c-4 — шина I2C как файл. Адрес 0x3b уже «занят» драйвером камеры, поэтому
     // I2C_SLAVE_FORCE: писать мимо драйвера (он сам этот регистр не трогает).
     int f = open(I2C_DEV, O_RDWR);

@@ -27,10 +27,16 @@
 ## Где что лежит
 
 ```
-src/app/vo_main.cpp   программа vo на плате: главный цикл, vo.cfg, отладочное видео   (см. src/vo, src/hw CLAUDE.md)
+src/app/vo_launch.cpp  точка входа vo, выбирает vo_phase, vo_klt или vo_ccorr по -vo-mode в vo.cfg
+src/app/vo_main.cpp   общий главный цикл бортовых трекеров на плате, запись и отладочное видео   (см. src/vo, src/hw CLAUDE.md)
+src/app/vo_session.cpp   блокировка сеанса и время жизни клиентов обоих датчиков
+src/app/flight_controller_main.cpp, src/app/rangefinder_main.c   владельцы UART и журналов датчиков
 src/app/vo_synth_main.cpp  vo_synth на плате: только --listen 9000 (кадры с ПК-стенда, настройки тоже с ПК)
-src/hw/               железо: camera (V4L2), rga_prep (RGA), rve_lk (RVE/KLT), h264enc (кодер) — src/hw/CLAUDE.md
-src/vo/               алгоритм: feature_grid, motion (RANSAC), tracker, conditions (анализатор: шум) — src/vo/CLAUDE.md
+src/hw/               железо: camera (V4L2), rga_prep (RGA), rve_lk (RVE/KLT), h265enc (кодер) — src/hw/CLAUDE.md
+src/vo_phase/         бортовая фазовая корреляция и подготовка малой копии RGA
+src/vo_ccorr/         пространственная кросс-корреляция OpenCV (ZNCC), план аппаратного варианта в README.md
+src/vo_klt/           бортовой KLT, сетка точек, RANSAC и адаптер пирамид RVE
+src/vo/               общие контракты, IMU, масштаб пути по высоте и совместимые пути исходников для стенда
 src/debug/overlay     пометки на кадре (NV12)
 desktop/              ПК-стенд vo_desktop (синтетика, видео, --board), sweep.py, explore.py — desktop/CLAUDE.md
 tools/webui/          веб-интерфейс (Flask): ./scripts/webui.sh → http://localhost:8080 — tools/webui/CLAUDE.md
@@ -42,6 +48,8 @@ third_party/          opencv-mobile 4.13 (static): core imgproc features2d video
 
 ## Документы (читать по необходимости)
 
+Начинайте с [указателя документации](docs/README.md). Новые отчёты экспериментов помещайте в `docs/research/`, описания снятого оборудования и прежних версий — в `docs/archive/`.
+
 | Документ | Когда читать |
 |---|---|
 | `docs/findings.md` | **перед** выбором настроек, переборов, следующих шагов: действующие выводы экспериментов |
@@ -50,7 +58,7 @@ third_party/          opencv-mobile 4.13 (static): core imgproc features2d video
 | `docs/board.md` | плата, UART, Wi-Fi, камера VEYE (выдержка, ч/б), SDK и прошивка, связанный проект, литература |
 | `docs/algorithm.md` | точное описание алгоритма vo (обновлять при изменениях обработки) |
 | `docs/vo_simple.md`, `docs/system.md` | для пользователя: алгоритм простыми словами; как устроена система и веб-интерфейс |
-| `docs/literature_review.md` | что брать из статей (план этапов 5–14) |
+| `docs/research/literature_review.md` | что брать из статей (план этапов 5–14) |
 
 ## Главные команды (из корня проекта, WSL)
 
@@ -66,7 +74,7 @@ BUILD_TYPE=Release ./scripts/build.sh   # сборка для платы (vo, vo
 
 ## Плата: доступ
 
-- `ssh luckfox-usb` (USB-сеть 172.32.0.93, быстрее) или `ssh luckfox` (Wi-Fi 192.168.10.141); root, ключ WSL.
+- `ssh luckfox-usb` (USB-сеть 172.32.0.93, быстрее) или `ssh luckfox` (Wi-Fi 192.168.50.1); root, ключ WSL.
 - Программы в `/userdata` (`/tmp` — в RAM, большое не писать). busybox sh, **нет `timeout`**; многострочное —
   `ssh luckfox 'sh -s' <<'EOF' … EOF`. Порт **5555 занят adbd** (свои соединения — 9000).
 - После прошивки: `ssh-keygen -R 192.168.10.141`, ключ подтверждает пользователь (отключать проверку ключа нельзя).

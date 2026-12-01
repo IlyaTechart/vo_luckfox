@@ -1,0 +1,23 @@
+# Что не хранить в git: всё, что пересоздаётся само или слишком велико.
+
+# Сборка (программы для платы и ПК-стенд) — ./scripts/build.sh, ./desktop/build.sh
+build/
+desktop/build/
+
+# Логи прогонов стенда, переборы, исследования (большие CSV/JSONL)
+desktop/logs/
+
+# Записи видео с платы
+video/
+
+# Веб-интерфейс: окружение Python (создаёт ./scripts/webui.sh) и кэш превью снимков
+tools/webui/.venv/
+tools/webui/.cache/
+__pycache__/
+*.pyc
+
+# Служебные файлы Windows (появляются при копировании файлов из браузера/проводника)
+*Zone.Identifier
+
+# Личные настройки Claude Code на этом компьютере
+.claude/settings.local.json

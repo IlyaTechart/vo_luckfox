@@ -2,7 +2,10 @@
  * @brief Проверка TIMESYNC на ПК: фильтр и настоящий поток MAVLink через псевдо-UART.
  * Запуск: desktop/build/mav_sync_test. Плата не нужна.
  */
-#include "mavlink_rx.h"
+#include "../src/flight_controller/fc_client.h"
+#include <stdio.h>
+#include <string>
+#include <sys/file.h>
 #include "time_sync.h"
 #include <stdlib.h>
 #include <unistd.h>
@@ -44,8 +47,11 @@ int main()
 
     int fd=posix_openpt(O_RDWR|O_NOCTTY|O_NONBLOCK);
     check(fd>=0&&grantpt(fd)==0&&unlockpt(fd)==0,"PTY open");
-    check(mav_open(ptsname(fd),115200)==0,"receiver open");
-    FILE *log=tmpfile(); check(log!=NULL,"log"); mav_set_log(log);
+    char directory[]="/tmp/vo-fc-test-XXXXXX";
+    check(mkdtemp(directory)!=nullptr,"record directory");
+    std::string uart=std::string(directory)+"/uart";
+    check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
+    check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
     while(now()-begin<6 && !state.sync_valid) {
@@ -55,6 +61,12 @@ int main()
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
             uint8_t pos[28]={}; memcpy(pos,&boot,4); send_packet(fd,33,104,pos,28);
+            uint8_t gps[30]={};
+            uint64_t gps_time=1700000000000000ULL;
+            int32_t lat=473000000,lon=192000000,alt=125000;
+            memcpy(gps,&gps_time,8); memcpy(gps+8,&lat,4); memcpy(gps+12,&lon,4); memcpy(gps+16,&alt,4);
+            gps[28]=1; gps[29]=8; send_packet(fd,24,24,gps,30);
+            gps[28]=3; send_packet(fd,24,24,gps,30);
             last=t;
         }
         uint8_t data[256]; int n=read(fd,data,sizeof(data));
@@ -70,20 +82,66 @@ int main()
             }
             bytes.erase(bytes.begin(),bytes.begin()+len);
         }
-        usleep(1000); mav_get(&state);
+        usleep(1000); fc_latest(&state);
     }
     check(state.sync_valid,"real UART sync");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
-    check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll-.25)<1e-6,"source stamps");
+    check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll+.25)<1e-6,"source stamps");
     MavState matched={}; double capture=now()-.05;
-    mav_get_frame(&matched,capture);
+    fc_frame(&matched,capture);
     check(matched.sync_valid && matched.att_alignment==2,"capture interpolation");
     check(fabs(matched.att_used_boot_s-capture-matched.sync_offset)<1e-6,"capture timestamp");
-    mav_get_frame(&matched,now()-20);
+    fc_frame(&matched,now()-20);
     check(matched.att_alignment==3 && matched.t_att==0,"no data for old frame");
-    mav_close(); rewind(log); char line[1024]; check(fgets(line,sizeof(line),log)&&strstr(line,"source_us"),"CSV header");
-    bool got_sync=false; while(fgets(line,sizeof(line),log)) if(strstr(line,",SYNC,")) got_sync=true;
-    check(got_sync,"sync audit log"); fclose(log); close(fd);
-    printf("PASS: offset, stale, RTT, reboot, foreign echo/component, UART, source stamps, CSV\n");
+    // Даже при открытом UART прежние углы и позиция перестают подходить к текущему кадру.
+    usleep(650000);
+    fc_frame(&matched,now());
+    check(!matched.t_att && !matched.t_pos,"silent UART has no current aligned sample");
+    int competing=open(uart.c_str(),O_RDWR|O_NOCTTY);
+    check(competing>=0 && flock(competing,LOCK_EX|LOCK_NB)<0,"single UART owner");
+    close(competing);
+
+    unsigned epoch=state.sync_epoch;
+    close(fd);
+    double deadline=now()+1;
+    do { usleep(5000); fc_latest(&state); } while (state.t_att && now()<deadline);
+    check(!state.t_att && !state.t_pos && !state.sync_valid,"lost process clears telemetry");
+    fd=posix_openpt(O_RDWR|O_NOCTTY|O_NONBLOCK);
+    check(fd>=0 && !grantpt(fd) && !unlockpt(fd),"replacement PTY");
+    check(unlink(uart.c_str())==0 && !symlink(ptsname(fd),uart.c_str()),"reconnect UART");
+    deadline=now()+6;
+    do {
+        uint8_t hb[9]={}; hb[4]=1; hb[5]=3; send_packet(fd,0,50,hb,9);
+        uint8_t att[28]={}; uint32_t boot=1234; memcpy(att,&boot,4); send_packet(fd,30,39,att,28);
+        usleep(30000); fc_latest(&state);
+    } while (!state.t_att && now()<deadline);
+    check(state.att_boot_ms==1234 && state.sync_epoch>epoch && !state.t_pos && !state.sync_valid,
+          "restarted owner, clean epoch");
+    fc_stop();
+    close(fd);
+    char line[1024];
+    std::string log_path=std::string(directory)+"/mav.csv";
+    FILE *log=fopen(log_path.c_str(),"r");
+    check(log!=nullptr,"mav.csv");
+    int headers=0; bool got_sync=false, got_new=false;
+    while(fgets(line,sizeof(line),log)) {
+        if(strstr(line,"source_us")) ++headers;
+        if(strstr(line,",SYNC,")) got_sync=true;
+        if(strstr(line,",1234000,boot,")) got_new=true;
+    }
+    check(headers==1 && got_sync && got_new,"appended audit from both epochs");
+    fclose(log);
+    std::string gps_path=std::string(directory)+"/gps_track.csv";
+    log=fopen(gps_path.c_str(),"r"); check(log!=nullptr,"gps_track.csv");
+    check(fgets(line,sizeof(line),log) && strstr(line,"source_clock"),"GPS header");
+    int fixes=0;
+    while(fgets(line,sizeof(line),log)) {
+        check(strstr(line,",utc,47.3000000,19.2000000,125.000,3,8")!=nullptr,"GPS fix and units");
+        ++fixes;
+    }
+    check(fixes>0,"GPS track");
+    fclose(log);
+    unlink(gps_path.c_str()); unlink(log_path.c_str()); unlink(uart.c_str()); rmdir(directory);
+    puts("PASS: UART -> flight_controller -> FC01 -> frame; GPS, restart, exclusivity, log append");
     return 0;
 }

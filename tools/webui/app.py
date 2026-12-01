@@ -7,7 +7,7 @@
 командная строка (scripts/*.sh, ssh, ffmpeg), и показывает результат на странице:
   - состояние платы: видна ли по Wi-Fi и по USB, запущена ли vo, когда собрана программа;
   - действия (сборка, заливка, отправка vo.cfg, остановка) — с живым логом;
-  - отладочное видео платы (vo -s) прямо в браузере: H.264 с платы перекодируется ffmpeg на ноутбуке в
+  - отладочное видео платы (vo -s) прямо в браузере: H.265 с платы перекодируется ffmpeg на ноутбуке в
     поток JPEG-картинок (MJPEG), который браузер показывает обычным <img>; можно записать в video/;
   - форма настроек vo.cfg: поля с подсказками из комментариев файла, сохранить и отправить на плату;
   - стенд: галерея снимков и записей, настройки vo_desktop.cfg, запуск на ПК или на плате по USB,
@@ -16,9 +16,12 @@
 Запуск: ./scripts/webui.sh   (или tools/webui/.venv/bin/python tools/webui/app.py), потом http://localhost:8080
 """
 import os, re, subprocess, threading, time, datetime, glob, shutil, csv, io, math
+import hashlib
+from pathlib import Path
 from flask import Flask, jsonify, request, Response, send_from_directory, render_template
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))   # папка проекта
+CFG_LOCK = threading.Lock()  # Общий порядок записи настроек из обеих вкладок.
 CFG = os.path.join(ROOT, "vo.cfg")                  # настройки vo на плате
 DCFG = os.path.join(ROOT, "desktop", "vo_desktop.cfg")  # настройки ПК-стенда
 DCFG_DEFAULT = os.path.join(ROOT, "desktop", "vo_desktop.default.cfg")  # те же настройки по умолчанию (кнопка «Вернуть»)
@@ -35,6 +38,9 @@ SCP = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
 app = Flask(__name__, static_folder="static")     # страница — templates/ (каркас + вкладки), скрипты — static/js/
 app.config["TEMPLATES_AUTO_RELOAD"] = True        # правки templates/*.html видны без перезапуска сервера
 
+from flight_gps import has_board_gps
+from flight_names import BOARD_FLIGHT, LOCAL_FLIGHT
+from sweep_routes import routes as flight_sweep_routes
 from research import bp as research_bp, STATE as research_state
 app.register_blueprint(research_bp)
 
@@ -64,6 +70,41 @@ def board_host():
     if status["wifi"]:
         return BOARD["wifi"][0]
     return None
+
+
+from calibration import CAMERA_KEYS, configured_camera, routes as calibration_routes
+
+
+def apply_camera_profile(model, profile):
+    """@brief Атомарно записать угол и геометрию KLT выбранной оптики в vo.cfg."""
+    angle = profile["vo_hfov_deg"]
+    if profile.get("image_size_px") != [1920, 1080]:
+        raise ValueError("Для профиля требуется калибровка 1920×1080.")
+    matrix = profile["camera_matrix"]
+    fx, fy = matrix[0][0], matrix[1][1]
+    values = [fx, fy, matrix[0][2], matrix[1][2], *profile["distortion"]]
+    if len(values) != 9 or not all(map(math.isfinite, values)) or min(fx, fy) <= 0:
+        raise ValueError("Некорректные параметры объектива.")
+    if not math.isfinite(angle) or not 0 < angle < 180:
+        raise ValueError("Недопустимый угол объектива.")
+    updates = {CAMERA_KEYS[model]: f"{angle:.5f}",
+               f"-klt-lens-{model}": ",".join(f"{v:.12g}" for v in values)}
+    path = Path(CFG)
+    with CFG_LOCK:
+        text = path.read_text(encoding="utf-8")
+        if configured_camera(text) != model:
+            raise ValueError("Камера в vo.cfg изменилась. Обновите вкладку.")
+        for key, value in updates.items():
+            pattern = r"^([ \t]*--?" + re.escape(key[1:]) + r"[ \t]+)[^#\s]+"
+            text, count = re.subn(pattern, lambda match: match[1] + value, text, flags=re.M)
+            if not count:
+                text = text.rstrip("\n") + f"\n{key} {value}\n"
+        tmp = path.with_suffix(".calibration.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+
+
+app.register_blueprint(calibration_routes(ROOT, board_host, SSH, apply_camera_profile))
 
 
 def monitor():
@@ -174,7 +215,8 @@ class Job:
 jobs = {"action": Job(), "stand": Job(), "sweep": Job()}
 job = jobs["action"]        # действия вкладки «Плата»
 sjob = jobs["stand"]        # прогон стенда
-wjob = jobs["sweep"]        # перебор (desktop/sweep.py)
+wjob = jobs["sweep"]        # общий слот полётных и прежних синтетических переборов
+app.register_blueprint(flight_sweep_routes(wjob))
 
 ACTIONS = {     # кнопка → (подпись, команда)
     "build": ("Сборка для платы (Release)", "BUILD_TYPE=Release ./scripts/build.sh"),
@@ -192,21 +234,16 @@ ACTIONS = {     # кнопка → (подпись, команда)
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Видео с платы: ssh "vo -s" → (запись) → ffmpeg (H.264 → MJPEG) → браузер.
+# Видео с платы: ssh "vo -s" → (запись) → ffmpeg (H.265 → MJPEG) → браузер.
 # ---------------------------------------------------------------------------------------------------------
 def pause_board_recording(host):
     """@brief Освободить камеру от автозаписи, сохранив автозапуск при следующем включении.
     @param host SSH-псевдоним @return None или текст ошибки.
     """
-    command = ("touch /tmp/flight.stop; killall -q -INT vo; "
-               "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
-               "pidof vo >/dev/null || break; sleep 0.3; done; "
-               "if pidof vo >/dev/null; then echo 'vo did not stop'; exit 1; fi; "
-               "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
-               "flock -n /run/vo-flight.lock true && exit 0; sleep 0.3; done; "
-               "echo 'flight recorder did not stop'; exit 1")
     try:
-        result = subprocess.run(SSH+[host, command], capture_output=True, text=True, timeout=25)
+        with open(os.path.join(ROOT, "scripts", "board", "flight_control.sh")) as script:
+            result = subprocess.run(SSH + [host, "sh -s"], stdin=script, capture_output=True,
+                                    text=True, timeout=25)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 'Не удалось остановить запись полёта: '+str(exc)
     if result.returncode:
@@ -220,11 +257,11 @@ class Stream:
     """
     def __init__(self):
         self.ssh = None             ##< процесс ssh с vo -s
-        self.ff = None              ##< процесс ffmpeg (H.264 → JPEG-кадры)
+        self.ff = None              ##< процесс ffmpeg (H.265 → JPEG-кадры)
         self.frame = None           ##< последний JPEG-кадр
         self.cond = threading.Condition()
         self.info = []              ##< сообщения vo (stderr): статистика раз в секунду и т.п.
-        self.rec = None             ##< файл записи H.264 (или None)
+        self.rec = None             ##< файл записи H.265 (или None)
         self.rec_path = None        ##< путь без расширения
         self.host = None            ##< через что идёт видео (luckfox-usb / luckfox)
         self.started = 0
@@ -264,6 +301,10 @@ class Stream:
         if self.ssh or self.ff:
             self._stop()
 
+        r = subprocess.run([os.path.join(ROOT, "scripts", "send_services.sh"), host],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            return "не удалось установить процессы телеметрии: " + r.stderr.strip()
         r = subprocess.run(SCP + [os.path.join(ROOT, "build", "vo"), CFG, host + ":" + REMOTE_DIR + "/"],
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
@@ -274,12 +315,12 @@ class Stream:
             name = re.sub(r"[^\w.-]+", "_", record)
             os.makedirs(os.path.join(ROOT, "video"), exist_ok=True)
             self.rec_path = os.path.join(ROOT, "video", name)
-            self.rec = open(self.rec_path + ".h264", "wb")
+            self.rec = open(self.rec_path + ".h265", "wb")
         self.ssh = subprocess.Popen(SSH + [host, "%s/vo -s %s" % (REMOTE_DIR, keys)], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE)
-        # ffmpeg: сырой H.264 на входе, на выходе — JPEG-картинки подряд.
+        # ffmpeg: сырой H.265 на входе, на выходе — JPEG-картинки подряд.
         self.ff = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
-                                    "-flags", "low_delay", "-analyzeduration", "500000", "-probesize", "65536", "-f", "h264", "-i", "pipe:0", "-f", "image2pipe",
+                                    "-flags", "low_delay", "-analyzeduration", "500000", "-probesize", "65536", "-f", "hevc", "-i", "pipe:0", "-f", "image2pipe",
                                     "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.pumps = [threading.Thread(target=fn, daemon=True) for fn in
@@ -335,7 +376,7 @@ class Stream:
         """Сообщения vo (stderr): строки статистики и ошибки."""
         for raw in self.ssh.stderr:
             line = raw.decode("utf-8", "replace").rstrip()
-            if re.match(r"^(vo|frame|stream|camera|h264enc|RK_|VIDIOC|track)", line):
+            if re.match(r"^(vo|frame|stream|camera|h265enc|RK_|VIDIOC|track)", line):
                 self.info.append(line)
                 if len(self.info) > 500:
                     del self.info[:200]
@@ -348,14 +389,10 @@ class Stream:
     def _stop(self):
         """
         @brief Остановить vo на плате и всё локальное; запись — упаковать в .mp4.
-        @return сообщение для страницы
+        @return Пара из признака успеха и сообщения для страницы.
         """
         msg = "остановлено"
-        if self.host:
-            try:
-                subprocess.run(SSH + [self.host, "touch /tmp/flight.stop; killall -q -INT vo; true"], timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        error = pause_board_recording(self.host) if self.host else None
         for p in (self.ssh, self.ff):
             if p and p.poll() is None:
                 try:
@@ -369,16 +406,20 @@ class Stream:
         if self.rec:
             self.rec.close()
             self.rec = None
-            h264 = self.rec_path + ".h264"
-            if os.path.getsize(h264) > 0:
-                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-framerate", "30", "-i", h264,
-                                "-c", "copy", self.rec_path + ".mp4"])
-                os.remove(h264)
-                msg = "запись: video/" + os.path.basename(self.rec_path) + ".mp4"
+            raw_video = self.rec_path + ".h265"
+            if os.path.getsize(raw_video) > 0:
+                packed = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                                         "-framerate", "30", "-i", raw_video, "-c", "copy", "-tag:v", "hvc1", self.rec_path + ".mp4"])
+                if packed.returncode == 0:
+                    os.remove(raw_video)
+                    msg = "запись: video/" + os.path.basename(self.rec_path) + ".mp4"
+                else:
+                    error = (error + ". " if error else "") + "Ошибка упаковки MP4. Исходная запись: " + raw_video
+        self.host = None
         self.ssh = self.ff = None
         with self.cond:
             self.cond.notify_all()
-        return msg
+        return error is None, error or msg
 
 
 stream = Stream()
@@ -452,7 +493,7 @@ def write_cfg(text, values):
 # ---------------------------------------------------------------------------------------------------------
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", camera_hfov=cfg_value("cam-hfov", 90.0))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -597,14 +638,14 @@ def api_m01_listen():
     if cfg_str("mav", "") == "/dev/ttyS3":
         return jsonify(ok=False, msg="UART3 назначен полётному контроллеру в vo.cfg")
     cmd = ("if pidof vo >/dev/null; then echo vo; "
-           "elif pidof m01_test >/dev/null; then echo again; "
+           "elif pidof rangefinder >/dev/null || pidof m01_test >/dev/null; then echo again; "
            "elif [ -x /userdata/m01_test ]; then /userdata/m01_test </dev/null >/dev/null 2>&1 & echo started; "
            "else echo missing; fi")
     try:
         r = subprocess.run(SSH + [host, cmd], capture_output=True, text=True, timeout=10)
     except (subprocess.TimeoutExpired, OSError):
         return jsonify(ok=False, msg="плата не ответила")
-    messages = {"vo": "Приёмник работает в vo", "again": "Проверка уже запущена",
+    messages = {"vo": "Дальномер обслуживает отдельный процесс для vo", "again": "Проверка уже запущена",
                 "started": "Проверка JC02-1 запущена на 2 минуты"}
     key = r.stdout.strip()
     return jsonify(ok=key in messages, msg=messages.get(key, "Проверьте связь и залейте свежую сборку на плату"))
@@ -655,7 +696,8 @@ def api_action(name):
         return jsonify(ok=False,msg='Плата занята исследованием записи — дождитесь завершения'),409
     if name == "stop_board":        # остановить vo на плате (и видео, если идёт)
         if stream.running():
-            return jsonify(ok=True, msg=stream.stop())
+            ok, msg = stream.stop()
+            return jsonify(ok=ok, msg=msg)
         host = board_host()
         if not host:
             return jsonify(ok=False, msg="плата не видна")
@@ -666,8 +708,8 @@ def api_action(name):
         if not host:
             return jsonify(ok=False, msg="плата не видна")
         keys = (request.json or {}).get("keys", "")
-        ok = job.start("vo на плате (без видео)", "./scripts/deploy.sh && ssh -o BatchMode=yes %s '%s/vo %s'"
-                       % (host, REMOTE_DIR, keys.replace("'", "")))
+        ok = job.start("vo на плате (без видео)", "./scripts/deploy.sh %s && ssh -o BatchMode=yes %s '%s/vo %s'"
+                       % (host, host, REMOTE_DIR, keys.replace("'", "")))
         return jsonify(ok=ok, msg="запущено" if ok else "уже выполняется: " + job.name)
     if name not in ACTIONS:
         return jsonify(ok=False, msg="нет такого действия"), 404
@@ -677,31 +719,161 @@ def api_action(name):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Вкладка «Полёт»: запись полёта на плате (/flights/NNN_ММДД_ЧЧММ: video.h264, frames.csv, mav.csv, vo.log).
+# Вкладка «Полёт»: запись полёта на плате (/flights/NNN_ММДД_ЧЧММ: video.h265, frames.csv, mav.csv, vo.log).
 # ---------------------------------------------------------------------------------------------------------
-FLIGHT_RE = re.compile(r"^\d{3}_\d{4}_\d{4}$")         # имя папки полёта — только такое (защита путей)
 FLIGHTS_LOCAL = os.path.join(ROOT, "video", "flights")  # скачанные на ПК полёты
 # логи полётного контроллера (.bin, скачанные в QGroundControl) — для сравнения трекера vo с GPS
 FC_LOGS = os.environ.get("FC_LOGS", "/mnt/c/Users/q/Desktop/Visual Odometry/Logs_controller")
 FC_LOG_RE = re.compile(r"^[\w.-]+\.bin$")                # имя лога контроллера (защита путей)
 
 # Одним ssh-запросом: автозапуск, идёт ли запись, место, и по полёту — кадры, OK, размер видео, есть ли mav.csv.
-FLIGHT_INFO_SH = r"""
+FLIGHT_STATE_SH = r"""
 echo "AUTO $([ -f /userdata/flight.enable ] && echo 1 || echo 0)"
 echo "REC $(ps | grep -q [f]light_run.sh && echo 1 || echo 0)"
 echo "VO $(pidof vo > /dev/null && echo 1 || echo 0)"
+echo "IR_CFG $(awk '$1 ~ /^--?ir-cut$/ {v=$2} $1 ~ /^--?color$/ {v=($2=="0" ? "0" : "auto")} END {print (v=="" ? "0" : v)}' /userdata/vo.cfg)"
+if [ -r /userdata/vo.cfg ]; then
+    awk 'BEGIN {mode="phase"} {sub(/#.*/, ""); for(i=1;i<=NF;i++) {
+        if (value) {mode=$i; value=0} else if ($i ~ /^--?vo-mode$/) value=1
+    }} END {print "VO_MODE", value ? "invalid" : (mode=="height" ? "phase" : mode)}' /userdata/vo.cfg
+fi
+if [ -x /userdata/vo_klt ] && [ -x /userdata/vo_phase ]; then echo "DUAL 1"; else echo "DUAL 0"; fi
+if [ -x /userdata/vo_ccorr ]; then echo "CCORR 1"; else echo "CCORR 0"; fi
+camera=$(awk '$1 ~ /^--?camera$/ {v=$2} END {print v}' /userdata/vo.cfg)
+[ -e /sys/bus/i2c/drivers/imx290/4-001a ] && camera=imx290
+echo "CAMERA ${camera:-imx462}"
+if [ "$camera" != imx290 ] && pidof vo >/dev/null; then
+    echo "IR_REG $(i2ctransfer -f -y 4 w2@0x3b 0x00 0x02 r1 2>/dev/null)"
+fi
 echo "FREE $(df -m / | awk 'NR==2 {print $4}')"
+for p in $(pidof vo); do
+    dir=$(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | awk 'take {print; exit} $0=="-rec" {take=1}')
+    case "$dir" in
+        /flights/[0-9][0-9][0-9]_????_????)
+            echo "ACTIVE ${dir##*/}"
+            { [ -s "$dir/video.h265" ] || [ -s "$dir/video.h264" ]; } && echo "VIDEO 1"
+            break ;;
+    esac
+done
+set -- /flights/[0-9][0-9][0-9]_*
+if [ -d "$1" ]; then echo "COUNT $#"; else echo "COUNT 0"; fi
+tail -6 /flights/flight_run.log 2>/dev/null | tr -d '\000' | sed 's/^/L /'
+"""
+FLIGHT_INFO_SH = r"""
 for d in /flights/[0-9][0-9][0-9]_*; do
     [ -d "$d" ] || continue
     st=$(awk -F, 'NR==2 {t0=$2} NR>1 {n++; t1=$2; if ($4=="OK") k++} END {printf "%d %d %.1f", n, k, t1-t0}' $d/frames.csv 2>/dev/null)
-    sz=$(ls -l $d/video.h264 2>/dev/null | awk '{print $5}')
+    video="$d/video.h265"
+    [ -f "$video" ] || video="$d/video.h264"
+    sz=$(ls -l "$video" 2>/dev/null | awk '{print $5}')
     mv=$([ -s $d/mav.csv ] && wc -l < $d/mav.csv || echo 0)
     hf=$(head -1 $d/track.csv 2>/dev/null | sed -n 's/.*hfov_deg=\([0-9.]*\).*/\1/p')
     tk=$(tail -1 $d/track.csv 2>/dev/null | awk -F, -v hf="${hf:-0}" 'NF>=5 && $3+0==$3 {printf "%.1f %.1f %.1f %s", $3, $4, $5, hf}')
-    echo "F $(basename $d) ${st:-0 0 0} ${sz:-0} $mv ${tk:--}"
+    camera=$(awk '$1 ~ /^--?camera$/ {v=$2} END {print v}' "$d/vo.cfg" 2>/dev/null)
+    echo "F $(basename $d) ${st:-0 0 0} ${sz:-0} $mv ${tk:--} ${camera:-imx462}"
 done
-tail -6 /flights/flight_run.log 2>/dev/null | tr -d '\000' | sed 's/^/L /'
+""" + FLIGHT_STATE_SH
+
+
+SAVE_VO_MODE_SH = """set -eu
+[ "$mode" != ccorr ] || [ -x /userdata/vo_ccorr ] || exit 4
+[ "$mode" != klt ] || { [ -x /userdata/vo_phase ] && [ -x /userdata/vo_klt ]; } || exit 4
+cfg=/userdata/vo.cfg
+tmp=$(mktemp "${cfg}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+read_hash=$(sha256sum "$cfg")
+[ "${read_hash%% *}" = "$expected" ] || exit 3
+if ! cmp -s "$tmp" "$cfg"; then mv "$tmp" "$cfg"; sync; fi
 """
+
+
+def with_vo_mode(text, mode):
+    """@brief Обновить ключи выбора трекера, сохранив комментарии и остальные настройки."""
+    tokens = [m for m in re.finditer(r"#[^\n]*|[^\s#]+", text) if not m[0].startswith("#")]
+    keys = [i for i, tok in enumerate(tokens) if tok[0] in ("-vo-mode", "--vo-mode")]
+    if not keys:
+        return text + ("" if not text or text.endswith("\n") else "\n") + f"-vo-mode {mode}\n"
+    for i in reversed(keys):
+        if i + 1 < len(tokens) and not tokens[i + 1][0].startswith("-"):
+            start, end = tokens[i + 1].span()
+            text = text[:start] + mode + text[end:]
+        else:
+            end = tokens[i].end()
+            text = text[:end] + " " + mode + text[end:]
+    return text
+
+
+@app.post("/api/flight/vo-mode")
+def api_flight_vo_mode():
+    """@brief Сохранить метод следующего запуска на плате и в локальной копии vo.cfg."""
+    data = request.get_json(silent=True)
+    mode = data.get("mode") if isinstance(data, dict) else None
+    if mode not in ("phase", "klt", "ccorr"):
+        return jsonify(ok=False, msg="Выберите ФК, KLT или кросс-корреляцию"), 400
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="Плата недоступна"), 503
+    cfg = Path(CFG)
+    tmp = cfg.with_suffix(".vo-mode.tmp")
+    with CFG_LOCK:
+        try:
+            original = subprocess.run(SSH + [host, "cat /userdata/vo.cfg"], capture_output=True,
+                                      check=True, timeout=8).stdout
+            updated = with_vo_mode(original.decode(), mode).encode()
+            local = with_vo_mode(cfg.read_bytes().decode(), mode).encode()
+            tmp.write_bytes(local)
+            # Конфиги ПК и платы могут различаться. На плате подменяем только прочитанную версию.
+            checksum = hashlib.sha256(original).hexdigest()
+            save = f"expected={checksum}\nmode={mode}\n" + SAVE_VO_MODE_SH
+            result = subprocess.run(SSH + [host, save], input=updated, capture_output=True, timeout=15)
+            if result.returncode == 4:
+                return jsonify(ok=False, msg="Установите выбранный трекер на плату."), 409
+            if result.returncode == 3:
+                return jsonify(ok=False, msg="Настройки платы изменились. Повторите выбор."), 409
+            result.check_returncode()
+            tmp.replace(cfg)
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return jsonify(ok=False, msg="Не удалось подтвердить сохранение на плате и ПК. Обновите состояние."), 503
+        finally:
+            tmp.unlink(missing_ok=True)
+    return jsonify(ok=True, mode=mode, msg="Выбор сохранён для следующего запуска VO.")
+
+
+@app.post("/api/flight/ir-cut")
+def api_flight_ir_cut():
+    """@brief Сохранить выбранный режим на ПК и плате; у работающей камеры проверить регистр."""
+    data = request.get_json(silent=True)
+    enabled = data.get("enabled") if isinstance(data, dict) else None
+    if type(enabled) is not bool:
+        return jsonify(ok=False, msg="Выберите положение ИК-фильтра"), 400
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="Плата недоступна"), 503
+    value = str(int(enabled))
+    with CFG_LOCK:
+        try:
+            cfg = Path(CFG)
+            original = cfg.read_text(encoding="utf-8")
+            updated = write_cfg(original, {"-ir-cut": value, "--ir-cut": value})
+            camera_keys = re.findall(r"^--?(color|ir-cut)[ \t]", updated, re.M)
+            if not camera_keys or camera_keys[-1] != "ir-cut":
+                updated += "-ir-cut " + value + "\n"
+            with open(os.path.join(ROOT, "scripts/board/flight_ir_cut.sh")) as script:
+                result = subprocess.run(SSH + [host, "sh -s -- " + value], stdin=script,
+                                        capture_output=True, text=True, timeout=15)
+            lines = result.stdout.splitlines()
+            if "unsupported" in lines:
+                return jsonify(ok=False, msg="Команда ИК-фильтра VEYE доступна только для камеры IMX462."), 409
+            if "saved" not in lines:
+                return jsonify(ok=False, msg="Плата не подтвердила сохранение vo.cfg"), 503
+            cfg.write_text(updated, encoding="utf-8")
+        except (OSError, subprocess.TimeoutExpired):
+            return jsonify(ok=False, msg="Не удалось подтвердить сохранение на ПК и плате. Обновите состояние."), 503
+    if result.returncode:
+        return jsonify(ok=False, msg="Режим сохранён для запуска. Камера не подтвердила переключение по I²C."), 503
+    return jsonify(ok=True, msg="Режим сохранён. " + ("Камера подтвердила переключение." if "applied" in lines
+                                                   else "Будет применён при запуске VO."))
 
 
 @app.route("/api/flight/info")
@@ -712,26 +884,39 @@ def api_flight_info():
     host = board_host()
     if not host:
         return jsonify(ok=False, msg="плата не видна (ни USB, ни Wi-Fi)")
-    r = subprocess.run(SSH + [host, "sh -s"], input=FLIGHT_INFO_SH, capture_output=True, text=True, timeout=30)
+    live = request.args.get("live") == "1"
+    try:
+        r = subprocess.run(SSH + [host, "sh -s"], input=FLIGHT_STATE_SH if live else FLIGHT_INFO_SH,
+                           capture_output=True, text=True, timeout=8 if live else 30)
+    except (OSError, subprocess.TimeoutExpired):
+        return jsonify(ok=False, msg="Плата не ответила вовремя"), 503
+    if r.returncode or "COUNT " not in r.stdout:
+        return jsonify(ok=False, msg="Не удалось получить состояние с платы"), 503
     out = {"ok": True, "host": host, "flights": [], "log": []}
     for line in r.stdout.splitlines():
         p = line.split(" ", 1)
         if len(p) < 2:
             continue
-        if p[0] in ("AUTO", "REC", "VO"):
+        if p[0] in ("AUTO", "REC", "VO", "VIDEO", "DUAL", "CCORR"):
             out[p[0].lower()] = p[1].strip() == "1"
+        elif p[0] in ("IR_CFG", "IR_REG", "CAMERA", "VO_MODE"):
+            out[p[0].lower()] = p[1].strip()
+        elif p[0] == "ACTIVE" and BOARD_FLIGHT.fullmatch(p[1]):
+            out["active"] = p[1]
+        elif p[0] == "COUNT":
+            out["count"] = int(p[1])
         elif p[0] == "FREE":
             out["free_mb"] = int(p[1]) if p[1].strip().isdigit() else 0
         elif p[0] == "F":
             f = p[1].split()
-            if len(f) >= 6 and FLIGHT_RE.match(f[0]):
+            if len(f) >= 6 and BOARD_FLIGHT.fullmatch(f[0]):
                 n, ok = int(f[1]), int(f[2])
                 fl = {"name": f[0], "frames": n, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
                       "dur": float(f[3]), "video_mb": round(int(f[4]) / 1048576, 1),
                       "mav_lines": max(0, int(f[5]) - 1)}
                 if len(f) >= 9:     # трекер: X, Y (м от старта) и пройденный путь — по последней строке track.csv
                     sc = 1.0        # пересчёт под текущий угол обзора vo.cfg (метры ∝ tg(угол/2))
-                    hf_rec, hf_now = float(f[9]) if len(f) >= 10 else 0.0, cfg_value("cam-hfov", 90.0)
+                    hf_rec, hf_now = float(f[9]) if len(f) >= 10 else 0.0, camera_hfov(f[-1])
                     if hf_rec > 0 and abs(hf_rec - hf_now) > 0.01:
                         sc = math.tan(math.radians(hf_now) / 2) / math.tan(math.radians(hf_rec) / 2)
                     fl["track"] = {"x": sc * float(f[6]), "y": sc * float(f[7]), "dist": sc * float(f[8])}
@@ -749,11 +934,13 @@ def api_flight_log():
     @brief Текст журнала: ?name=NNN_… — vo.log этого полёта (последние 300 строк); без name — flight_run.log.
     """
     name = request.args.get("name", "")
-    if name and not FLIGHT_RE.match(name):
+    if name and not LOCAL_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="плохое имя полёта"), 400
     local = os.path.join(FLIGHTS_LOCAL, name, "vo.log") if name else ""
     if local and os.path.exists(local):      # скачанный полёт — журнал с ПК (плата может быть не видна)
         return jsonify(ok=True, text="".join(open(local, encoding="utf-8", errors="replace").readlines()[-300:]))
+    if name and not BOARD_FLIGHT.fullmatch(name):
+        return jsonify(ok=False, msg="У скачанной записи нет vo.log")
     host = board_host()
     if not host:
         return jsonify(ok=False, msg="плата не видна")
@@ -768,13 +955,15 @@ def api_flight_data():
     @brief Данные полёта для графиков: каждая 5-я строка frames.csv (?name=NNN_…, с платы или скачанного на ПК).
     """
     name = request.args.get("name", "")
-    if not FLIGHT_RE.match(name):
+    if not LOCAL_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="плохое имя полёта"), 400
     local = os.path.join(FLIGHTS_LOCAL, name, "frames.csv")
     if os.path.exists(local):
         lines = open(local, encoding="utf-8", errors="replace").read().splitlines()
         text = "\n".join([lines[0]] + lines[1::5]) if lines else ""
     else:
+        if not BOARD_FLIGHT.fullmatch(name):
+            return jsonify(ok=False, msg="У скачанной записи нет frames.csv")
         host = board_host()
         if not host:
             return jsonify(ok=False, msg="плата не видна, а на ПК этого полёта нет")
@@ -801,6 +990,11 @@ def cfg_value(key, default):
         return float(m.group(1)) if m else default
     except OSError:
         return default
+
+
+def camera_hfov(model):
+    """@brief Угол объектива соответствующего профиля камеры в настройках платы."""
+    return cfg_value("cam-hfov-imx290", 83.0) if model == "imx290" else cfg_value("cam-hfov", 90.0)
 
 
 def track_from_frames(text):
@@ -841,7 +1035,7 @@ def api_flight_track():
     пройденный путь, смещение от старта в конце, наибольшее удаление, высоты.
     """
     name = request.args.get("name", "")
-    if not FLIGHT_RE.match(name):
+    if not LOCAL_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="плохое имя полёта"), 400
 
     def read(fname):
@@ -849,6 +1043,8 @@ def api_flight_track():
         local = os.path.join(FLIGHTS_LOCAL, name, fname)
         if os.path.exists(local):
             return open(local, encoding="utf-8", errors="replace").read()
+        if not BOARD_FLIGHT.fullmatch(name):
+            return None
         host = board_host()
         if not host:
             return None
@@ -872,11 +1068,13 @@ def api_flight_track():
 
     def num(v):
         try:
-            return float(v)
+            value = float(v)
+            return value if math.isfinite(value) else None
         except (TypeError, ValueError):
             return None
     # Угол обзора в vo.cfg мог смениться после записи (например, его измерили): метры ∝ tg(угол/2) — пересчитываем.
-    hf_rec, hf_now = params.get("hfov_deg"), cfg_value("cam-hfov", 90.0)
+    models = re.findall(r"^\s*--?camera[ \t]+(\w+)", read("vo.cfg") or "", re.M)
+    hf_rec, hf_now = params.get("hfov_deg"), camera_hfov(models[-1] if models else "imx462")
     sc = 1.0
     if hf_rec and abs(hf_rec - hf_now) > 0.01:
         sc = math.tan(math.radians(hf_now) / 2) / math.tan(math.radians(hf_rec) / 2)
@@ -886,23 +1084,24 @@ def api_flight_track():
             sc * num(r.get("y_m")) if num(r.get("y_m")) is not None else None,
             sc * num(r.get("dist_m")) if num(r.get("dist_m")) is not None else None, num(r.get("h_m")),
             r.get("mode", ""), r.get("h_src", "")) for r in rows]
-    pts = [p for p in pts if None not in p[:5]]
+    pts = [p for p in pts if None not in p[:4]]
     if not pts:
         return jsonify(ok=False, msg="в файле трекера нет строк")
     t0 = pts[0][0]
     far = max(pts, key=lambda p: math.hypot(p[1], p[2]))
     last = pts[-1]
+    heights = [p[4] for p in pts if p[4] is not None]
     summary = {"dur": round(last[0] - t0, 1), "dist": round(last[3], 1), "end_x": round(last[1], 1),
                "end_y": round(last[2], 1), "end_r": round(math.hypot(last[1], last[2]), 1),
                "far_r": round(math.hypot(far[1], far[2]), 1), "far_t": round(far[0] - t0, 1),
-               "h_max": round(max(p[4] for p in pts), 1),
-               "mav_pct": round(100.0 * sum(1 for p in pts if p[6] == "mav") / len(pts), 1),
+               "h_max": round(max(heights), 1) if heights else None,
+               "mav_pct": round(100.0 * sum(1 for p in pts if p[6] in ("mav", "fc_relative")) / len(pts), 1),
                "lost_pct": round(100.0 * sum(1 for p in pts if p[5] == "LOST") / len(pts), 1)}
     step = max(1, len(pts) // 3000)         # прореживание — в браузер не больше ~3000 точек
     sel = pts[::step] + ([last] if (len(pts) - 1) % step else [])
     return jsonify(ok=True, name=name, source=source, params=params, summary=summary,
                    t=[round(p[0] - t0, 2) for p in sel], x=[round(p[1], 2) for p in sel],
-                   y=[round(p[2], 2) for p in sel], h=[round(p[4], 2) for p in sel], mode=[p[5] for p in sel])
+                   y=[round(p[2], 2) for p in sel], h=[round(p[4], 2) if p[4] is not None else None for p in sel], mode=[p[5] for p in sel])
 
 
 @app.route("/api/flight/get", methods=["POST"])
@@ -911,9 +1110,9 @@ def api_flight_get():
     @brief Скачать полёт с платы в video/flights/ (+ video.mp4) — долго по Wi-Fi, лучше по USB.
     """
     name = (request.json or {}).get("name", "")
-    if not FLIGHT_RE.match(name):
+    if not BOARD_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="плохое имя полёта"), 400
-    ok = job.start("Скачивание полёта " + name, "./scripts/flight.sh get %d" % int(name[:3]))
+    ok = job.start("Скачивание полёта " + name, ["./scripts/flight.sh", "get", name])
     return jsonify(ok=ok, msg="скачивание запущено" if ok else "уже выполняется: " + job.name)
 
 
@@ -928,12 +1127,35 @@ def api_flight_delete():
         arg = "all"
     else:
         name = body.get("name", "")
-        if not FLIGHT_RE.match(name):
+        if not BOARD_FLIGHT.fullmatch(name):
             return jsonify(ok=False, msg="плохое имя полёта"), 400
         arg = str(int(name[:3]))
     r = subprocess.run(["./scripts/flight.sh", "rm", arg], cwd=ROOT, capture_output=True, text=True, timeout=120)
     out = (r.stdout + r.stderr).strip()
     return jsonify(ok=r.returncode == 0, msg=out.splitlines()[-1] if out else "нет ответа платы", text=out)
+
+
+@app.post("/api/flight/local/delete")
+def api_flight_local_delete():
+    """@brief Удалить одну скачанную папку полёта вместе с видео, логами и отчётами.
+    @return JSON с результатом удаления локальной копии.
+    """
+    body = request.get_json(silent=True)
+    name = body.get("name") if isinstance(body, dict) else None
+    if not isinstance(name, str) or not LOCAL_FLIGHT.fullmatch(name):
+        return jsonify(ok=False, msg="Укажите имя одной скачанной записи"), 400
+    path = Path(FLIGHTS_LOCAL) / name
+    with job.lock:
+        if job.running() and (name in job.proc.args or str(Path("video/flights") / name) in job.proc.args
+                              or "Downloaded to video/flights/" + name in job.lines):
+            return jsonify(ok=False, msg="Дождитесь окончания обработки этой записи"), 409
+        if path.is_symlink() or not path.is_dir():
+            return jsonify(ok=False, msg="Локальная папка полёта не найдена"), 404
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            return jsonify(ok=False, msg=f"Ошибка удаления с ПК: {exc}"), 500
+    return jsonify(ok=True, msg="Запись удалена с ПК")
 
 
 @app.route("/api/flight/render", methods=["POST"])
@@ -942,9 +1164,9 @@ def api_flight_render():
     @brief (Пере)собрать отладочное видео скачанного полёта: ./scripts/flight.sh render N (flight_render).
     """
     name = (request.json or {}).get("name", "")
-    if not FLIGHT_RE.match(name):
+    if not LOCAL_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="плохое имя полёта"), 400
-    ok = job.start("Отладочное видео полёта " + name, "./scripts/flight.sh render %d" % int(name[:3]))
+    ok = job.start("Отладочное видео полёта " + name, ["./scripts/flight.sh", "render", name])
     return jsonify(ok=ok, msg="сборка идёт — ход в логе на вкладке «Плата»" if ok else "уже выполняется: " + job.name)
 
 
@@ -962,18 +1184,20 @@ def api_fclogs():
 @app.route("/api/flight/compare", methods=["POST"])
 def api_flight_compare():
     """
-    @brief Построить сравнение трекера vo с GPS контроллера: tools/track_compare.py ПОЛЁТ ЛОГ.bin →
+    @brief Построить сравнение трекера vo с GPS контроллера: tools/track_compare.py ПОЛЁТ [ЛОГ.bin] →
     video/flights/ПОЛЁТ/track_compare.html (открывается кнопкой «Сравнение с GPS»).
     """
     body = request.json or {}
     name, log = body.get("name", ""), body.get("log", "")
-    if not FLIGHT_RE.match(name) or not FC_LOG_RE.match(log):
+    if not LOCAL_FLIGHT.fullmatch(name) or (log and not FC_LOG_RE.fullmatch(log)):
         return jsonify(ok=False, msg="плохое имя полёта или лога"), 400
-    path = os.path.join(FC_LOGS, log)
-    if not os.path.isfile(path):
-        return jsonify(ok=False, msg="нет файла " + path), 404
     py = os.path.join(ROOT, "tools", "webui", ".venv", "bin", "python")
-    cmd = [py, "tools/track_compare.py", os.path.join("video", "flights", name), path]
+    cmd = [py, "tools/track_compare.py", os.path.join("video", "flights", name)]
+    if log:
+        path = os.path.join(FC_LOGS, log)
+        if not os.path.isfile(path):
+            return jsonify(ok=False, msg="нет файла " + path), 404
+        cmd.append(path)
     ok = job.start("Сравнение с GPS " + name, cmd)
     return jsonify(ok=ok, msg="строю сравнение (лог читается ~1 мин) — ход в логе на вкладке «Плата»" if ok
                    else "уже выполняется: " + job.name)
@@ -985,7 +1209,7 @@ def flight_file(name, fname):
     @brief Файлы скачанного полёта для браузера: видео для проигрывателя (с перемоткой — Range поддерживает Flask)
     и страницы сравнения с GPS из video/flights/NNN_ММДД_ЧЧММ/; имена файлов ограничены списком.
     """
-    if not FLIGHT_RE.match(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html"):
+    if not LOCAL_FLIGHT.fullmatch(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html"):
         return "", 404
     return send_from_directory(os.path.join(FLIGHTS_LOCAL, name), fname, conditional=True)
 
@@ -998,16 +1222,18 @@ def api_flight_local():
     out = []
     for d in sorted(glob.glob(os.path.join(FLIGHTS_LOCAL, "*")), reverse=True):
         name = os.path.basename(d)
-        if not FLIGHT_RE.match(name):
+        if not LOCAL_FLIGHT.fullmatch(name) or not os.path.isdir(d):
             continue
         mp4 = os.path.join(d, "video.mp4")
         out.append({"name": name, "mp4": mp4 if os.path.exists(mp4) else "",
                     "debug": os.path.exists(os.path.join(d, "video_debug.mp4")),   # отладочное видео собрано
                     "points": os.path.exists(os.path.join(d, "points.bin")),       # есть из чего собрать
                     "compare": os.path.exists(os.path.join(d, "track_compare.html")),  # сравнение с GPS построено
+                    "board_gps": has_board_gps(os.path.join(d, "gps_track.csv")),
                     "mav": os.path.exists(os.path.join(d, "mav.csv")),             # без mav.csv не свести время с логом
                     "size_mb": round(sum(os.path.getsize(f) for f in glob.glob(d + "/*")) / 1048576, 1),
-                    "time": file_time(d)})
+                    "time": (f"{name[8:10]}.{name[5:7]} {name[11:13]}:{name[14:16]}:{name[17:19]}"
+                             if "__" in name else file_time(d))})
     return jsonify(out)
 
 
@@ -1030,7 +1256,8 @@ def api_stream_start():
 
 @app.route("/api/stream/stop", methods=["POST"])
 def api_stream_stop():
-    return jsonify(ok=True, msg=stream.stop())
+    ok, msg = stream.stop()
+    return jsonify(ok=ok, msg=msg)
 
 
 @app.route("/api/stream/info")
@@ -1066,6 +1293,12 @@ def api_cfg():
     if request.method == "GET":
         text = open(CFG, encoding="utf-8").read()
         return jsonify(sections=parse_cfg(text), raw=text, time=file_time(CFG))
+    with CFG_LOCK:
+        return save_board_cfg()
+
+
+def save_board_cfg():
+    """@brief Записать настройки платы под общей блокировкой CFG_LOCK."""
     d = request.json or {}
     try:
         text = d["raw"] if "raw" in d else write_cfg(open(CFG, encoding="utf-8").read(), d.get("values", {}))
@@ -1149,11 +1382,52 @@ def api_dcfg_reset():
     return jsonify(ok=True, msg="настройки стенда — по умолчанию")
 
 
+@app.post("/api/stand/lap")
+def stand_lap():
+    """@brief Длина базовой восьмёрки в пикселях камеры по ещё не сохранённым полям формы."""
+    data = request.get_json(silent=True) or {}
+    src = data.get("source")
+    if not any(item["path"] == src for item in sources()):
+        return jsonify(msg="Выберите снимок для расчёта кругов."), 400
+    geometry = data.get("geometry", {})
+    args = [os.path.join(ROOT, "desktop/build/vo_desktop"), src, "--lap-plan"]
+    try:
+        for key in ("-w", "-h", "--scale", "--fov", "--crop", "--size", "--yaw-follow",
+                    "--rot", "--bank", "--tilt", "--shake", "--shake-rot"):
+            value = geometry[key]
+            if key == "--crop":
+                valid = re.fullmatch(r"\d{1,6}(,\d{1,6}){3}", value)
+            elif key in ("-w", "-h", "--yaw-follow"):
+                valid = value in ("0", "1") if key == "--yaw-follow" else (
+                    re.fullmatch(r"\d{1,6}", value) and int(value) >= 2)
+            else:
+                number = float(value)
+                valid = math.isfinite(number) and re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", value)
+                if key in ("--scale", "--size"):
+                    valid = valid and number > 0
+                if key == "--fov":
+                    valid = valid and 0 < number < 180
+            if not valid:
+                raise ValueError(key)
+            args.extend((key, value))
+        result = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        if result.returncode:
+            return jsonify(msg="Для этой геометрии восьмёрка не помещается на снимке."), 400
+        length = float(result.stdout)
+        if not math.isfinite(length) or length <= 0:
+            raise ValueError("геометрия")
+    except (KeyError, TypeError, ValueError):
+        return jsonify(msg="Проверьте размеры кадра, масштаб, обрезку и углы."), 400
+    except (OSError, subprocess.TimeoutExpired):
+        return jsonify(msg="Калькулятор недоступен. Проверьте сборку ПК-стенда."), 503
+    return jsonify(length_px=length)
+
+
 @app.route("/api/stand/run", methods=["POST"])
 def api_stand_run():
     """
     @brief Запустить стенд: ВСЕ настройки — из vo_desktop.cfg, снимок — выбранный в галерее, плюс режим.
-    Тело: {"source": путь, "where": "pc"|"board", "gui": bool, "realtime": bool}
+    Тело: {"source": путь, "where": "pc"|"model"|"board", "gui": bool, "realtime": bool}
     """
     d = request.json or {}
     if d.get('where') == 'board' and research_state.get('running') and research_state.get('where') == 'board':
@@ -1161,8 +1435,8 @@ def api_stand_run():
     src = d.get("source", "")
     if src and not os.path.exists(src):
         return jsonify(ok=False, msg="нет файла " + src)
-    # «Как камера» — только для трекера на плате; других ключей поверх файла нет (что в форме — то и летит).
-    keys = "--realtime 1" if d.get("realtime") and d.get("where") == "board" else ""
+    camera = d.get("where") == "model" or (d.get("where") == "board" and d.get("realtime"))
+    keys = "--realtime 1" if camera else "--realtime 0"
     gui = "0" if d.get("gui") else "1"
     q = '"%s"' % src if src else ""
     if d.get("where") == "board":
@@ -1176,7 +1450,7 @@ def api_stand_run():
         name = "Стенд: трекер на плате (USB)"
     else:
         cmd = "./desktop/build/vo_desktop desktop/vo_desktop.cfg %s --nogui %s %s" % (q, gui, keys)
-        name = "Стенд: трекер на ПК"
+        name = "Стенд: ПК с моделью времени Luckfox" if camera else "Стенд: трекер на ПК"
     ok = sjob.start(name, cmd, kind="stand")
     return jsonify(ok=ok, msg="запущено" if ok else "уже выполняется: " + sjob.name)
 
@@ -1244,7 +1518,7 @@ def summary_numbers(text):
                      (r"position error:.*?rms ([\d.]+) px", "rms"), (r"final [\d.]+ px = ([\d.]+) %", "final"),
                      (r"tracker time per frame: ([\d.]+) ms", "trk"), (r"verdict: drift ([\d.]+) %", "drift"),
                      (r"LOST (\d+)", "lost"), (r"reference frames (\d+)", "refs"),
-                     # «как камера» (трекер на плате, --realtime 1): пропуски кадров и задержка
+                     (r"RV1106 estimated tracker time: ([\d.]+) ms avg", "model_ms"),
                      (r"frames dropped \(([\d.]+) %\)", "drop_pct"),
                      (r"latency \(capture -> result\) ([\d.]+) ms avg", "lat"),
                      (r"latency \(capture -> result\) [\d.]+ ms avg, ([\d.]+) ms max", "lat_max")):
@@ -1414,25 +1688,33 @@ def api_history_one(name):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Документация: docs/*.md → HTML (таблицы, блоки кода, схемы из docs/img).
-# ---------------------------------------------------------------------------------------------------------
-DOCS_DIR = os.path.join(ROOT, "docs")
-DOCS_ORDER = ["flight", "vo_simple", "system", "findings", "algorithm", "board", "journal", "stream_pipeline", "literature_review",
-              "vo_algorithm"]
+# Документация. Имя файла сохраняет публичный адрес #docs/имя при переносе в раздел.
+DOCS_DIR = Path(ROOT) / "docs"
+DOCS_SECTIONS = {".": "Справочник", "research": "Исследования", "archive": "Архив"}
+DOCS_ORDER = ["README", "flight", "rangefinderJC02", "board", "vo_simple", "algorithm", "system",
+              "stream_pipeline", "flight_research", "findings", "journal"]
+
+
+def doc_paths():
+    """@brief Возвращает документы известных разделов по уникальному имени без расширения."""
+    return {p.stem: p for folder in DOCS_SECTIONS for p in sorted((DOCS_DIR / folder).glob("*.md"))}
 
 
 @app.route("/api/docs")
 def api_docs():
-    """
-    @brief Список документов: имя файла, заголовок (первая строка «# …»), когда изменён. Сначала — главные.
-    """
+    """@brief Возвращает заголовки, относительные пути и разделы в порядке навигации."""
+    docs = doc_paths()
     out = []
-    for p in glob.glob(os.path.join(DOCS_DIR, "*.md")):
-        name = os.path.basename(p)[:-3]
-        first = open(p, encoding="utf-8", errors="replace").readline().strip()
-        out.append({"name": name, "title": first.lstrip("# ") or name, "time": file_time(p)})
-    rank = lambda d: DOCS_ORDER.index(d["name"]) if d["name"] in DOCS_ORDER else len(DOCS_ORDER)
-    return jsonify(sorted(out, key=lambda d: (rank(d), d["name"])))
+    for name in dict.fromkeys([*DOCS_ORDER, *docs]):
+        if name not in docs:
+            continue
+        p = docs[name]
+        with p.open(encoding="utf-8") as f:
+            title = next((line[2:].strip() for line in f if line.startswith("# ")), name)
+        relative = p.relative_to(DOCS_DIR)
+        out.append({"name": name, "title": title, "time": file_time(p), "path": str(relative),
+                    "section": DOCS_SECTIONS[str(relative.parent)]})
+    return jsonify(out)
 
 
 def md_fix_lists(text):
@@ -1460,13 +1742,24 @@ def api_doc(name):
     @brief Документ в HTML. Картинки «img/…» показываются из docs/img.
     """
     import markdown
-    p = os.path.join(DOCS_DIR, os.path.basename(name) + ".md")
-    if not os.path.exists(p):
+    docs = doc_paths()
+    # Старая закладка на первоначальный эскиз ведёт к действующему объяснению.
+    p = docs.get("vo_simple" if name == "vo_algorithm" else name)
+    if p is None:
         return jsonify(ok=False, html="<p>нет такого документа</p>")
-    html = markdown.markdown(md_fix_lists(open(p, encoding="utf-8").read()),
+    html = markdown.markdown(md_fix_lists(p.read_text(encoding="utf-8")),
                              extensions=["tables", "fenced_code", "sane_lists"])
+
+    def doc_href(match):
+        """@brief Связывает относительную Markdown-ссылку с адресом вкладки."""
+        target = (p.parent / match[1]).resolve()
+        if target == docs.get(target.stem):
+            return f'href="#docs/{target.stem}"'
+        return match[0]
+
+    html = re.sub(r'href="([.\w/-]+\.md)"', doc_href, html)
     html = html.replace('src="img/', 'src="/docs/img/')
-    return jsonify(ok=True, html=html, time=file_time(p))
+    return jsonify(ok=True, name=p.stem, html=html, time=file_time(p))
 
 
 @app.route("/docs/img/<path:name>")

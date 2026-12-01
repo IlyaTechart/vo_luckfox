@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <math.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include "mavlink_rx.h"
@@ -43,7 +44,7 @@ static int vo_running(void)
     return found;
 }
 
-static volatile int running = 1;   ///< 0 — Ctrl+C
+static volatile sig_atomic_t running = 1;   ///< 0 — Ctrl+C
 
 /**
  * @brief Ctrl+C: закончить.
@@ -55,7 +56,7 @@ static void on_sig(int s) { (void)s; running = 0; }
  * @param s состояние
  * @param t0 «сейчас» по тем же часам (для возраста данных); 0 — не печатать возраст
  */
-static void print_state(const MavState &s)
+static void print_state(const FcTelemetry &s)
 {
     printf("bytes %llu msgs %u crc err %u att %u | roll %+6.1f pitch %+6.1f yaw %+6.1f deg | alt rel %.1f msl %.1f "
            "hud %.1f m | gs %.1f m/s | gps fix %d sats %d %.6f %.6f | sysid %d | sync %d RTT %.3f ms offset %.6f s\n",
@@ -86,7 +87,7 @@ int main(int argc, char **argv)
         size_t n;
         while ((n = fread(b, 1, sizeof(b), f)) > 0) mav_feed(b, (int)n);
         fclose(f);
-        MavState s;
+        FcTelemetry s;
         mav_get(&s);
         print_state(s);
         if (log) fclose(log);
@@ -106,11 +107,19 @@ int main(int argc, char **argv)
     mav_set_log(log);
     printf("mav_test: listening on %s at %d baud%s\n", dev, baud, log ? ", logging" : "");
     // Шаг 0,2 с: живые показания для веб — 5 раз в секунду, строка в терминал — раз в секунду.
-    for (int i = 0; running && (secs == 0 || i < secs * 5); i++) {
-        usleep(200000);
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    double begin=ts.tv_sec+ts.tv_nsec*1e-9, next=begin+.2;
+    int i=0;
+    while (running && !mav_poll(100)) {
+        clock_gettime(CLOCK_MONOTONIC,&ts);
+        double now=ts.tv_sec+ts.tv_nsec*1e-9;
+        if (secs>0 && now-begin>secs+.1) break;
+        if (now<next) continue;
+        next+=.2;
         mav_write_live(MAV_LIVE_PATH, "mav_test");
-        if (i % 5 == 4) {
-            MavState s;
+        if (++i % 5 == 0) {
+            FcTelemetry s;
             mav_get(&s);
             print_state(s);
             if (vo_running()) {     // запустилась vo (автозапуск записи) — уступаем ей порт
@@ -119,8 +128,8 @@ int main(int argc, char **argv)
             }
         }
     }
-    mav_close();
     unlink(MAV_LIVE_PATH);
+    mav_close();
     if (log) fclose(log);
     return 0;
 }

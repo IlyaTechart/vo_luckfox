@@ -1,35 +1,58 @@
 /**
  * @file docs.js
- * @brief Вкладка «Документация»: список docs/*.md и показ выбранного.
- * Веб-интерфейс vo_luckfox; файлы подключаются по порядку в templates/index.html и делят общие
- * переменные и функции (обычные скрипты, не модули).
+ * @brief Справочник, исследования и архив во вкладке документации.
  */
 "use strict";
 
-// ---------------- Документация ----------------
 let docCur = "";
+
+/** Показывает каталог. Архив и отчёты можно раскрыть отдельно. */
 async function loadDocs() {
   const list = await (await fetch("/api/docs")).json();
   const box = $("#doc-list");
-  box.innerHTML = "";
+  box.replaceChildren();
+  const groups = new Map();
   for (const d of list) {
-    const el = document.createElement("div");
-    el.className = "list-item" + (d.name === docCur ? " sel" : "");
-    el.innerHTML = "<b></b><br><span class='muted small'></span>";
-    el.querySelector("b").textContent = d.title;
-    el.querySelector("span").textContent = d.name + ".md · " + d.time;
-    el.addEventListener("click", () => showDoc(d.name));
-    box.appendChild(el);
+    if (!groups.has(d.section)) {
+      const group = document.createElement("details");
+      const title = document.createElement("summary");
+      title.textContent = d.section;
+      group.open = groups.size === 0;
+      group.appendChild(title);
+      box.appendChild(group);
+      groups.set(d.section, group);
+    }
+    const link = document.createElement("a");
+    link.className = "list-item";
+    link.dataset.doc = d.name;
+    link.href = "#docs/" + d.name;
+    link.textContent = d.title;
+    link.title = d.path;
+    groups.get(d.section).appendChild(link);
   }
-  if (docCur) showDoc(docCur);
-  else if (list.length) showDoc(list[0].name);
+  if (list.length) await showDoc(docCur || list[0].name);
 }
+
+/** Открывает документ по постоянному имени и раскрывает его раздел. */
 async function showDoc(name) {
   docCur = name;
-  $$("#doc-list .list-item").forEach((x) => x.classList.toggle("sel", x.textContent.includes(name + ".md")));
   const d = await (await fetch("/api/doc/" + encodeURIComponent(name))).json();
+  if (docCur !== name) return;
+  docCur = d.name || name;
+  for (const link of $$("#doc-list [data-doc]")) {
+    const active = link.dataset.doc === docCur;
+    link.classList.toggle("sel", active);
+    if (active) link.parentElement.open = true;
+  }
   $("#doc-body").innerHTML = d.html;
   $("#doc-body").scrollTop = 0;
   window.scrollTo({ top: 0 });
-  history.replaceState(null, "", "#docs/" + name);     // ссылку на документ можно скопировать
+  history.replaceState(null, "", "#docs/" + docCur);
 }
+
+$("#tab-docs").addEventListener("click", (event) => {
+  const link = event.target.closest('a[href^="#docs/"]');
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  showDoc(link.hash.slice(6));
+});

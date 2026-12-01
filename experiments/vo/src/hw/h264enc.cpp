@@ -1,0 +1,239 @@
+/**
+ * @file h264enc.cpp
+ * @brief Реализация кодера: два буфера NV12 → rockit VENC (H.264) → FILE*.
+ *
+ * Кодер не умеет брать cv::Mat напрямую. Ему нужен кадр в блоке памяти rockit в формате
+ * NV12 — так принято хранить видео:
+ *  - сначала плоскость Y (яркость), w×h байт;
+ *  - потом плоскость UV (цвет), w×h/2 байт: пары U,V на каждый квадрат 2×2 пикселя.
+ *
+ * Буферов два, у каждого своё состояние:
+ *  FREE (свободен) → FILLING (главный цикл рисует) → READY (ждёт сжатия) → ENCODING → FREE.
+ * Состояния защищены мьютексом, поток видео спит на условной переменной, пока нет READY.
+ */
+#include <string.h>
+#include <pthread.h>
+#include "rk_mpi_sys.h"
+#include "rk_mpi_mb.h"
+#include "rk_mpi_venc.h"
+#include "h264enc.h"
+
+#define VENC_CH  0  ///< номер канала кодера rockit
+#define NUM_BUFS 2  ///< число буферов кадра
+
+/**
+ * @brief Состояние буфера кадра.
+ */
+enum BufState { FREE, FILLING, READY, ENCODING };
+
+static MB_POOL   pool = MB_INVALID_POOLID;      ///< пул памяти под буферы кадра
+static MB_BLK    blks[NUM_BUFS];                ///< буферы кадра NV12
+static BufState  state[NUM_BUFS];               ///< состояние каждого буфера
+static int       ready_buf = -1;                ///< какой буфер ждёт сжатия (-1 — никакой)
+static int       stopping = 0;                  ///< 1 — пора выходить из h264enc_run_once
+static pthread_mutex_t mtx  = PTHREAD_MUTEX_INITIALIZER;   ///< защищает state, ready_buf, stopping
+static pthread_cond_t  cond = PTHREAD_COND_INITIALIZER;    ///< «будильник» потока видео
+static int       enc_w, enc_h;                  ///< размер кадра
+static int       vir_h;                         ///< высота плоскости Y в памяти (кратна 16)
+static int       opened = 0;                    ///< 1 — канал кодера создан
+
+static FILE *index_file=NULL; ///< журнал только реально записанных кадров
+static uint64_t video_number=0, video_bytes=0; ///< счётчик кадров и байтов
+static int frame_ids[NUM_BUFS]; ///< идентификатор кадра VO
+static uint64_t capture_times[NUM_BUFS]; ///< метка камеры, нс
+
+void h264enc_set_index(FILE *f)
+{
+    index_file=f; video_number=video_bytes=0;
+    if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length\n");
+}
+
+int h264enc_open(int w, int h, int kbps)
+{
+    ready_buf=-1; stopping=0;
+    enc_w = w;
+    enc_h = h;
+    vir_h = (h + 15) & ~15;     // кодер работает блоками 16×16, высоту в памяти выравниваем
+
+    // Два буфера NV12: Y (w × vir_h) + UV (w × vir_h / 2). CACHED: процессор пишет в них много.
+    MB_POOL_CONFIG_S pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.u64MBSize   = w * vir_h * 3 / 2;
+    pc.u32MBCnt    = NUM_BUFS;
+    pc.enAllocType = MB_ALLOC_TYPE_DMA;
+    pc.enRemapMode = MB_REMAP_MODE_CACHED;
+    pool = RK_MPI_MB_CreatePool(&pc);
+    if (pool == MB_INVALID_POOLID) { fprintf(stderr, "h264enc: CreatePool failed\n"); return -1; }
+    for (int i = 0; i < NUM_BUFS; i++) {
+        blks[i] = RK_MPI_MB_GetMB(pool, pc.u64MBSize, RK_TRUE);
+        if (!blks[i]) { fprintf(stderr, "h264enc: GetMB failed\n"); return -1; }
+        state[i] = FREE;
+    }
+
+    // Канал кодера: H.264, вход NV12 (в rockit он называется YUV420SP), постоянный битрейт.
+    VENC_CHN_ATTR_S attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.stVencAttr.enType          = RK_VIDEO_ID_AVC;
+    attr.stVencAttr.u32Profile      = H264E_PROFILE_HIGH;
+    attr.stVencAttr.enPixelFormat   = RK_FMT_YUV420SP;
+    attr.stVencAttr.u32PicWidth     = w;
+    attr.stVencAttr.u32PicHeight    = h;
+    attr.stVencAttr.u32VirWidth     = w;
+    attr.stVencAttr.u32VirHeight    = vir_h;
+    attr.stVencAttr.u32StreamBufCnt = 4;
+    attr.stVencAttr.u32BufSize      = w * vir_h;    // память под сжатые кадры, с запасом
+
+    attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+    attr.stRcAttr.stH264Cbr.u32Gop              = 30;   // I-кадр раз в 30 кадров
+    attr.stRcAttr.stH264Cbr.u32BitRate          = kbps;
+    attr.stRcAttr.stH264Cbr.u32SrcFrameRateNum  = 30;
+    attr.stRcAttr.stH264Cbr.u32SrcFrameRateDen  = 1;
+    attr.stRcAttr.stH264Cbr.fr32DstFrameRateNum = 30;
+    attr.stRcAttr.stH264Cbr.fr32DstFrameRateDen = 1;
+
+    if (RK_MPI_VENC_CreateChn(VENC_CH, &attr) != RK_SUCCESS) {
+        fprintf(stderr, "h264enc: VENC_CreateChn failed\n");
+        return -1;
+    }
+    opened = 1;
+    VENC_RECV_PIC_PARAM_S recv;
+    memset(&recv, 0, sizeof(recv));
+    recv.s32RecvPicNum = -1;    // принимать кадры без ограничения числа
+    if (RK_MPI_VENC_StartRecvFrame(VENC_CH, &recv) != RK_SUCCESS) {
+        fprintf(stderr, "h264enc: VENC_StartRecvFrame failed\n");
+        return -1;
+    }
+    return 0;
+}
+
+int h264enc_begin(cv::Mat &y, cv::Mat &uv)
+{
+    // Берём свободный буфер. Если свободного нет — забираем ждущий сжатия (READY): старый,
+    // ещё не сжатый кадр заменится новым (видео пропустит кадр, зато покажет самое свежее).
+    pthread_mutex_lock(&mtx);
+    int buf = -1;
+    for (int i = 0; i < NUM_BUFS && buf < 0; i++)
+        if (state[i] == FREE) buf = i;
+    for (int i = 0; i < NUM_BUFS && buf < 0; i++)
+        if (!index_file && state[i] == READY) buf = i;
+    if (stopping || (index_file && ready_buf>=0)) buf=-1;
+    if (buf >= 0) {
+        state[buf] = FILLING;
+        if (ready_buf == buf) ready_buf = -1;
+    }
+    pthread_mutex_unlock(&mtx);
+    if (buf < 0) return -1;
+
+    // cv::Mat «смотрят» прямо на память буфера: Y в начале, UV — после Y (с учётом vir_h).
+    unsigned char *base = (unsigned char *)RK_MPI_MB_Handle2VirAddr(blks[buf]);
+    y  = cv::Mat(enc_h, enc_w, CV_8UC1, base, enc_w);
+    uv = cv::Mat(enc_h / 2, enc_w / 2, CV_8UC2, base + enc_w * vir_h, enc_w);
+    return buf;
+}
+
+int h264enc_buf_fd(int buf)
+{
+    return RK_MPI_MB_Handle2Fd(blks[buf]);
+}
+
+void h264enc_buf_for_cpu(int buf)
+{
+    // RK_TRUE = «дальше память будет читать процессор»: старые строки буфера в кэше выбрасываются.
+    RK_MPI_SYS_MmzFlushCache(blks[buf], RK_TRUE);
+}
+
+void h264enc_cancel(int buf)
+{
+    pthread_mutex_lock(&mtx); state[buf]=FREE; pthread_mutex_unlock(&mtx);
+}
+
+void h264enc_commit(int buf, int frame_id, uint64_t capture_ns)
+{
+    // Процессор писал через кэш — выталкиваем данные в память, чтобы их увидел кодер
+    // (RK_FALSE = «дальше память будет читать устройство»).
+    RK_MPI_SYS_MmzFlushCache(blks[buf], RK_FALSE);
+    pthread_mutex_lock(&mtx);
+    if (ready_buf>=0 && ready_buf!=buf) state[ready_buf]=FREE;
+    frame_ids[buf]=frame_id; capture_times[buf]=capture_ns;
+    state[buf] = READY;
+    ready_buf = buf;
+    pthread_cond_signal(&cond);     // разбудить поток видео
+    pthread_mutex_unlock(&mtx);
+}
+
+int h264enc_run_once(FILE *out)
+{
+    // 1. Ждём готовый буфер.
+    pthread_mutex_lock(&mtx);
+    while (ready_buf < 0 && !stopping)
+        pthread_cond_wait(&cond, &mtx);
+    if (stopping && ready_buf<0) { pthread_mutex_unlock(&mtx); return 1; }
+    int buf = ready_buf;
+    ready_buf = -1;
+    int frame_id=frame_ids[buf];
+    uint64_t capture_ns=capture_times[buf];
+    state[buf] = ENCODING;
+    pthread_mutex_unlock(&mtx);
+
+    // 2. Описываем кадр для кодера и сжимаем (таймаут 1000 мс).
+    VIDEO_FRAME_INFO_S vframe;
+    memset(&vframe, 0, sizeof(vframe));
+    vframe.stVFrame.pMbBlk        = blks[buf];
+    vframe.stVFrame.u64PTS = capture_ns/1000;
+    vframe.stVFrame.u32Width      = enc_w;
+    vframe.stVFrame.u32Height     = enc_h;
+    vframe.stVFrame.u32VirWidth   = enc_w;
+    vframe.stVFrame.u32VirHeight  = vir_h;
+    vframe.stVFrame.enPixelFormat = RK_FMT_YUV420SP;
+
+    VENC_STREAM_S stream;
+    VENC_PACK_S   pack;
+    memset(&stream, 0, sizeof(stream));
+    memset(&pack, 0, sizeof(pack));
+    stream.pstPack = &pack;
+    int ok = RK_MPI_VENC_SendFrame(VENC_CH, &vframe, 1000) == RK_SUCCESS &&
+             RK_MPI_VENC_GetStream(VENC_CH, &stream, 1000) == RK_SUCCESS;
+
+    // 3. Буфер кадра больше не нужен кодеру — освобождаем.
+    pthread_mutex_lock(&mtx);
+    state[buf] = FREE;
+    pthread_mutex_unlock(&mtx);
+    if (!ok) return -1;
+
+    // 4. Пишем сжатые данные и возвращаем их память кодеру.
+    // На этой версии rockit Handle2VirAddr уже даёт начало пакета (как в примере SDK):
+    // прибавление u32Offset повторно повреждает H.264 — проверено полным декодированием.
+    size_t len = pack.u32Len;
+    size_t written = fwrite(RK_MPI_MB_Handle2VirAddr(pack.pMbBlk), 1, len, out);
+    int flushed=fflush(out);
+    int indexed=1;
+    if (index_file && written==len && !flushed) {
+        indexed= fprintf(index_file,"%llu,%d,%llu,%llu,%llu,%zu\n",
+            (unsigned long long)video_number,frame_id,(unsigned long long)capture_ns,
+            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len)>0;
+        if (fflush(index_file)) indexed=0;
+    }
+    ++video_number; video_bytes+=written;
+    RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
+    return written == len && !flushed && indexed ? 0 : -1;
+}
+
+void h264enc_stop(void)
+{
+    pthread_mutex_lock(&mtx);
+    stopping = 1;
+    pthread_cond_broadcast(&cond);
+    pthread_mutex_unlock(&mtx);
+}
+
+void h264enc_close(void)
+{
+    if (opened) {
+        RK_MPI_VENC_StopRecvFrame(VENC_CH);
+        RK_MPI_VENC_DestroyChn(VENC_CH);
+        opened = 0;
+    }
+    for (int i = 0; i < NUM_BUFS; i++)
+        if (blks[i]) { RK_MPI_MB_ReleaseMB(blks[i]); blks[i] = NULL; }
+    if (pool != MB_INVALID_POOLID) { RK_MPI_MB_DestroyPool(pool); pool = MB_INVALID_POOLID; }
+}

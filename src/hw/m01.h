@@ -1,5 +1,5 @@
 /** @file m01.h
- * @brief Фоновый приём телеметрии лазерного дальномера M01.
+ * @brief Приём телеметрии JC02-1 через IPC.
  */
 #pragma once
 #include "m01_scale.h"
@@ -7,11 +7,14 @@
 extern "C" {
 #endif
 
-/** @brief Запускает один поток приёма с повторным открытием порта.
- * @param[in] device Путь к UART, действительный до m01_stop().
- * @return 0 при запуске, код pthread при ошибке. Вызывает один владелец.
+/** @brief Открывает сокет и запускает отдельный процесс rangefinder.
+ * @param[in] device Путь к UART для дочернего процесса.
+ * @param[in] endpoint Имя абстрактного Unix-сокета с префиксом @.
+ * @param[in] log Путь range.csv либо "-" без записи. Строки копируются.
+ * @param[in] session_fd Блокировка сеанса (fd ≥ 4) до m01_stop или -1 на отдельном стенде.
+ * @return 0 при запуске, -1 при ошибке. Вызывает один владелец.
  */
-int m01_start(const char *device);
+int m01_start(const char *device, const char *endpoint, const char *log, int session_fd);
 /** @brief Копирует ответы, полученные к моменту экспозиции, без обращения к UART или диску.
  * @param[in] frame_time Время кадра CLOCK_MONOTONIC, с.
  * @param[out] out Снимок, принадлежащий вызывающему потоку.

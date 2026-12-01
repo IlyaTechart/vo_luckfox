@@ -36,7 +36,7 @@ $$("#tabs button[data-tab]").forEach((b) =>
     $("#tab-" + b.dataset.tab).classList.add("active");
     if (b.dataset.tab === "cfg" && !cfgLoaded) loadCfg();
     if (b.dataset.tab === "stand" && !standLoaded) loadStand();
-    if (b.dataset.tab === "sweep") { if (!sweepLoaded) loadSweep(); else loadSweepList(); if (!exLoaded) exLoad(); }
+    if (b.dataset.tab === "sweep") loadFlightSweeps();
     if (b.dataset.tab === "hist") loadHist();
     if (b.dataset.tab === "flight") loadFlight();
     if (b.dataset.tab === "research") loadResearch();
@@ -74,6 +74,7 @@ async function pollStatus() {
 
 function setVideo(on) {
   streamOn = on;
+  $("#video-native").disabled = !on;
   const img = $("#video");
   if (on) {
     img.src = "/video.mjpg?t=" + Date.now();     // новый адрес — браузер открывает поток заново
