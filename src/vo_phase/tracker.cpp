@@ -1,0 +1,330 @@
+/**
+ * @file tracker.cpp
+ * @brief Фазовая одометрия, восстановление по недавней опоре и снимки для отладочного видео.
+ */
+#include "tracker.h"
+#include "sensor_filter.h"
+#include "phase_masked.h"
+#include "feature_grid.h" // Размер сетки для воспроизведения старых points.bin.
+#include <limits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <pthread.h>
+
+static TrackerParams tp_{};
+static TrackerState st{};
+static double focal = 0;
+static constexpr double DT_MAX = 0.2; ///< Максимальный интервал между кадрами, с.
+
+TrackerParams *tracker_params() { return &tp_; }
+const TrackerState *tracker_state() { return &st; }
+void tracker_set_focal(double f) { focal = f; }
+
+static MaskedPhaseState phase_state; ///< Предыдущая малая копия; полного дополнительного кадра нет.
+static const int PHASE_ANCHORS = 10; ///< Ёмкость кольца принятых опор.
+static const double PHASE_RECOVERY_SECONDS = .2; ///< Предел возраста опоры, с.
+static const double PHASE_HINT_SECONDS = .15; ///< Срок доверия скорости после принятого измерения.
+/** @brief Опора с известной накопленной позицией в общих пиксельных осях. */
+struct PhaseAnchor {
+    MaskedPhaseState state; ///< Малая копия и ориентация, независимо от соседней пары.
+    double time = -1;       ///< Время опоры; -1 — пустая запись.
+    double x = 0, y = 0;    ///< Принятая позиция на момент опоры.
+    double quality = 0;    ///< Отклик принятого измерения.
+    int frame = 0;         ///< Номер кадра внутри текущей фазовой серии.
+};
+static PhaseAnchor phase_anchors[PHASE_ANCHORS]; ///< Кольцо последних принятых кадров.
+static int phase_anchor_write = 0, phase_frame = 0; ///< Индекс записи и счётчик кадров.
+static cv::Point2d phase_rate; ///< Скорость камеры в общих пиксельных осях, только по измерениям.
+static double phase_rate_time = -1; ///< Время последнего принятого измерения скорости.
+static int phase_rate_samples = 0; ///< Для прогноза требуются минимум две принятые оценки.
+
+/** @brief Сбросить кольцо и прогноз, не меняя накопленную позицию. */
+static void phase_history_clear(void)
+{
+    for (int i=0;i<PHASE_ANCHORS;i++) phase_anchors[i]=PhaseAnchor();
+    phase_anchor_write=phase_frame=phase_rate_samples=0;
+    phase_rate=cv::Point2d(); phase_rate_time=-1;
+}
+
+/** @brief Перевести прогноз движения камеры в сдвиг текстуры опорного кадра.
+ * @param movement движение в общих осях @param yaw курс опоры @return сдвиг текстуры. */
+static cv::Point2d phase_texture_hint(cv::Point2d movement,double yaw)
+{
+    double c=cos(yaw), s=sin(yaw);
+    return cv::Point2d(-c*movement.x-s*movement.y,s*movement.x-c*movement.y);
+}
+
+static TiltFilter tilt_filter;      ///< Крен и тангаж в момент последних обработанных кадров.
+static double dispatch_time = -1;    ///< Метка предыдущего кадра, для обнаружения разрывов.
+static cv::Size dispatch_size;       ///< Размер предыдущего кадра.
+static double phase_yaw_offset = 0;  ///< Привязка IMU к общему курсу при включении фазы.
+
+#include "tracker_options.inc"
+
+/** @brief Освободить опорные данные после завершения фоновых задач, сохранив общий путь. */
+static void discard_reference(void)
+{
+    tilt_filter = TiltFilter{};
+    st.vx=st.vy=st.vth=0;
+    st.m=Motion(); st.guess=Motion();
+    st.points=st.tracked=st.cells=st.added=st.pred_run=st.coarse=st.ok=0;
+    st.ms_coarse=st.ms_klt=st.ms_ransac=st.ms_fill=st.ms_fill_bg=0;
+    st.mode=TM_LOST; st.phase=PhaseInfo();
+    masked_phase_init(phase_state,tp_.phase_width,tp_.phase_response,
+                      tp_.phase_overlap,tp_.phase_crop,tp_.required_phase_psr());
+    phase_state.imu_axes=tp_.imu_axes;
+    phase_state.ccorr_min_peak_gap=tp_.ccorr_min_peak_gap;
+    phase_history_clear();
+}
+
+void tracker_reset(void)
+{
+    discard_reference();
+    st=TrackerState(); st.mode=TM_LOST; st.noise=-1;
+    dispatch_time=-1;
+    dispatch_size=cv::Size();
+}
+
+void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, double, cv::Rect spot, const cv::Mat &scaled)
+{
+    st.phase_min_response=NAN;
+#ifdef VO_USE_CCORR
+    st.algorithm=VO_CCORR;
+#else
+    st.algorithm=VO_PHASE;
+#endif
+    const bool valid_imu=imu && imu->valid && focal>0 && std::isfinite(imu->roll) &&
+                         std::isfinite(imu->pitch) && std::isfinite(imu->yaw);
+    if (!std::isfinite(t)) {
+        discard_reference();
+        st.initialized=0;
+        st.imu=0;
+        st.frames_lost++;
+        dispatch_time=-1;
+        return;
+    }
+    double dt=dispatch_time>=0 ? t-dispatch_time : 0;
+    if (dispatch_size!=gray.size() || dt<=0 || dt>DT_MAX) discard_reference();
+    const ImuSample filtered=tilt_filter.update(valid_imu ? *imu : ImuSample{},t,tp_.tilt_filter_ms);
+    imu=filtered.valid ? &filtered : nullptr;
+    dispatch_time=t;
+    dispatch_size=gray.size();
+    bool imu_changed=phase_state.ready && phase_state.previous_imu!=(int)valid_imu;
+    if ((!phase_state.ready || imu_changed) && valid_imu) phase_yaw_offset=st.psi-imu->yaw;
+    double yaw=valid_imu ? imu->yaw+phase_yaw_offset : st.psi;
+    if (imu_changed) phase_history_clear();
+    phase_frame++;
+    bool hint_valid=phase_rate_samples>=2 && phase_rate_time>=0 &&
+                    t-phase_rate_time<=PHASE_HINT_SECONDS && dt>0;
+    cv::Point2d hint=hint_valid ? phase_texture_hint(phase_rate*dt,phase_state.yaw) : cv::Point2d();
+    // При прогнозе за пределами заметного перекрытия используем обычную пару.
+    if (fabs(hint.x)>.4*gray.cols || fabs(hint.y)>.4*gray.rows) hint=cv::Point2d();
+    bool had_gap=phase_rate_time>=0 && t-phase_rate_time>dt+1e-6;
+    MaskedPhaseResult result;
+    double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
+                                  valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled);
+    int recovered=0, span=1;
+    double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
+    if (result.ready && (!result.accepted || had_gap)) {
+        int best=-1;
+        double best_score=-1;
+        cv::Point2d best_hint;
+        // Дешёвый выбор опоры без FFT: возраст, качество и ожидаемое перекрытие.
+        for (int i=0;i<PHASE_ANCHORS;i++) {
+            const PhaseAnchor &a=phase_anchors[i];
+            double age=t-a.time;
+            if (a.time<0 || age<=0 || age>PHASE_RECOVERY_SECONDS+1e-9 ||
+                a.state.previous_imu!=(int)valid_imu) continue;
+            bool same_pair=phase_frame-a.frame==1;
+            // Можно повторить соседнюю пару без неудачной подсказки, но не дважды одинаковую.
+            if (same_pair && (result.accepted || (hint.x==0 && hint.y==0))) continue;
+            cv::Point2d guess;
+            if (hint_valid && !same_pair) {
+                cv::Point2d target(st.X,st.Y);
+                target+=phase_rate*(t-phase_rate_time);
+                guess=phase_texture_hint(target-cv::Point2d(a.x,a.y),a.state.yaw);
+            }
+            double overlap=std::max(0.,1-fabs(guess.x)/gray.cols)*std::max(0.,1-fabs(guess.y)/gray.rows);
+            if (overlap<tp_.phase_overlap) continue;
+            double score=overlap*std::max(.05,a.quality)/(1+age*30);
+            if (score>best_score) { best=i; best_score=score; best_hint=guess; }
+        }
+        if (best>=0) {
+            const PhaseAnchor &a=phase_anchors[best];
+            MaskedPhaseState trial=a.state;
+            trial.previous=a.state.previous.clone();
+            MaskedPhaseResult bridge;
+            ms+=masked_phase_update(trial,gray,focal,valid_imu,
+                                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled);
+            if (bridge.ready && bridge.accepted) {
+                result=bridge; recovered=1; span=phase_frame-a.frame; measured_dt=t-a.time;
+                origin_x=a.x; origin_y=a.y;
+            }
+        }
+    }
+    st.guess.dx=hint.x; st.guess.dy=hint.y;
+    st.phase_min_response=result.min_response;
+    st.phase={result.ready,(float)result.delta.x,(float)result.delta.y,(float)result.response,
+              (float)result.overlap,(float)result.crop,(float)result.psr,(float)ms,(float)result.reference_yaw};
+    st.m=Motion(); st.m.dx=result.delta.x; st.m.dy=result.delta.y;
+    st.initialized=!result.ready; st.imu=valid_imu; st.dt=dt;
+    st.noise=-1; // Анализатор условий в фазовом режиме не запускался.
+    st.ok=result.accepted; st.mode=st.ok?TM_OK:TM_LOST;
+    st.vx=st.vy=st.vth=0; st.psi=yaw;
+    if (st.algorithm==VO_CCORR)
+        st.ref_why=st.initialized?"ccorr-init":recovered?"ccorr-recov":"ccorr-pair";
+    else st.ref_why=st.initialized?"phase-init":recovered?"phase-recov":"phase-pair";
+    st.ref_age=span;
+    if (st.initialized) st.refs++;
+    if (st.ok) {
+        double c=cos(result.reference_yaw), s=sin(result.reference_yaw);
+        // Опора может быть старше уже учтённого движения: ставим целевую позицию,
+        // а не прибавляем весь мост к текущей позиции второй раз.
+        st.X=origin_x-(c*result.delta.x-s*result.delta.y);
+        st.Y=origin_y-(s*result.delta.x+c*result.delta.y);
+        if (measured_dt>0) {
+            phase_rate=cv::Point2d(st.X-origin_x,st.Y-origin_y)*(1/measured_dt);
+            phase_rate_time=t; phase_rate_samples++;
+        }
+        if (measured_dt>0) { st.vx=result.delta.x/measured_dt; st.vy=result.delta.y/measured_dt; }
+        st.frames_ok++;
+    } else st.frames_lost++;
+    if (st.ok || st.initialized) {
+        // copyTo внутри следующей корреляции не должен перезаписать сохранённую опору.
+        PhaseAnchor &a=phase_anchors[phase_anchor_write];
+        a.state=phase_state; a.state.previous=phase_state.previous.clone();
+        a.time=t; a.x=st.X; a.y=st.Y; a.frame=phase_frame;
+        a.quality=st.ok?result.response:.05;
+        phase_anchor_write=(phase_anchor_write+1)%PHASE_ANCHORS;
+    }
+}
+
+// ---- Снимок для рисования из другого потока ----
+static pthread_mutex_t      snap_mtx = PTHREAD_MUTEX_INITIALIZER;  ///< защищает снимок
+static std::vector<TrackerDrawPoint> snap_rp;   ///< точки на момент tracker_snapshot()
+static TrackerState         snap_st;    ///< состояние на момент tracker_snapshot()
+
+void tracker_snapshot(void)
+{
+    pthread_mutex_lock(&snap_mtx);
+    snap_rp.clear();
+    snap_st = st;
+    pthread_mutex_unlock(&snap_mtx);
+}
+
+void tracker_get_snapshot(TrackerState &s, std::vector<TrackerDrawPoint> &pts)
+{
+    pthread_mutex_lock(&snap_mtx);
+    s = snap_st;
+    pts = snap_rp;
+    pthread_mutex_unlock(&snap_mtx);
+}
+
+void tracker_set_snapshot(const TrackerState &s, const std::vector<TrackerDrawPoint> &pts)
+{
+    pthread_mutex_lock(&snap_mtx);
+    snap_st = s;
+    snap_rp = pts;
+    pthread_mutex_unlock(&snap_mtx);
+}
+
+void tracker_draw(Overlay &ov)
+{
+    pthread_mutex_lock(&snap_mtx);
+    const std::vector<TrackerDrawPoint> &rp = snap_rp;      // рисуем снимок, а не живые точки
+    int t = ov.y.cols >= 1280 ? 2 : 1;              // толщина линий
+    int r = ov.y.cols / 240;                        // радиус точки: 8 px на 1920
+    float w = ov.y.cols / ov.scale, h = ov.y.rows / ov.scale;   // размер кадра алгоритма
+
+    if (snap_st.algorithm==VO_PHASE || snap_st.algorithm==VO_CCORR) {
+        // Вектор движения камеры в осях предыдущего кадра: противоположен сдвигу текстуры.
+        if (snap_st.phase.ready && !snap_st.no_height) {
+            cv::Point2f a(w/2,h/2), d(-snap_st.phase.dx,-snap_st.phase.dy);
+            // Усиливаем подтверждённое движение плавно: при четверти ширины кадра
+            // в секунду стрелка уже в полтора раза длиннее измеренного сдвига.
+            if (snap_st.ok) {
+                const double speed = std::hypot(snap_st.vx, snap_st.vy);
+                d *= 1.0 + 0.5 * std::min(1.0, speed / (0.25 * w));
+            }
+            const double len = cv::norm(d);
+            const double limit = 0.35 * std::min(w, h);
+            if (len > limit) d *= limit / len;
+            cv::Point2f b=a+d;
+            OvColor color=snap_st.ok?OV_YELLOW:OV_RED;
+            ov_line(ov,a,b,color,t);
+            if (len>1) {
+                cv::Point2f u=d/(float)cv::norm(d), side(-u.y,u.x);
+                ov_line(ov,b,b-u*8+side*4,color,t);
+                ov_line(ov,b,b-u*8-side*4,color,t);
+            }
+            ov_circle(ov,a,3,OV_WHITE,1);
+        }
+        pthread_mutex_unlock(&snap_mtx);
+        return;
+    }
+
+    // Сетка — тонкие белые линии.
+    for (int c = 1; c < GRID_COLS; c++)
+        ov_line(ov, cv::Point2f(w * c / GRID_COLS, 0), cv::Point2f(w * c / GRID_COLS, h), OV_WHITE, 1);
+    for (int c = 1; c < GRID_ROWS; c++)
+        ov_line(ov, cv::Point2f(0, h * c / GRID_ROWS), cv::Point2f(w, h * c / GRID_ROWS), OV_WHITE, 1);
+
+    // Точки: зелёные — согласные, красные — найдены, но несогласны, белые маленькие — на этом
+    // кадре не найдены (нарисованы там, где должны быть по оценке движения). За точкой — её хвост:
+    // где она была последние TRAIL_LEN кадров (жёлтая ломаная).
+    for (size_t i = 0; i < rp.size(); i++) {
+        const std::vector<cv::Point2f> &tr = rp[i].trail;
+        for (size_t j = 1; j < tr.size(); j++)
+            ov_line(ov, tr[j - 1], tr[j], OV_YELLOW, t);
+        if (rp[i].found)
+            ov_circle(ov, rp[i].q, r, rp[i].inl ? OV_GREEN : OV_RED, t);
+        else
+            ov_circle(ov, rp[i].q, r / 2, OV_WHITE, 1);
+    }
+    pthread_mutex_unlock(&snap_mtx);
+}
+
+void tracker_text(Overlay &ov, int first)
+{
+    static const char *mode_name[] = { "OK", "PRED", "LOST" };
+    static const OvColor mode_color[] = { OV_GREEN, OV_YELLOW, OV_RED };
+    pthread_mutex_lock(&snap_mtx);
+    TrackerState st = snap_st;                      // пишем снимок, а не живое состояние
+    pthread_mutex_unlock(&snap_mtx);
+    char text[128];
+    if (st.algorithm==VO_PHASE || st.algorithm==VO_CCORR) {
+        snprintf(text,sizeof(text),"%s %s  IMU %s  %.2f ms",st.algorithm==VO_CCORR?"ZNCC":"PHASE",st.no_height?"NO_HEIGHT":st.initialized?"INIT":st.ok?(st.ref_age>1?"RECOVERED":"OK"):"LOST",st.imu?"ON":"OFF",st.phase.ms);
+        ov_text(ov,first,text,st.ok?OV_GREEN:OV_RED);
+        snprintf(text,sizeof(text),"texture dx %+.2f dy %+.2f px | camera arrow = -texture",st.phase.dx,st.phase.dy);
+        ov_text(ov,first+1,text,OV_WHITE);
+        snprintf(text,sizeof(text),"response %.3f  overlap %.2f  crop %.2f  PSR %.1f",st.phase.response,st.phase.overlap,st.phase.crop,st.phase.psr);
+        ov_text(ov,first+2,text,OV_GREEN);
+        snprintf(text,sizeof(text),"path X %+.1f Y %+.1f px  psi %+.2f deg",st.X,st.Y,st.psi*180/M_PI);
+        ov_text(ov,first+3,text,OV_YELLOW);
+        snprintf(text,sizeof(text),"ok %d pred %d lost %d | %s span %d",st.frames_ok,st.frames_pred,st.frames_lost,
+                 st.ok?"accepted": "no displacement",st.ref_age);
+        ov_text(ov,first+4,text,OV_WHITE);
+        return;
+    }
+    snprintf(text, sizeof(text), "pts %d  klt %d  inl %d  cells %d  %s  (v %+.0f %+.0f px/s)",
+             st.points, st.tracked, st.m.inliers, st.cells,
+             st.no_height?"NO_HEIGHT":st.initialized?"INIT":mode_name[st.mode], st.vx, st.vy);
+    ov_text(ov, first, text, mode_color[st.mode]);
+    static const char *coarse_name[] = { "-", "ok", "fail" };
+    snprintf(text, sizeof(text), "ref->cur dx %+.2f dy %+.2f rot %+.3f rms %.2f | guess %+.0f %+.0f | coarse %s %.1fms",
+             st.m.dx, st.m.dy, st.m.theta * 180 / M_PI, st.m.rms, st.guess.dx, st.guess.dy,
+             coarse_name[st.coarse], st.ms_coarse);
+    ov_text(ov, first + 1, text, OV_GREEN);
+    snprintf(text, sizeof(text), "path X %+.1f  Y %+.1f px  psi %+.2f deg  (ok %d, pred %d, lost %d)",
+             st.X, st.Y, st.psi * 180 / M_PI, st.frames_ok, st.frames_pred, st.frames_lost);
+    ov_text(ov, first + 2, text, OV_YELLOW);
+    snprintf(text, sizeof(text), "ref #%d age %d (%s)  klt %.1f  ransac %.1f  fill %.1f (bg %.1f) ms  new %d",
+             st.refs, st.ref_age, st.ref_why ? st.ref_why : "-", st.ms_klt, st.ms_ransac, st.ms_fill, st.ms_fill_bg,
+             st.added);
+    ov_text(ov, first + 3, text, OV_WHITE);
+    snprintf(text, sizeof(text), "points search: feig %.2g  fdw %d  (auto: %s) | noise %.1f",
+             st.feig, st.fdw, st.tune, st.noise);
+    ov_text(ov, first + 4, text, OV_WHITE);
+}
