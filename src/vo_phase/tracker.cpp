@@ -242,22 +242,20 @@ void tracker_draw(Overlay &ov)
         // Вектор движения камеры в осях предыдущего кадра: противоположен сдвигу текстуры.
         if (snap_st.phase.ready && !snap_st.no_height) {
             cv::Point2f a(w/2,h/2), d(-snap_st.phase.dx,-snap_st.phase.dy);
-            // Усиливаем подтверждённое движение плавно: при четверти ширины кадра
-            // в секунду стрелка уже в полтора раза длиннее измеренного сдвига.
-            if (snap_st.ok) {
-                const double speed = std::hypot(snap_st.vx, snap_st.vy);
-                d *= 1.0 + 0.5 * std::min(1.0, speed / (0.25 * w));
-            }
-            const double len = cv::norm(d);
-            const double limit = 0.35 * std::min(w, h);
-            if (len > limit) d *= limit / len;
-            cv::Point2f b=a+d;
-            OvColor color=snap_st.ok?OV_YELLOW:OV_RED;
-            ov_line(ov,a,b,color,t);
-            if (len>1) {
-                cv::Point2f u=d/(float)cv::norm(d), side(-u.y,u.x);
-                ov_line(ov,b,b-u*8+side*4,color,t);
-                ov_line(ov,b,b-u*8-side*4,color,t);
+            const float length = cv::norm(d);
+            if (snap_st.ok && length > 0) {
+                const cv::Point2f direction = d / length;
+                const float shaft = std::min(length, 0.35f * std::min(w, h));
+                const cv::Point2f tip = a + direction * shaft;
+                ov_line(ov, a, tip, OV_YELLOW, t);
+                if (shaft * ov.scale > 1) {
+                    // Наконечник короткой стрелки должен оставаться перед центром кадра.
+                    const float head = std::min(8.0f, shaft * 0.4f);
+                    const cv::Point2f base = tip - direction * head;
+                    const cv::Point2f side(-direction.y * head * 0.5f, direction.x * head * 0.5f);
+                    ov_line(ov, tip, base + side, OV_YELLOW, t);
+                    ov_line(ov, tip, base - side, OV_YELLOW, t);
+                }
             }
             ov_circle(ov,a,3,OV_WHITE,1);
         }
