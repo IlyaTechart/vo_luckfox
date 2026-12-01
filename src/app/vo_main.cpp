@@ -69,6 +69,9 @@
 #include "overlay.h"
 #include "tracker.h"
 #include "snaplog.h"
+#ifdef VO_USE_CCORR
+#include "ccorr_trace.h"
+#endif
 #include "rga_prep.h"
 #include "rve_lk.h"
 #include "feature_grid.h"
@@ -570,6 +573,9 @@ int main(int argc, char **argv)
         std::string vpath = rec_dir + "/video.h264", cpath = rec_dir + "/frames.csv";
         rec_video = fopen(vpath.c_str(), "wb");
         rec_csv = fopen(cpath.c_str(), "w");
+#ifdef VO_USE_CCORR
+        if (!ccorr_trace_open(rec_dir.c_str())) return 1;
+#endif
         rec_index=fopen((rec_dir+"/video_index.csv").c_str(),"w");
         h264enc_set_index(rec_index);
         if (!rec_video || !rec_csv || !rec_index) {
@@ -725,6 +731,9 @@ int main(int argc, char **argv)
         t_work += now_sec() - t0;
 
         // 3. Алгоритм: точки, KLT, RANSAC, путь.
+#ifdef VO_USE_CCORR
+        ccorr_trace_frame(frame);
+#endif
         double t1 = now_sec();
         ImuSample imu = {};
         double height=mav_dev.empty()?track_alt:NAN;
@@ -822,6 +831,9 @@ int main(int argc, char **argv)
                    tk.x, tk.y, sqrt(tk.x * tk.x + tk.y * tk.y), tk.dist, tk.h, tk.src);
             fflush(stdout);     // сразу вывести строку (по ssh вывод иначе копится в буфере)
             if (rec_csv) {      // журнал полёта — на диск раз в секунду (обрыв питания — потеря ≤ 1 с)
+#ifdef VO_USE_CCORR
+                ccorr_trace_flush();
+#endif
                 fflush(rec_csv);
                 fsync(fileno(rec_csv));
             }
@@ -853,6 +865,9 @@ int main(int argc, char **argv)
     if (mav_on) { mav_close(); unlink(MAV_LIVE_PATH); }    // vo вышла — показаний больше нет
     if (mav_log) fclose(mav_log);
     if (rec_index) { fflush(rec_index); fsync(fileno(rec_index)); fclose(rec_index); }
+#ifdef VO_USE_CCORR
+    ccorr_trace_close();
+#endif
     if (rec_csv) { fflush(rec_csv); fsync(fileno(rec_csv)); fclose(rec_csv); }
     if (track_csv) { fflush(track_csv); fsync(fileno(track_csv)); fclose(track_csv); }
     snaplog_close();

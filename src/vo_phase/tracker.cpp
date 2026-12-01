@@ -3,6 +3,9 @@
  * @brief Фазовая одометрия, восстановление по недавней опоре и снимки для отладочного видео.
  */
 #include "tracker.h"
+#ifdef VO_USE_CCORR
+#include "../vo_ccorr/ccorr_trace.h"
+#endif
 #include "sensor_filter.h"
 #include "phase_masked.h"
 #include "feature_grid.h" // Размер сетки для воспроизведения старых points.bin.
@@ -125,6 +128,9 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
     MaskedPhaseResult result;
     double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
                                   valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled);
+#ifdef VO_USE_CCORR
+    ccorr_trace_attempt(result, 1, dt, false, tp_.phase_overlap, tp_.phase_crop);
+#endif
     int recovered=0, span=1;
     double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
     if (result.ready && (!result.accepted || had_gap)) {
@@ -158,6 +164,9 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
             MaskedPhaseResult bridge;
             ms+=masked_phase_update(trial,gray,focal,valid_imu,
                                     valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled);
+#ifdef VO_USE_CCORR
+            ccorr_trace_attempt(bridge, phase_frame-a.frame, t-a.time, true, tp_.phase_overlap, tp_.phase_crop);
+#endif
             if (bridge.ready && bridge.accepted) {
                 result=bridge; recovered=1; span=phase_frame-a.frame; measured_dt=t-a.time;
                 origin_x=a.x; origin_y=a.y;
