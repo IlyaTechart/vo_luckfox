@@ -1,0 +1,82 @@
+--- a/src/vo_ccorr/ccorr.cpp
++++ b/src/vo_ccorr/ccorr.cpp
+@@ -70,8 +70,14 @@
+     return std::clamp((before - after) / curvature, -0.5, 0.5);
+ }
+
+-bool ccorr_compare(const cv::Mat &previous, const cv::Mat &current, double scale_x,
+-                   double scale_y, MaskedPhaseResult &result, bool debug, double min_peak_gap)
++/** @brief Проверить один прямоугольник штатными порогами ZNCC.
++ * @param previous Опорная область. @param current Выровненная текущая область.
++ * @param scale_x Горизонтальный масштаб. @param scale_y Вертикальный масштаб.
++ * @param result Результат. @param debug Сохранить карту. @param min_peak_gap Порог разницы.
++ * @param box Шаблон. @param flat Был ли отказ по контрасту шаблона.
++ * @return true при принятом измерении. */
++static bool compare_box(const cv::Mat &previous, const cv::Mat &current, double scale_x,
++                   double scale_y, MaskedPhaseResult &result, bool debug, double min_peak_gap, cv::Rect box, bool &flat)
+ {
+     Attempt local;
+     auto finish = [&](const char *reason, bool ok = false) {
+@@ -85,15 +91,13 @@
+     if (previous.type() != CV_8UC1 || current.type() != CV_8UC1 ||
+         previous.size() != current.size()) return finish("input");
+
+-    // Равные поля по обе стороны сохраняют центр и при нечётной ширине ROI.
+-    const cv::Point origin(previous.cols / 4, previous.rows / 4);
+-    const cv::Rect box(origin, cv::Point(previous.cols, previous.rows) - origin);
++    const cv::Point origin = box.tl();
+     if (box.width < 8 || box.height < 8) return finish("small_template");
+     const cv::Mat pattern = previous(box);
+     cv::Scalar sigma;
+     cv::meanStdDev(pattern, cv::noArray(), sigma);
+     local.sx = sigma[0];
+-    if (sigma[0] < 2.0) return finish("flat_template");
++    if (sigma[0] < 2.0) { flat = true; return finish("flat_template"); }
+
+     cv::Mat scores;
+     cv::matchTemplate(current, pattern, scores, cv::TM_CCOEFF_NORMED);
+@@ -137,3 +141,44 @@
+     result.delta.y = (peak.y - origin.y + y) * scale_y;
+     return finish("ok", true);
+ }
++
++bool ccorr_compare(const cv::Mat &previous, const cv::Mat &current, double scale_x,
++                   double scale_y, MaskedPhaseResult &result, bool debug, double min_peak_gap)
++{
++    const int mx = previous.cols / 4, my = previous.rows / 4;
++    const cv::Rect center(mx, my, previous.cols - 2*mx, previous.rows - 2*my);
++    bool flat = false;
++    if (compare_box(previous, current, scale_x, scale_y, result, debug, min_peak_gap, center, flat))
++        return true;
++    if (!flat || mx < 4 || my < 4) return false;
++
++    // Два поля по горизонтали оставляют место для переноса в обе стороны.
++    // Для каждого края выбираем наиболее контрастный из трёх уровней по высоте.
++    const Attempt original = attempt;
++    MaskedPhaseResult sides[2];
++    for (int i = 0; i < 2; ++i) {
++        const int x = i == 0 ? 2 : 2*mx - 2;
++        cv::Rect box(x, my, center.width, center.height);
++        double best = -1;
++        for (int y : {2, my, 2*my - 2}) {
++            cv::Rect candidate(x, y, box.width, box.height);
++            cv::Scalar sigma;
++            cv::meanStdDev(previous(candidate), cv::noArray(), sigma);
++            if (sigma[0] > best) { best = sigma[0]; box = candidate; }
++        }
++        if (!compare_box(previous, current, scale_x, scale_y, sides[i], false, min_peak_gap, box, flat)) {
++            attempt = original;
++            return false;
++        }
++    }
++    cv::Point2d diff = sides[0].delta - sides[1].delta;
++    if (std::hypot(diff.x/scale_x, diff.y/scale_y) > 1.0) {
++        attempt = original;
++        return false;
++    }
++    result.delta = (sides[0].delta + sides[1].delta) * 0.5;
++    result.response = std::min(sides[0].response, sides[1].response);
++    result.psr = std::min(sides[0].psr, sides[1].psr);
++    if (trace_file) attempt.reason = "side_ok";
++    return true;
++}
