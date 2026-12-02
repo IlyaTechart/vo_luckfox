@@ -11,6 +11,19 @@ desktop/logs/
 video/
 experiments/
 
+# Видеофайлы, включая записи вне папок video и experiments
+*.mp4
+*.h264
+*.h265
+*.hevc
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.mpg
+*.mpeg
+
 # Веб-интерфейс: окружение Python (создаёт ./scripts/webui.sh) и кэш превью снимков
 tools/webui/.venv/
 tools/webui/.cache/
