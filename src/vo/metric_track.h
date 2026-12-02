@@ -31,8 +31,10 @@ struct MetricResult {
 class MetricTrack {
 public:
     /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера.
-     * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения. */
-    explicit MetricTrack(double focal_px, bool predict_zncc = false) : focal(focal_px), predict_loss(predict_zncc) {}
+     * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения.
+     * @param[in] phase Оценивать длину пути ФК на LOST по десяти предшествующим кадрам. */
+    MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false)
+        : focal(focal_px), predict_loss(predict_zncc), phase_distance(phase) {}
     using Writer = void (*)(const MetricResult &);
     /** @brief Добавляет кадр, завершает готовые шаги в порядке экспозиции.
      * @param[in] frame Новый кадр. @param[in] laser История на момент экспозиции.
@@ -60,6 +62,12 @@ private:
     std::deque<MeasuredStep> measured; ///< До пяти последних последовательных измеренных шагов.
     const double focal;
     const bool predict_loss;
+    const bool phase_distance; ///< Оценка только длины пути для ФК.
+    std::deque<double> recent_steps; ///< Измеренные метры либо NaN за последние десять кадров.
+    /** @brief Учитывает измеренный шаг или добавляет среднюю длину при потере.
+     * @param[in] frame Завершаемый кадр. @param[in] distance Длина измеренного шага либо NaN.
+     */
+    void update_phase_distance(const MetricFrame &frame, double distance);
     MetricFrame previous{};
     bool have_previous = false;
     std::deque<Step> pending;

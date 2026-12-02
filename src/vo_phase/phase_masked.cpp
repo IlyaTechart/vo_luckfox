@@ -88,6 +88,16 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     planes[0]/=magnitude+1e-9;
     planes[1]/=magnitude+1e-9;
     cv::merge(planes,2,spectrum);
+    // Оставляем центральные 2/3 диапазона каждой оси в нецентрированном спектре.
+    int kx = spectrum.cols/3, ky = spectrum.rows/3;
+    float gain = float(spectrum.total()) / ((2*kx+1)*(2*ky+1));
+    for (int y=0; y<spectrum.rows; ++y) {
+        auto row = spectrum.ptr<cv::Vec2f>(y);
+        for (int x=0; x<spectrum.cols; ++x) {
+            bool pass = std::min(x,spectrum.cols-x)<=kx && std::min(y,spectrum.rows-y)<=ky;
+            row[x] *= pass ? gain : 0.f;
+        }
+    }
     cv::dft(spectrum,spectrum,cv::DFT_INVERSE|cv::DFT_REAL_OUTPUT|cv::DFT_SCALE);
     double peak=0;
     cv::Point where;

@@ -173,6 +173,38 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
             }
         }
     }
+#ifndef VO_USE_CCORR
+    // Независимая опора проверяет конечную позицию, даже если основной пик принят.
+    if (result.accepted && hint_valid) {
+        double pixel = gray.cols / double(tp_.phase_width);
+        auto camera_step = [](const MaskedPhaseResult &r) {
+            double c = cos(r.reference_yaw), s = sin(r.reference_yaw);
+            return cv::Point2d(-c*r.delta.x+s*r.delta.y, -s*r.delta.x-c*r.delta.y);
+        };
+        cv::Point2d target = cv::Point2d(origin_x,origin_y) + camera_step(result);
+        cv::Point2d forecast = cv::Point2d(st.X,st.Y) + phase_rate*(t-phase_rate_time);
+        if (cv::norm(target-forecast) > 2*pixel) {
+            const PhaseAnchor *other = nullptr;
+            for (const auto &a : phase_anchors) {
+                int age = phase_frame-a.frame;
+                if (a.time < 0 || age < 2 || age == span || t-a.time > PHASE_RECOVERY_SECONDS ||
+                    a.state.previous_imu != int(valid_imu)) continue;
+                if (!other || a.time > other->time) other = &a;
+            }
+            result.accepted = false;
+            if (other) {
+                MaskedPhaseState trial = other->state;
+                trial.previous = trial.previous.clone();
+                MaskedPhaseResult independent;
+                // Без подсказки скорости: не навязываем второй паре спорный перенос.
+                ms += masked_phase_update(trial,gray,focal,valid_imu,
+                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,independent,0,{},spot,scaled);
+                cv::Point2d second = cv::Point2d(other->x,other->y) + camera_step(independent);
+                result.accepted = independent.accepted && cv::norm(second-target) <= pixel;
+            }
+        }
+    }
+#endif
     st.guess.dx=hint.x; st.guess.dy=hint.y;
     st.phase_min_response=result.min_response;
     st.phase={result.ready,(float)result.delta.x,(float)result.delta.y,(float)result.response,

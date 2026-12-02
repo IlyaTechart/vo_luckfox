@@ -500,7 +500,7 @@ int main(int argc, char **argv)
     if (lens_status > 0)
         fprintf(stderr, "vo: KLT lens correction %s\n", klt_undistort && lens != "0" ? "on" : "off");
     tracker_set_focal(focal);
-    MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0);
+    MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0, strcmp(engine_name(), "phase") == 0);
     const MetricResult &tk = metric.result();
     tracker_params()->imu_axes=ImuAxes::BodyFRD;
     FILE *rec_video = NULL;

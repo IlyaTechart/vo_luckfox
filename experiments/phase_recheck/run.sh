@@ -7,7 +7,9 @@ mkdir "${1:?Укажите новый каталог результатов}"
 cd "$1"
 flight="$root/video/flights/2026-12-02_13-01-07__001_0101_1204"
 mkdir -p src/vo_phase experiments/flight008_phase_sizes
-cp "$root"/src/vo_phase/{tracker,phase_masked}.cpp src/vo_phase/
+for source in tracker phase_masked; do
+    git -C "$root" show "81abd2f1459e7be7bf58ac7417e60d038e51e2c2:src/vo_phase/$source.cpp" > "src/vo_phase/$source.cpp"
+done
 cp "$root/experiments/flight008_phase_sizes/replay_board.cpp" experiments/flight008_phase_sizes/
 patch -s -p1 < "$here/replay.patch"
 flags=(-O3 -std=c++17 -I"$root/src/vo_phase" -I"$root/src/vo" -I"$root/src/hw" -I"$root/src/debug")

@@ -75,6 +75,7 @@ void MetricTrack::finish(Writer writer)
     resolve(M01History{},M01History{},0,true,writer);
     have_previous = false;
     measured.clear();
+    recent_steps.clear();
     tilts.clear();
 }
 
@@ -110,6 +111,7 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         const auto *sample = right ? right : left;
         total.laser_session = sample ? sample->session : 0;
         total.laser_seq = sample ? sample->seq : 0;
+        double measured_distance = NAN;
         if (!s.skip) {
             if (std::isfinite(total.laser_vertical_m)) {
                 total.h = total.laser_vertical_m;
@@ -126,9 +128,11 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
                 const double k = total.h / focal;
                 total.x += s.dx*k;
                 total.y += s.dy*k;
-                total.dist += std::hypot(s.dx,s.dy)*k;
+                measured_distance = std::hypot(s.dx,s.dy)*k;
+                total.dist += measured_distance;
             }
         }
+        if (phase_distance) update_phase_distance(s.frame, measured_distance);
         if (predict_loss) update_prediction(s);
         if (writer) writer(total);
         pending.pop_front();
@@ -169,4 +173,26 @@ void MetricTrack::update_prediction(const Step &step)
         total.reason = "mean_ok_speed";
     }
     if (step.frame.mode != TM_LOST) measured.clear();
+}
+
+void MetricTrack::update_phase_distance(const MetricFrame &frame, double distance)
+{
+    if (frame.initialized) recent_steps.clear();
+    if (!frame.initialized && frame.mode == TM_LOST) {
+        double sum = 0;
+        int count = 0;
+        for (double value : recent_steps) {
+            if (std::isfinite(value)) {
+                sum += value;
+                ++count;
+            }
+        }
+        if (count) {
+            total.dist += sum / count;
+            total.reason = "mean_ok_distance";
+        }
+    }
+    // Прогноз не становится новым измерением и уходит из окна вместе с кадром.
+    recent_steps.push_back(frame.mode == TM_OK ? distance : NAN);
+    if (recent_steps.size() > 10) recent_steps.pop_front();
 }
