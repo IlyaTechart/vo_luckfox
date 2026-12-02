@@ -78,7 +78,7 @@ target_include_directories(mav_sync_test PRIVATE ../src/hw)
 target_link_libraries(mav_sync_test pthread)
 add_test(NAME mav_sync COMMAND mav_sync_test)
 
-add_executable(rangefinder ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
+add_executable(rangefinder ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/range_reset.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME desktop_camera_timing COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/board_timing_test.py $<TARGET_FILE:vo_desktop>)

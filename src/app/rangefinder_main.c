@@ -2,6 +2,7 @@
  * @brief Автономный процесс JC02-1. Запуск: rangefinder UART SOCKET RANGE_CSV [--trace-uart].
  */
 #define _POSIX_C_SOURCE 200809L
+#include "../rangefinder/range_reset.h"
 #include "../ipc/range_packet.h"
 #include "../rangefinder/range_service.h"
 #include "../ipc/range_addr.h"
@@ -124,6 +125,7 @@ static void publish(void *ctx, const RangeEvent *e)
  */
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--reset")) return range_reset_request("/dev/ttyS3");
     Service s = {0};
     int debug = argc == 5 && !strcmp(argv[4], "--trace-uart");
     if ((argc != 4 && !debug) || strlen(argv[2]) >= sizeof(s.target.sun_path)) {

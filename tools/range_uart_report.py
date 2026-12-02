@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 DIRECTIONS = {"TX": "Плата → дальномер", "RX": "Дальномер → плата", "STATUS": "Служба"}
 LABELS = {
     "continuous9600": "Запуск непрерывных измерений (9600 бод)",
+    "reset": "Команда RESET", "reset_ack": "RESET подтверждён",
     "ack": "Команда подтверждена",
     "no_value": "Ответ без дальности",
     "opened": "UART открыт", "closed": "UART закрыт", "busy": "UART занят",

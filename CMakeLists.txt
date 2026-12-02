@@ -129,6 +129,6 @@ target_link_libraries(mav_test pthread)
 # Замер приёма кадров по сети (TCP без шифрования): кадров/с, Мбит/с, загрузка процессора. Отправитель: tools/tcp_send.py
 add_executable(tcp_bench tools/tcp_bench.cpp)
 
-add_executable(rangefinder src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
+add_executable(rangefinder src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
 add_dependencies(vo rangefinder)
 add_dependencies(m01_test rangefinder)

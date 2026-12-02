@@ -629,6 +629,29 @@ def api_mav_live():
     return jsonify(mav_live.get())
 
 
+@app.route("/api/m01/reset", methods=["POST"])
+def api_m01_reset():
+    """@brief Передать RESET единственному владельцу UART3 и проверить ответ JC02-1."""
+    host = board_host()
+    if not host:
+        return jsonify(ok=False, msg="Плата не видна")
+    if cfg_str("mav", "") == "/dev/ttyS3":
+        return jsonify(ok=False, msg="UART3 назначен полётному контроллеру")
+    cmd = ("if ! pidof rangefinder >/dev/null && ! pidof vo >/dev/null; then "
+           "/userdata/m01_test </dev/null >/dev/null 2>&1 & fi; "
+           "for i in 1 2 3 4 5; do /userdata/rangefinder --reset; rc=$?; "
+           '[ "$rc" = 2 ] || exit "$rc"; sleep 0.2; done; exit 2')
+    try:
+        r = subprocess.run(SSH + [host, cmd], capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return jsonify(ok=False, msg="Не удалось получить ответ платы")
+    if r.returncode == 0:
+        return jsonify(ok=True, msg="Дальномер подтвердил RESET")
+    if r.returncode == 2:
+        return jsonify(ok=False, msg="Служба дальномера не готова к RESET")
+    return jsonify(ok=False, msg="Нет подтверждения RESET от дальномера")
+
+
 @app.route("/api/m01/listen", methods=["POST"])
 def api_m01_listen():
     """@brief Запустить диагностику UART3 на две минуты при остановленной vo."""

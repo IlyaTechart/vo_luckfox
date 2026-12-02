@@ -101,7 +101,7 @@ async function pollMav() {
   $("#m01-state").textContent = "· " + (d.msg || (!laser?.reachable ? "нет ответа платы" : laser.linked ? "есть связь" : "нет связи"));
   $("#m01-distance").textContent = laser?.mm != null ? (laser.mm / 1000).toFixed(3) + " м"
     : laser?.linked ? "нет измерения" : "—";
-  const labels = {continuous9600: "непрерывное измерение · 9600 бод", continuous: "непрерывное измерение", ack: "опрос подтверждён",
+  const labels = {reset: "команда RESET", reset_ack: "RESET подтверждён", continuous9600: "непрерывное измерение · 9600 бод", continuous: "непрерывное измерение", ack: "опрос подтверждён",
     no_value: "ответ без дальности", footer: "ошибка конца пакета", checksum: "ошибка контрольной суммы",
     unit: "неизвестная единица дальности", other: "служебный ответ"};
   $("#m01-trace").textContent = (laser?.trace || []).map(row => {
@@ -129,5 +129,12 @@ async function pollMav() {
     [d.sync_valid === 1 && !d.stale ? `есть · RTT ${f(d.sync_rtt_ms, 1)} мс` : "нет", "синхронизация времени камеры / контроллера"]]);
 }
 
+$("#m01-reset").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await post("/api/m01/reset", {}); }
+  catch { toast("Не удалось получить ответ сервера", true); }
+  finally { button.disabled = false; }
+});
 $("#m01-listen").addEventListener("click", () => post("/api/m01/listen", {}));
 $("#mv-listen").addEventListener("click", () => post("/api/mav/listen", {}));
