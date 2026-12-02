@@ -56,6 +56,7 @@
 #include <opencv2/imgproc.hpp>
 #include "rk_mpi_sys.h"
 #include "camera.h"
+#include "imx290_ae.h"
 #include "h265enc.h"
 #include "overlay.h"
 #include "tracker.h"
@@ -569,6 +570,7 @@ int main(int argc, char **argv)
 
     if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
 
+    const bool auto_exposure = camera_model == "imx290";
     int stride = camera_open();
     // При включении питания камера сбрасывает режим. Установить фильтр до обработки первого кадра.
     if (stride >= 0 && camera_model == "imx462" && ir_cut >= 0 && camera_set_mono(!ir_cut) < 0)
@@ -633,6 +635,7 @@ int main(int argc, char **argv)
                 y_full.copyTo(cpu_gray);
             gray = cpu_gray;
         }
+        if (auto_exposure) imx290_ae_update(gray.data, gray.cols, gray.rows, gray.step, t_frame);
         engine_prepare(gray_fd, gray);
         t_work += now_sec() - t0;
 
@@ -730,6 +733,7 @@ int main(int argc, char **argv)
                    ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, ts->noise, mode_name[ts->mode],
                    ts->X, ts->Y, ts->psi * 180 / 3.14159265, ts->frames_pred, ts->frames_lost,
                    ts->refs, ts->ref_age, ts->ref_why ? ts->ref_why : "-");
+            if (auto_exposure) imx290_ae_report();
             if (mav_on) {       // контроллер: углы, высота, сколько пакетов (видно, жива ли связь)
                 MavState s;
                 fc_latest(&s);
@@ -779,6 +783,7 @@ int main(int argc, char **argv)
     if (rec_csv) { fflush(rec_csv); fsync(fileno(rec_csv)); fclose(rec_csv); }
     metric.finish(write_metric);
     if (track_csv) { fflush(track_csv); fsync(fileno(track_csv)); fclose(track_csv); }
+    imx290_ae_close();
     snaplog_close();
     if (rec_video) { fflush(rec_video); fsync(fileno(rec_video)); fclose(rec_video); }
     engine_close();

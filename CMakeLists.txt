@@ -37,6 +37,7 @@ set(VO_SOURCES
     src/app/vo_main.cpp
     src/app/vo_session.cpp
     src/hw/camera.cpp
+    src/hw/imx290_ae.c
     src/hw/rga_prep.cpp
     src/hw/h265enc.cpp
     src/vo/snaplog.cpp
