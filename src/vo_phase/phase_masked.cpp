@@ -9,6 +9,9 @@
 #include <opencv2/imgproc.hpp>
 #include "phase_masked.h"
 #include "phase_size.h"
+#ifdef VO_PHASE_TRACE
+#include "phase_trace.h"
+#endif
 #ifdef VO_USE_CCORR
 #include "ccorr.h"
 #endif
@@ -64,6 +67,9 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     cv::Scalar input_mean, sigma_a, sigma_b;
     cv::meanStdDev(previous,input_mean,sigma_a);
     cv::meanStdDev(current,input_mean,sigma_b);
+#ifdef VO_PHASE_TRACE
+    phase_trace_contrast(sigma_a[0],sigma_b[0]);
+#endif
     if (sigma_a[0]<1e-6 || sigma_b[0]<1e-6) return;
     cv::Mat a,b,window;
     previous.convertTo(a,CV_32F);
@@ -102,6 +108,9 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     double peak=0;
     cv::Point where;
     cv::minMaxLoc(spectrum,NULL,&peak,NULL,&where);
+#ifdef VO_PHASE_TRACE
+    phase_trace_peaks(spectrum,where);
+#endif
     result.response=peak;
     cv::Point2d integer(where.x>spectrum.cols/2 ? where.x-spectrum.cols : where.x,
                         where.y>spectrum.rows/2 ? where.y-spectrum.rows : where.y);
@@ -219,6 +228,12 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
     cv::Matx33d r=imu_valid ? phase_rotation(roll,pitch,yaw,state.imu_axes) : cv::Matx33d::eye();
     result.ready=state.ready && state.previous_imu==imu_valid;
     result.reference_yaw=state.yaw;
+#ifdef VO_PHASE_TRACE
+    if (result.ready && imu_valid)
+        result.trace_angles = cv::Vec3d(roll-state.trace_roll,pitch-state.trace_pitch,yaw-state.yaw)*(180/CV_PI);
+    state.trace_roll=roll;
+    state.trace_pitch=pitch;
+#endif
     if (result.ready) {
         // cv::Mat присваивается без копирования пикселей. Отдельный буфер нужен,
         // иначе warpPerspective изменит small и следующий опорный получит чужую ориентацию.

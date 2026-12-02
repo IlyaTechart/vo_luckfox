@@ -3,6 +3,9 @@
  * @brief Фазовая одометрия, восстановление по недавней опоре и снимки для отладочного видео.
  */
 #include "tracker.h"
+#ifdef VO_PHASE_TRACE
+#include "phase_trace.h"
+#endif
 #ifdef VO_USE_CCORR
 #include "../vo_ccorr/ccorr_trace.h"
 #endif
@@ -130,6 +133,8 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                                   valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled);
 #ifdef VO_USE_CCORR
     ccorr_trace_attempt(result, 1, dt, false, tp_.phase_overlap, tp_.phase_crop);
+#elif defined(VO_PHASE_TRACE)
+    phase_trace_attempt("pair",1,dt,hint,result,phase_state);
 #endif
     int recovered=0, span=1;
     double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
@@ -166,6 +171,8 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                                     valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled);
 #ifdef VO_USE_CCORR
             ccorr_trace_attempt(bridge, phase_frame-a.frame, t-a.time, true, tp_.phase_overlap, tp_.phase_crop);
+#elif defined(VO_PHASE_TRACE)
+            phase_trace_attempt("retry",phase_frame-a.frame,t-a.time,best_hint,bridge,trial);
 #endif
             if (bridge.ready && bridge.accepted) {
                 result=bridge; recovered=1; span=phase_frame-a.frame; measured_dt=t-a.time;
@@ -174,6 +181,10 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
         }
     }
 #ifndef VO_USE_CCORR
+#ifdef VO_PHASE_TRACE
+    double forecast_error=NAN, disagreement=NAN;
+    const char *decision=!result.ready?"init":result.accepted?"accepted":"rejected";
+#endif
     // Независимая опора проверяет конечную позицию, даже если основной пик принят.
     if (result.accepted && hint_valid) {
         double pixel = gray.cols / double(tp_.phase_width);
@@ -183,7 +194,11 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
         };
         cv::Point2d target = cv::Point2d(origin_x,origin_y) + camera_step(result);
         cv::Point2d forecast = cv::Point2d(st.X,st.Y) + phase_rate*(t-phase_rate_time);
-        if (cv::norm(target-forecast) > 2*pixel) {
+        const double error = cv::norm(target-forecast);
+#ifdef VO_PHASE_TRACE
+        forecast_error=error;
+#endif
+        if (error > 2*pixel) {
             const PhaseAnchor *other = nullptr;
             for (const auto &a : phase_anchors) {
                 int age = phase_frame-a.frame;
@@ -191,6 +206,9 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                     a.state.previous_imu != int(valid_imu)) continue;
                 if (!other || a.time > other->time) other = &a;
             }
+#ifdef VO_PHASE_TRACE
+            decision="no_independent_anchor";
+#endif
             result.accepted = false;
             if (other) {
                 MaskedPhaseState trial = other->state;
@@ -200,10 +218,19 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                 ms += masked_phase_update(trial,gray,focal,valid_imu,
                     valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,independent,0,{},spot,scaled);
                 cv::Point2d second = cv::Point2d(other->x,other->y) + camera_step(independent);
-                result.accepted = independent.accepted && cv::norm(second-target) <= pixel;
+                const double distance = independent.accepted ? cv::norm(second-target) : NAN;
+                result.accepted = independent.accepted && distance <= pixel;
+#ifdef VO_PHASE_TRACE
+                phase_trace_attempt("recheck",phase_frame-other->frame,t-other->time,{},independent,trial);
+                disagreement=distance;
+                decision=!independent.accepted?"recheck_rejected":result.accepted?"confirmed":"disagreement";
+#endif
             }
         }
     }
+#endif
+#ifdef VO_PHASE_TRACE
+    phase_trace_finish(decision,result.accepted?(recovered?"retry":"pair"):"",forecast_error,disagreement);
 #endif
     st.guess.dx=hint.x; st.guess.dy=hint.y;
     st.phase_min_response=result.min_response;

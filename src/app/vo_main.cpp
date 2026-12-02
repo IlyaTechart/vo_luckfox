@@ -63,6 +63,8 @@
 #include "snaplog.h"
 #ifdef VO_USE_CCORR
 #include "ccorr_trace.h"
+#elif defined(VO_PHASE_TRACE)
+#include "phase_trace.h"
 #endif
 #include "rga_prep.h"
 #include "tracker_frames.h"
@@ -516,6 +518,8 @@ int main(int argc, char **argv)
         rec_csv = fopen(cpath.c_str(), "w");
 #ifdef VO_USE_CCORR
         if (!ccorr_trace_open(rec_dir.c_str())) return 1;
+#elif defined(VO_PHASE_TRACE)
+        if (!phase_trace_open(rec_dir.c_str())) return 1;
 #endif
         rec_index=fopen((rec_dir+"/video_index.csv").c_str(),"w");
         h265enc_set_index(rec_index);
@@ -642,6 +646,8 @@ int main(int argc, char **argv)
         // 3. Алгоритм: измерение сдвига и накопление пути.
 #ifdef VO_USE_CCORR
         ccorr_trace_frame(frame);
+#elif defined(VO_PHASE_TRACE)
+        phase_trace_frame(frame);
 #endif
         double t1 = now_sec();
         ImuSample imu = {};
@@ -747,6 +753,8 @@ int main(int argc, char **argv)
             if (rec_csv) {      // журнал полёта — на диск раз в секунду (обрыв питания — потеря ≤ 1 с)
 #ifdef VO_USE_CCORR
                 ccorr_trace_flush();
+#elif defined(VO_PHASE_TRACE)
+                if (!phase_trace_flush()) { perror("phase_attempts.csv"); failed=true; running=false; }
 #endif
                 fflush(rec_csv);
                 fsync(fileno(rec_csv));
@@ -779,6 +787,8 @@ int main(int argc, char **argv)
     if (rec_index) { fflush(rec_index); fsync(fileno(rec_index)); fclose(rec_index); }
 #ifdef VO_USE_CCORR
     ccorr_trace_close();
+#elif defined(VO_PHASE_TRACE)
+    if (!phase_trace_close()) { perror("phase_attempts.csv"); failed=true; }
 #endif
     if (rec_csv) { fflush(rec_csv); fsync(fileno(rec_csv)); fclose(rec_csv); }
     metric.finish(write_metric);

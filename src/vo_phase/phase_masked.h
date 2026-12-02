@@ -25,6 +25,7 @@ struct MaskedPhaseResult {
     cv::Mat aligned;            ///< Отладка: выровненная текущая копия.
     cv::Mat mask;               ///< Отладка: настоящие пиксели текущей копии.
     cv::Mat peak;               ///< Отладка: корреляционная поверхность с главным пиком.
+    cv::Vec3d trace_angles = {NAN,NAN,NAN}; ///< Изменения применённых углов IMU, градусы.
     cv::Rect roi;               ///< Общий прямоугольник корреляции.
 };
 
@@ -32,6 +33,7 @@ struct MaskedPhaseResult {
 struct MaskedPhaseState {
     cv::Mat previous;           ///< Предыдущая уменьшенная копия CV_8U.
     cv::Matx33d previous_r = cv::Matx33d::eye(); ///< Ориентация предыдущего кадра.
+    double trace_roll = 0, trace_pitch = 0; ///< Углы опоры после фильтрации для журнала.
     double yaw = 0;             ///< Курс предыдущего кадра.
     int previous_imu = 0;       ///< Была ли доступна IMU на предыдущем кадре.
     int ready = 0;              ///< 1 — previous заполнен.
