@@ -22,6 +22,7 @@ struct MetricResult {
     double t = 0, x = 0, y = 0, dist = 0;
     double h = NAN, laser_m = NAN, fc_m = NAN; ///< Масштаб шага и оба кандидата в метрах.
     double laser_vertical_m = NAN; ///< Вертикальная проекция лазера за интервал, м.
+    double laser_zero_m = NAN; ///< Вычитаемая вертикальная дальность в метрах для текущего запуска VO.
     double recent_laser_m = NAN, frame_fc_m = NAN; ///< Доступные высоты на экспозиции.
     const char *src = "missing", *reason = "initial";
     uint64_t laser_session = 0, laser_seq = 0;
@@ -68,6 +69,7 @@ private:
      * @param[in] frame Завершаемый кадр. @param[in] distance Длина измеренного шага либо NaN.
      */
     void update_phase_distance(const MetricFrame &frame, double distance);
+    double start_t = NAN; ///< Время первой экспозиции текущего маршрута.
     MetricFrame previous{};
     bool have_previous = false;
     std::deque<Step> pending;

@@ -58,12 +58,13 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
         finish(writer);
         have_previous = false;
     }
+    if (!have_previous) start_t = frame.t;
     const char *skip = nullptr;
     if (!frame.tracked) skip = "tracking_lost";
     else if (!have_previous || !previous.tracked || frame.initialized) skip = "new_reference";
     else if (!(focal > 0) || !std::isfinite(focal)) skip = "invalid_focal";
     double fc = have_previous && previous.fc_epoch == frame.fc_epoch ? (previous.fc_m + frame.fc_m) * 0.5 : NAN;
-    pending.push_back({frame,previous.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip});
+    pending.push_back({frame,have_previous ? previous.t : frame.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip});
     const auto vertical = project(laser, frame);
     previous = frame;
     have_previous = true;
@@ -77,6 +78,7 @@ void MetricTrack::finish(Writer writer)
     measured.clear();
     recent_steps.clear();
     tilts.clear();
+    total.laser_zero_m = NAN;
 }
 
 /** @brief Завершает шаги ровно один раз. Для интерполяции необходим ответ до начала шага.
@@ -94,7 +96,8 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
             if (v.t >= s.frame.t) { right = &v; break; }
         }
         const bool active = left && left->mm > 0 && s.frame.t - left->t <= M01_MAX_GAP_S;
-        if (!s.skip && active && !right && !closing && now-left->t <= M01_MAX_GAP_S &&
+        const bool need_pair = !s.skip || (!std::isfinite(total.laser_zero_m) && s.begin < s.frame.t);
+        if (need_pair && active && !right && !closing && now-left->t <= M01_MAX_GAP_S &&
             laser.samples[laser.count-1].mm > 0) break;
 
         total.t = s.frame.t;
@@ -104,33 +107,47 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         total.frame_fc_m = s.frame.fc_m;
         total.recent_laser_m = s.recent_laser_m;
         total.laser_m = s.skip ? NAN : m01_interval_scale(&laser,s.begin,s.frame.t);
-        total.laser_vertical_m = s.skip ? NAN : m01_interval_scale(&vertical,s.begin,s.frame.t);
+        total.laser_vertical_m = m01_interval_scale(&vertical,s.begin,s.frame.t);
         total.h = NAN;
         total.src = "missing";
         total.reason = s.skip;
         const auto *sample = right ? right : left;
+        const bool first = s.frame.t == start_t;
         total.laser_session = sample ? sample->session : 0;
         total.laser_seq = sample ? sample->seq : 0;
         double measured_distance = NAN;
-        if (!s.skip) {
-            if (std::isfinite(total.laser_vertical_m)) {
-                total.h = total.laser_vertical_m;
-                total.src = "jc02";
-                total.reason = "laser_confirmed";
-            } else {
+        // Ноль фиксируется один раз, даже если трекер ещё ищет опору.
+        if (std::isfinite(total.laser_vertical_m) && !std::isfinite(total.laser_zero_m)) {
+            if (s.frame.t - start_t <= M01_MAX_GAP_S)
+                total.laser_zero_m = total.laser_vertical_m;
+            else if (std::isfinite(s.fc_m))
+                // Дальномер заработал позже: сохраняем уже набранную по ФК высоту.
+                total.laser_zero_m = total.laser_vertical_m - s.fc_m;
+        }
+        if (std::isfinite(total.laser_vertical_m) && std::isfinite(total.laser_zero_m)) {
+            total.h = std::max(0.0, total.laser_vertical_m - total.laser_zero_m);
+            total.src = "jc02";
+            if (!s.skip) total.reason = "laser_confirmed";
+        } else if (first && sample && sample->mm > 0 &&
+                   sample->t <= start_t && start_t - sample->t <= M01_MAX_GAP_S) {
+            // Стартовая отметка. Постоянное смещение фиксируем только по подтверждённой паре.
+            total.h = 0;
+            total.src = "jc02";
+        } else {
+            const double fallback = first ? s.frame.fc_m : s.fc_m;
+            if (std::isfinite(fallback)) {
+                total.h = fallback;
+                total.src = "fc_relative";
+            }
+            if (!s.skip)
                 total.reason = closing ? "end_of_stream" : right && left ? "laser_rejected" : "laser_unavailable";
-                if (std::isfinite(s.fc_m)) {
-                    total.h = s.fc_m;
-                    total.src = "fc_relative";
-                }
-            }
-            if (std::isfinite(total.h)) {
-                const double k = total.h / focal;
-                total.x += s.dx*k;
-                total.y += s.dy*k;
-                measured_distance = std::hypot(s.dx,s.dy)*k;
-                total.dist += measured_distance;
-            }
+        }
+        if (!s.skip && std::isfinite(total.h)) {
+            const double k = total.h / focal;
+            total.x += s.dx*k;
+            total.y += s.dy*k;
+            measured_distance = std::hypot(s.dx,s.dy)*k;
+            total.dist += measured_distance;
         }
         if (phase_distance) update_phase_distance(s.frame, measured_distance);
         if (predict_loss) update_prediction(s);

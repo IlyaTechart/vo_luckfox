@@ -120,9 +120,9 @@ static void write_metric(const MetricResult &r)
 {
     static const char *modes[] = {"OK","PRED","LOST"};
     if (track_csv)
-        fprintf(track_csv,"%.4f,%s,%.3f,%.3f,%.3f,%.3f,%s,%d,%.3f,%.3f,%s,%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f\n",
+        fprintf(track_csv,"%.4f,%s,%.3f,%.3f,%.3f,%.3f,%s,%d,%.3f,%.3f,%s,%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f,%.3f\n",
                 r.t,modes[r.mode],r.x,r.y,r.dist,r.h,r.src,r.frame,r.laser_m,r.fc_m,r.reason,
-                r.laser_session,r.laser_seq,r.recent_laser_m,r.frame_fc_m,r.laser_vertical_m);
+                r.laser_session,r.laser_seq,r.recent_laser_m,r.frame_fc_m,r.laser_vertical_m,r.laser_zero_m);
 }
 
 /**
@@ -567,7 +567,7 @@ int main(int argc, char **argv)
         if (track_csv) {
             fprintf(track_csv, "# hfov_deg=%.5f h0_m=%.2f frame_w=%d\n",
                     cam_hfov, track_h0, small ? SMALL_W : CAM_W);
-            fprintf(track_csv, "t,mode,x_m,y_m,dist_m,h_m,h_src,frame,laser_interval_m,fc_interval_m,reason,laser_session,laser_seq,recent_laser_m,frame_fc_m,laser_vertical_m\n");
+            fprintf(track_csv, "t,mode,x_m,y_m,dist_m,h_m,h_src,frame,laser_interval_m,fc_interval_m,reason,laser_session,laser_seq,recent_laser_m,frame_fc_m,laser_vertical_m,laser_zero_m\n");
         }
         // Снимки трекера (точки и состояние) — для отладочного видео, которое потом собирает ПК.
         if (rec_points && snaplog_open((rec_dir + "/points.bin").c_str(), out_w, out_h) < 0)
