@@ -32,6 +32,7 @@
 static MB_POOL pool = MB_INVALID_POOLID;    ///< пул памяти rockit под кадры
 static MB_BLK  blks[NUM_BUFS];              ///< буферы кадров (камера пишет, процессор читает)
 static int     fd = -1;                     ///< дескриптор /dev/video0 (-1 — не открыт)
+static unsigned sequences[NUM_BUFS]; ///< Счётчик V4L2 для обнаружения пропусков драйвера.
 static double  stamps[NUM_BUFS];            ///< время съёмки кадра в каждом буфере, секунды
 
 int camera_profile_ready(const char *model)
@@ -125,6 +126,7 @@ int camera_wait(int timeout_ms)
     if (ioctl(fd, VIDIOC_DQBUF, &buf) < 0) return -1;
     // Драйвер ставит каждому кадру метку времени (монотонные часы) — когда кадр был снят.
     // По ней считаем точное время между кадрами, даже если какой-то кадр пропал.
+    sequences[buf.index] = buf.sequence;
     stamps[buf.index] = buf.timestamp.tv_sec + buf.timestamp.tv_usec * 1e-6;
     return buf.index;
 }
@@ -136,6 +138,8 @@ const unsigned char *camera_ptr(int index)
     RK_MPI_SYS_MmzFlushCache(blks[index], RK_TRUE);
     return (const unsigned char *)RK_MPI_MB_Handle2VirAddr(blks[index]);
 }
+
+unsigned camera_sequence(int index) { return sequences[index]; }
 
 double camera_time(int index)
 {

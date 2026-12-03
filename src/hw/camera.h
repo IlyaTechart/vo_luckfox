@@ -73,6 +73,9 @@ int camera_fd(int index);
  */
 double camera_time(int index);
 
+/** @brief Номер экспозиции V4L2. @param index Индекс из camera_wait. @return Счётчик драйвера. */
+unsigned camera_sequence(int index);
+
 /**
  * @brief Вернуть буфер камере, чтобы она записала в него новый кадр.
  * @param[in] index Индекс выделенного буфера при запуске или индекс из camera_wait().

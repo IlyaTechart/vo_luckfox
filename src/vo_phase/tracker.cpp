@@ -2,6 +2,7 @@
  * @file tracker.cpp
  * @brief Фазовая одометрия, восстановление по недавней опоре и снимки для отладочного видео.
  */
+#include "../vo/capture_id.h"
 #include "tracker.h"
 #ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
@@ -38,6 +39,7 @@ struct PhaseAnchor {
     double time = -1;       ///< Время опоры; -1 — пустая запись.
     double x = 0, y = 0;    ///< Принятая позиция на момент опоры.
     double quality = 0;    ///< Отклик принятого измерения.
+    int capture_id = -1; ///< Номер сохранённой экспозиции в журналах.
     int frame = 0;         ///< Номер кадра внутри текущей фазовой серии.
 };
 static PhaseAnchor phase_anchors[PHASE_ANCHORS]; ///< Кольцо последних принятых кадров.
@@ -132,9 +134,9 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
     double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
                                   valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled);
 #ifdef VO_USE_CCORR
-    ccorr_trace_attempt(result, 1, dt, false, tp_.phase_overlap, tp_.phase_crop);
+    ccorr_trace_attempt(result, trace_previous_id, dt, false, tp_.phase_overlap, tp_.phase_crop);
 #elif defined(VO_PHASE_TRACE)
-    phase_trace_attempt("pair",1,dt,hint,result,phase_state);
+    phase_trace_attempt("pair",trace_previous_id,dt,hint,result,phase_state);
 #endif
     int recovered=0, span=1;
     double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
@@ -170,9 +172,9 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
             ms+=masked_phase_update(trial,gray,focal,valid_imu,
                                     valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled);
 #ifdef VO_USE_CCORR
-            ccorr_trace_attempt(bridge, phase_frame-a.frame, t-a.time, true, tp_.phase_overlap, tp_.phase_crop);
+            ccorr_trace_attempt(bridge, a.capture_id, t-a.time, true, tp_.phase_overlap, tp_.phase_crop);
 #elif defined(VO_PHASE_TRACE)
-            phase_trace_attempt("retry",phase_frame-a.frame,t-a.time,best_hint,bridge,trial);
+            phase_trace_attempt("retry",a.capture_id,t-a.time,best_hint,bridge,trial);
 #endif
             if (bridge.ready && bridge.accepted) {
                 result=bridge; recovered=1; span=phase_frame-a.frame; measured_dt=t-a.time;
@@ -221,7 +223,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                 const double distance = independent.accepted ? cv::norm(second-target) : NAN;
                 result.accepted = independent.accepted && distance <= pixel;
 #ifdef VO_PHASE_TRACE
-                phase_trace_attempt("recheck",phase_frame-other->frame,t-other->time,{},independent,trial);
+                phase_trace_attempt("recheck",other->capture_id,t-other->time,{},independent,trial);
                 disagreement=distance;
                 decision=!independent.accepted?"recheck_rejected":result.accepted?"confirmed":"disagreement";
 #endif
@@ -263,7 +265,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
         // copyTo внутри следующей корреляции не должен перезаписать сохранённую опору.
         PhaseAnchor &a=phase_anchors[phase_anchor_write];
         a.state=phase_state; a.state.previous=phase_state.previous.clone();
-        a.time=t; a.x=st.X; a.y=st.Y; a.frame=phase_frame;
+        a.time=t; a.x=st.X; a.y=st.Y; a.frame=phase_frame; a.capture_id=trace_capture_id;
         a.quality=st.ok?result.response:.05;
         phase_anchor_write=(phase_anchor_write+1)%PHASE_ANCHORS;
     }

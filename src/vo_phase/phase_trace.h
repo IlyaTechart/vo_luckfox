@@ -15,10 +15,10 @@ void phase_trace_contrast(double a, double b);
  */
 void phase_trace_peaks(const cv::Mat &map, cv::Point peak);
 /** @brief Сохранить строку до окончательного решения трекера.
- * @param type Вид сравнения. @param age Число кадров от опоры. @param dt Интервал в секундах.
+ * @param type Вид сравнения. @param ref_id Номер экспозиции опоры. @param dt Интервал в секундах.
  * @param hint Применённый прогноз текстуры. @param r Результат пары. @param state Пороги.
  */
-void phase_trace_attempt(const char *type, int age, double dt, cv::Point2d hint,
+void phase_trace_attempt(const char *type, int ref_id, double dt, cv::Point2d hint,
                          const MaskedPhaseResult &r, const MaskedPhaseState &state);
 /** @brief Опубликовать попытки с общим итогом.
  * @param decision Причина итогового решения. @param selected Использованный тип пары либо пустая строка.

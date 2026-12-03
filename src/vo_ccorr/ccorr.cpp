@@ -1,5 +1,6 @@
 /** @file ccorr.cpp
  * @brief Поиск переноса текстуры на CPU через OpenCV, режим vo -vo-mode ccorr. */
+#include "../vo/capture_id.h"
 #include "ccorr.h"
 #include "ccorr_trace.h"
 #include <cstdio>
@@ -17,7 +18,6 @@ struct Attempt {
     double best = NAN, second = NAN, psr = NAN; ///< Отклики и превышение над боковым фоном.
 };
 static FILE *trace_file; ///< Журнал сеанса записи, используется в потоке трекера.
-static int trace_frame; ///< Номер кадра в frames.csv.
 static Attempt attempt; ///< Данные текущей попытки в потоке трекера.
 
 bool ccorr_trace_open(const char *directory)
@@ -28,16 +28,16 @@ bool ccorr_trace_open(const char *directory)
     return true;
 }
 
-void ccorr_trace_frame(int frame) { trace_frame = frame; }
+void ccorr_trace_frame(int frame) { trace_set_capture(frame); }
 void ccorr_trace_flush() { if (trace_file) { fflush(trace_file); fsync(fileno(trace_file)); } }
 void ccorr_trace_close() { if (trace_file) { ccorr_trace_flush(); fclose(trace_file); trace_file = nullptr; } }
 
-void ccorr_trace_attempt(const MaskedPhaseResult &r, int age, double dt, bool retry,
+void ccorr_trace_attempt(const MaskedPhaseResult &r, int ref_id, double dt, bool retry,
                          double min_overlap, double min_crop)
 {
     if (!trace_file) return;
-    fprintf(trace_file, "%d,", trace_frame);
-    if (r.ready) fprintf(trace_file, "%d,%.3f", trace_frame-age, dt*1000);
+    fprintf(trace_file, "%d,", trace_capture_id);
+    if (r.ready) fprintf(trace_file, "%d,%.3f", ref_id, dt*1000);
     else fputc(',', trace_file);
     const char *reason = attempt.reason;
     if (!r.ready) reason = "init";

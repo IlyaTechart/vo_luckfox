@@ -1,13 +1,13 @@
 /**
  * @file h265enc.cpp
- * @brief Реализация кодера: два буфера NV12 → rockit VENC (H.265) → FILE*.
+ * @brief Реализация кодера: буферы NV12 → rockit VENC (H.265) → FILE*.
  *
  * Кодер не умеет брать cv::Mat напрямую. Ему нужен кадр в блоке памяти rockit в формате
  * NV12 — так принято хранить видео:
  *  - сначала плоскость Y (яркость), w×h байт;
  *  - потом плоскость UV (цвет), w×h/2 байт: пары U,V на каждый квадрат 2×2 пикселя.
  *
- * Буферов два, у каждого своё состояние:
+ * У каждого буфера своё состояние:
  *  FREE (свободен) → FILLING (главный цикл рисует) → READY (ждёт сжатия) → ENCODING → FREE.
  * Состояния защищены мьютексом, поток видео спит на условной переменной, пока нет READY.
  */
@@ -23,7 +23,7 @@
 #include "rga/im2d.h"
 
 #define VENC_CH  0  ///< номер канала кодера rockit
-#define NUM_BUFS 2  ///< число буферов кадра
+#define NUM_BUFS 4  ///< число буферов кадра
 
 /**
  * @brief Состояние буфера кадра.
@@ -33,6 +33,8 @@ enum BufState { FREE, FILLING, READY, ENCODING };
 static MB_POOL   pool = MB_INVALID_POOLID;      ///< пул памяти под буферы кадра
 static MB_BLK    blks[NUM_BUFS];                ///< буферы кадра NV12
 static BufState  state[NUM_BUFS];               ///< состояние каждого буфера
+static int active_buffers; ///< При записи четыре буфера FIFO, при просмотре два.
+static unsigned sequences[NUM_BUFS]; ///< Номер экспозиции V4L2 для индекса.
 static int       ready_buf = -1;                ///< какой буфер ждёт сжатия (-1 — никакой)
 static int       stopping = 0;                  ///< 1 — пора выходить из h265enc_run_once
 static pthread_mutex_t mtx  = PTHREAD_MUTEX_INITIALIZER;   ///< защищает state, ready_buf, stopping
@@ -49,28 +51,34 @@ static uint64_t capture_times[NUM_BUFS]; ///< метка камеры, нс
 void h265enc_set_index(FILE *f)
 {
     index_file=f; video_number=video_bytes=0;
-    if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length\n");
+    if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length,camera_sequence\n");
 }
 
 int h265enc_open(int w, int h, int kbps)
 {
     ready_buf=-1; stopping=0;
+    active_buffers = index_file ? NUM_BUFS : 2;
     enc_w = w;
     enc_h = h;
     vir_h = (h + 15) & ~15;     // кодер работает блоками 16×16, высоту в памяти выравниваем
 
-    // Два буфера NV12: Y (w × vir_h) + UV (w × vir_h / 2). CACHED: процессор пишет в них много.
+    // Буферы NV12: Y (w × vir_h) + UV (w × vir_h / 2). CACHED: процессор пишет в них много.
     MB_POOL_CONFIG_S pc;
     memset(&pc, 0, sizeof(pc));
     pc.u64MBSize   = w * vir_h * 3 / 2;
-    pc.u32MBCnt    = NUM_BUFS;
+    pc.u32MBCnt    = active_buffers;
     pc.enAllocType = MB_ALLOC_TYPE_DMA;
     pc.enRemapMode = MB_REMAP_MODE_CACHED;
     pool = RK_MPI_MB_CreatePool(&pc);
     if (pool == MB_INVALID_POOLID) { fprintf(stderr, "h265enc: CreatePool failed\n"); return -1; }
-    for (int i = 0; i < NUM_BUFS; i++) {
+    for (int i = 0; i < active_buffers; i++) {
         blks[i] = RK_MPI_MB_GetMB(pool, pc.u64MBSize, RK_TRUE);
         if (!blks[i]) { fprintf(stderr, "h265enc: GetMB failed\n"); return -1; }
+        if (index_file) {
+            auto *base = static_cast<unsigned char *>(RK_MPI_MB_Handle2VirAddr(blks[i]));
+            memset(base + w*vir_h, 128, w*vir_h/2);
+            RK_MPI_SYS_MmzFlushCache(blks[i], RK_FALSE);
+        }
         state[i] = FREE;
     }
 
@@ -116,11 +124,11 @@ int h265enc_begin(cv::Mat &y, cv::Mat &uv)
     // ещё не сжатый кадр заменится новым (видео пропустит кадр, зато покажет самое свежее).
     pthread_mutex_lock(&mtx);
     int buf = -1;
-    for (int i = 0; i < NUM_BUFS && buf < 0; i++)
+    for (int i = 0; i < active_buffers && buf < 0; i++)
         if (state[i] == FREE) buf = i;
-    for (int i = 0; i < NUM_BUFS && buf < 0; i++)
+    for (int i = 0; i < active_buffers && buf < 0; i++)
         if (!index_file && state[i] == READY) buf = i;
-    if (stopping || (index_file && ready_buf>=0)) buf=-1;
+    if (stopping) buf=-1;
     if (buf >= 0) {
         state[buf] = FILLING;
         if (ready_buf == buf) ready_buf = -1;
@@ -161,16 +169,17 @@ void h265enc_cancel(int buf)
     pthread_mutex_lock(&mtx); state[buf]=FREE; pthread_mutex_unlock(&mtx);
 }
 
-void h265enc_commit(int buf, int frame_id, uint64_t capture_ns)
+void h265enc_commit(int buf, int frame_id, uint64_t capture_ns, unsigned sequence)
 {
     // Процессор писал через кэш — выталкиваем данные в память, чтобы их увидел кодер
     // (RK_FALSE = «дальше память будет читать устройство»).
     RK_MPI_SYS_MmzFlushCache(blks[buf], RK_FALSE);
     pthread_mutex_lock(&mtx);
-    if (ready_buf>=0 && ready_buf!=buf) state[ready_buf]=FREE;
+    sequences[buf] = sequence;
+    if (!index_file && ready_buf>=0 && ready_buf!=buf) state[ready_buf]=FREE;
     frame_ids[buf]=frame_id; capture_times[buf]=capture_ns;
     state[buf] = READY;
-    ready_buf = buf;
+    if (!index_file || ready_buf < 0) ready_buf = buf;
     pthread_cond_signal(&cond);     // разбудить поток видео
     pthread_mutex_unlock(&mtx);
 }
@@ -211,6 +220,12 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
     if (stopping && ready_buf<0) { pthread_mutex_unlock(&mtx); return 1; }
     int buf = ready_buf;
     ready_buf = -1;
+    if (index_file) {
+        for (int i = 0; i < active_buffers; ++i)
+            if (i != buf && state[i] == READY &&
+                (ready_buf < 0 || frame_ids[i] < frame_ids[ready_buf])) ready_buf = i;
+    }
+    unsigned sequence = sequences[buf];
     int frame_id=frame_ids[buf];
     uint64_t capture_ns=capture_times[buf];
     state[buf] = ENCODING;
@@ -255,9 +270,9 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
     int flushed=fflush(out);
     int indexed=1;
     if (index_file && written==len && !flushed) {
-        indexed= fprintf(index_file,"%llu,%d,%llu,%llu,%llu,%zu\n",
+        indexed= fprintf(index_file,"%llu,%d,%llu,%llu,%llu,%zu,%u\n",
             (unsigned long long)video_number,frame_id,(unsigned long long)capture_ns,
-            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len)>0;
+            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len,sequence)>0;
         if (fflush(index_file)) indexed=0;
     }
     ++video_number; video_bytes+=written;
@@ -280,7 +295,7 @@ void h265enc_close(void)
         RK_MPI_VENC_DestroyChn(VENC_CH);
         opened = 0;
     }
-    for (int i = 0; i < NUM_BUFS; i++)
+    for (int i = 0; i < active_buffers; i++)
         if (blks[i]) { RK_MPI_MB_ReleaseMB(blks[i]); blks[i] = NULL; }
     if (pool != MB_INVALID_POOLID) { RK_MPI_MB_DestroyPool(pool); pool = MB_INVALID_POOLID; }
 }

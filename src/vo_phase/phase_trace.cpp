@@ -1,6 +1,7 @@
 /** @file phase_trace.cpp
  * @brief Покадровая диагностика фазовой корреляции при запуске vo -vo-mode phase -rec DIR.
  */
+#include "../vo/capture_id.h"
 #include "phase_trace.h"
 #include <cstdio>
 #include <cmath>
@@ -8,7 +9,7 @@
 #include <unistd.h>
 
 static FILE *file; ///< Файл текущего сеанса.
-static int frame_id, count; ///< Номер кадра и число попыток.
+static int count; ///< Номер кадра и число попыток.
 static char rows[3][768]; ///< Соседняя пара, восстановление и независимая проверка.
 static double contrast_a, contrast_b, second; ///< Контраст пары и боковой максимум.
 static cv::Point first_xy, second_xy; ///< Координаты в нецентрированном массиве FFT.
@@ -32,7 +33,7 @@ bool phase_trace_open(const char *dir)
 
 void phase_trace_frame(int frame)
 {
-    frame_id = frame;
+    trace_set_capture(frame);
     count = 0;
     clear_peaks();
 }
@@ -59,7 +60,7 @@ void phase_trace_peaks(const cv::Mat &map, cv::Point peak)
     }
 }
 
-void phase_trace_attempt(const char *type, int age, double dt, cv::Point2d hint,
+void phase_trace_attempt(const char *type, int ref_id, double dt, cv::Point2d hint,
                          const MaskedPhaseResult &r, const MaskedPhaseState &state)
 {
     if (!file) return;
@@ -75,7 +76,7 @@ void phase_trace_attempt(const char *type, int age, double dt, cv::Point2d hint,
     snprintf(rows[count++],sizeof(rows[0]),
         "%d,%d,%.6f,%s,%s,%d,%d,%.7g,%.7g,%.7g,%.7g,%d,%d,%d,%d,%.8g,%.8g,%.8g,%.7g,%.7g,%.7g,"
         "%.8g,%.8g,%.8g,%.8g,%.8g,%.8g,%d,%.7g,%.7g,%.7g",
-        frame_id,r.ready?frame_id-age:-1,r.ready?dt*1000:NAN,type,reason,r.roi.width,r.roi.height,
+        trace_capture_id,r.ready?ref_id:-1,r.ready?dt*1000:NAN,type,reason,r.roi.width,r.roi.height,
         r.overlap,r.crop,contrast_a,contrast_b,first_xy.x,first_xy.y,second_xy.x,second_xy.y,
         measured?r.response:NAN,second,r.response-second,measured?r.psr:NAN,state.min_response,state.min_psr,
         hint.x,hint.y,measured?r.delta.x-hint.x:NAN,measured?r.delta.y-hint.y:NAN,

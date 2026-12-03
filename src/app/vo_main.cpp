@@ -23,8 +23,8 @@
  * Запись полёта: `./vo -rec ПАПКА` (без -s, -small, -cpu) — в папку пишутся
  *  - `video.h265` — СЫРОЕ видео камеры (серый кадр алгоритма 1920×1080 без пометок, H.265 аппаратным кодером,
  *    -rec-kbps, по умолчанию 4000 кбит/с): потом его можно сколько угодно раз прогонять на стенде (vo_desktop);
- *  - `frames.csv` — по строке на кадр: время кадра, режим, путь, точки, шум, попал ли кадр в видео;
- *  - `points.bin` — снимок трекера на каждый кадр (точки, состояние, метры, контроллер; snaplog.h): по нему
+ *  - `frames.csv` — по строке на обработанный кадр: время кадра, режим, путь, точки, шум, попал ли кадр в видео;
+ *  - `points.bin` — снимок трекера на каждый обработанный кадр (точки, состояние, метры, контроллер; snaplog.h): по нему
  *    ПК (`flight_render`) собирает отладочное видео «как в вебе» из сырого видео;
  *  - `track.csv` — **трекер в метрах**, строка на кадр: смещение от точки включения по X (вправо по кадру) и Y
  *    (к верхнему краю кадра), пройденный путь, высота. Метры = приращение пути vo в пикселях × H / f, где
@@ -51,6 +51,10 @@
 #include "metric_track.h"
 #include "vo_session.h"
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include "rk_mpi_mb.h"
+#include "rk_mpi_mmz.h"
 #include <inttypes.h>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -91,7 +95,6 @@ static int          rec_kbps = 4000;    ///< битрейт записи пол�
 static int          rec_points = 1;     ///< 1 — писать points.bin (снимки трекера для отладочного видео; ключ -rec-points)
 static FILE *rec_index=NULL; ///< подтверждённый индекс видео
 static FILE        *rec_csv = NULL;     ///< покадровый журнал полёта (frames.csv)
-static int          rec_uv_ready[2] = { 0, 0 };  ///< 1 — в буфере кодера цвет уже нейтральный (UV = 128)
 static std::string  mav_dev;            ///< порт полётного контроллера (ключ -mav), пусто — без контроллера
 static int          mav_baud = 115200;  ///< его скорость, бод (ключ -mav-baud)
 static int          mav_tilt = 0;       ///< 1 — учитывать крен/тангаж (после проверки осей камеры).
@@ -338,29 +341,59 @@ static void send_debug_frame(int idx, int stride, int algo_w, bool use_cpu, int 
     pthread_mutex_unlock(&dbg_mtx);
 }
 
-/**
- * @brief Запись полёта: отдать кодеру сырой кадр алгоритма (без пометок) — RGA копирует яркость прямо из
- *        ячейки RVE в буфер кодера, процессор кадр не трогает.
- * @param gray_fd dma-buf ячейки RVE с кадром
- * @param w, h    размер кадра
- * @param frame_id номер VO @param capture_t время захвата камеры
- * @return 1 — кадр передан кодеру, 0 — пропущен; подтверждение — video_index.csv
+/** @brief Последняя яркость доступна VO только на время копирования в собственную ячейку. */
+static MB_BLK capture_gray; ///< DMA-буфер захвата, включая запас под NV12.
+static std::mutex capture_mutex; ///< Владение яркостью и описанием одной экспозиции.
+static std::condition_variable capture_ready; ///< Новый кадр либо завершение захвата.
+static int latest_frame = -1, latest_recorded; ///< Номер экспозиции и результат постановки в кодер.
+static double latest_time; ///< CLOCK_MONOTONIC от камеры.
+static bool capture_failed; ///< Ошибка захвата, читается после join.
+
+/** @brief Захват и запись продолжаются, пока главный поток считает VO или сбрасывает журналы.
+ * @param arg Не используется. @return NULL после штатной остановки или ошибки камеры/RGA.
  */
-static int record_frame(int gray_fd, int w, int h, int frame_id, double capture_t)
+static void *capture_thread(void *arg)
 {
-    cv::Mat y, uv;
-    int buf = h265enc_begin(y, uv);
-    if (buf < 0) return 0;
-    if (!rec_uv_ready[buf & 1]) {       // цвет не нужен: один раз на буфер — нейтральный серый
-        uv.setTo(cv::Scalar(128, 128));
-        rec_uv_ready[buf & 1] = 1;
+    (void)arg;
+    int frame = 0, queue_drops = 0;
+    unsigned previous = 0, driver_drops = 0;
+    const int fd = RK_MPI_MB_Handle2Fd(capture_gray);
+    while (running) {
+        int idx = camera_wait(250);
+        if (idx < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (idx < 0) { perror("capture: camera_wait"); capture_failed = true; break; }
+        const double time = camera_time(idx);
+        const unsigned sequence = camera_sequence(idx);
+        if (frame) driver_drops += sequence - previous - 1;
+        previous = sequence;
+        std::unique_lock<std::mutex> lock(capture_mutex);
+        int rc = rga_prep_run(camera_fd(idx), fd);
+        if (camera_put(idx) < 0 || rc < 0) { capture_failed = true; break; }
+
+        cv::Mat y, uv;
+        int buf = h265enc_begin(y, uv);
+        if (buf >= 0) {
+            if (rga_scale_gray(fd, CAM_W, CAM_H, h265enc_buf_fd(buf), CAM_W, CAM_H) < 0) {
+                h265enc_cancel(buf);
+                capture_failed = true;
+                break;
+            }
+            h265enc_commit(buf, frame, llround(time * 1e9), sequence);
+        } else ++queue_drops;
+        latest_frame = frame++;
+        latest_time = time;
+        latest_recorded = buf >= 0;
+        lock.unlock();
+        capture_ready.notify_one();
     }
-    if (rga_scale_gray(gray_fd, w, h, h265enc_buf_fd(buf), y.cols, y.rows) < 0) {
-        h265enc_cancel(buf);            // ошибка подготовки не должна записывать старую картинку
-        return 0;
+    {
+        std::lock_guard<std::mutex> lock(capture_mutex);
+        running = false;
     }
-    h265enc_commit(buf,frame_id,(uint64_t)llround(capture_t*1e9));
-    return 1;
+    capture_ready.notify_one();
+    fprintf(stderr, "capture: frames=%d driver_gaps=%u encoder_queue_drops=%d error=%d\n",
+            frame, driver_drops, queue_drops, capture_failed);
+    return nullptr;
 }
 
 /**
@@ -598,6 +631,15 @@ int main(int argc, char **argv)
     bool failed = (encode && !encoder_started) || (stream && !draw_started);
     if (failed) { fprintf(stderr, "vo: cannot start video threads\n"); running = false; }
 
+    pthread_t capture;
+    bool capture_started = false;
+    if (rec_csv && !failed) {
+        capture_started = RK_MPI_MMZ_Alloc(&capture_gray, CAM_W*((CAM_H+15)&~15)*3/2,
+                                           RK_MMZ_ALLOC_TYPE_CMA) == 0 &&
+                          pthread_create(&capture, nullptr, capture_thread, nullptr) == 0;
+        if (!capture_started) { fprintf(stderr, "vo: cannot start capture\n"); running=false; failed=true; }
+    }
+    int consumed_frame = -1, processed = 0;
     cv::Mat y_full(CAM_H, CAM_W, CV_8UC1);  // яркость полного кадра 1920×1080 (только для -cpu)
     cv::Mat cpu_gray(out_h, out_w, CV_8UC1);// кадр алгоритма в режиме -cpu
 
@@ -609,21 +651,35 @@ int main(int argc, char **argv)
 
     while (running) {
         // 1. Захват: ждём кадр. Пока буфер у нас, камера пишет в другие буферы.
-        int idx = camera_wait(250);
-        if (idx < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-        if (idx < 0) {
-            if (running) { perror("camera_wait"); failed = true; }
-            break;
+        int idx = -1, recorded = 0;
+        double t_frame = 0;
+        if (!capture_started) {
+            idx = camera_wait(250);
+            if (idx < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (idx < 0) {
+                if (running) { perror("camera_wait"); failed = true; }
+                break;
+            }
+            t_frame = camera_time(idx);
         }
-        double t_frame = camera_time(idx);  // когда кадр снят — для скорости и прогноза
-
-        // 2. Подготовка: UYVY 1920×1080 → серый кадр алгоритма.
         double t0 = now_sec();
         cv::Mat gray;
         int gray_fd = use_cpu ? -1 : engine_next_fd();
         if (!use_cpu) {
-            int ok = rga_prep_run(camera_fd(idx), gray_fd) == 0;
-            if ((!stream && camera_put(idx) < 0) || !ok) { failed = true; break; }
+            if (capture_started) {
+                std::unique_lock<std::mutex> lock(capture_mutex);
+                capture_ready.wait(lock, [&]{ return !running || latest_frame != consumed_frame; });
+                if (!running) break;
+                t0 = now_sec();
+                frame = consumed_frame = latest_frame;
+                t_frame = latest_time;
+                recorded = latest_recorded;
+                if (rga_scale_gray(RK_MPI_MB_Handle2Fd(capture_gray), CAM_W, CAM_H,
+                                   gray_fd, out_w, out_h) < 0) { failed = true; break; }
+            } else {
+                int ok = rga_prep_run(camera_fd(idx), gray_fd) == 0;
+                if ((!stream && camera_put(idx) < 0) || !ok) { failed = true; break; }
+            }
             gray = engine_gray();
             if (gray.empty()) { fprintf(stderr,"vo: unavailable gray frame\n"); failed=true; break; }
         } else {
@@ -683,9 +739,8 @@ int main(int argc, char **argv)
             if (camera_put(idx) < 0) { failed = true; break; }
         }
 
-        // 4б. Запись полёта: сырой кадр в видео и строка журнала (на диск — раз в секунду, ниже).
+        // Журналы VO относятся к тому кадру, который забрали из потока захвата.
         if (rec_csv) {
-            int recorded = record_frame(gray_fd, out_w, out_h, frame, t_frame);
             const TrackerState *tr = tracker_state();
             static const char *mn[] = { "OK", "PRED", "LOST" };
             // Углы и высота контроллера на момент кадра (и насколько они свежие) — пусто, если их нет.
@@ -725,6 +780,7 @@ int main(int argc, char **argv)
 
         // Раз в секунду — статистика.
         frame++;
+        ++processed;
         frames_in_sec++;
         double t = now_sec();
         if (t - t_last >= 1.0) {
@@ -773,6 +829,11 @@ int main(int argc, char **argv)
 
     // Остановка: будим поток видео, ждём его завершения и только потом закрываем кодер.
     running = 0;
+    if (capture_started) {
+        pthread_join(capture, nullptr);
+        failed |= capture_failed;
+    }
+    if (capture_gray) RK_MPI_MMZ_Free(capture_gray);
     if (draw_started) {
         pthread_mutex_lock(&dbg_mtx);
         pthread_cond_signal(&dbg_cv);       // разбудить поток рисования — он увидит running = 0
@@ -800,6 +861,6 @@ int main(int argc, char **argv)
     rga_prep_close();
     camera_close();
     RK_MPI_SYS_Exit();
-    printf("vo: stopped after %d frames\n", frame);
+    printf("vo: processed %d VO frames\n", processed);
     return failed || output_failed ? 1 : 0;
 }
