@@ -42,6 +42,20 @@ class TimingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     recorded_frames(path,frames,index_tail=True)
 
+    def test_independent_capture(self):
+        """@brief Снимок VO может отсутствовать в начале, середине и конце видео."""
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            (path/'video_index.csv').write_text('video_index,frame,capture_ns,camera_sequence\n'
+                '0,0,100,3\n1,1,200,4\n2,3,400,6\n3,5,600,8\n4,6,700,9\n')
+            frames = [dict(frame=str(i), capture_ns=str(100*(i+1)), mode='OK') for i in (1, 2, 5)]
+            rows = recorded_frames(path, frames)
+            self.assertEqual([r['frame'] for r in rows], ['0','1','3','5','6'])
+            self.assertEqual([r.get('mode') for r in rows], [None,'OK',None,'OK',None])
+            frames[0]['capture_ns'] = '400'
+            with self.assertRaises(ValueError):
+                recorded_frames(path, frames)
+
     def test_source_clock(self):
         """@brief Используется время измерения, а не задержанное получение; UTC не путается с boot."""
         self.assertEqual(measurement_time({'t':'100'}),100)

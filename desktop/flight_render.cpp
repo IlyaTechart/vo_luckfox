@@ -11,8 +11,8 @@
  * (жёлтые; собираются по номеру точки — в файл хвосты не пишутся), сверху — полоса текста как в вебе и строка
  * трекера в метрах и контроллера.
  *
- * Кадры видео и записи журнала сопоставляются по флагу rec: кодер платы мог пропустить кадр — тогда в журнале
- * запись есть (rec = 0), а в видео кадра нет.
+ * Индекс кодера задаёт порядок видео. Снимки сопоставляются по номеру и времени захвата.
+ * Для старых записей без индекса используется флаг rec.
  *
  * Запуск: ./desktop/build/flight_render ПАПКА_ПОЛЁТА [--out файл.mp4] [--w 960]
  *   ПАПКА_ПОЛЁТА — с видео камеры и points.bin (например video/flights/027_1112_0941); по умолчанию
@@ -88,17 +88,19 @@ static void render_band(cv::Mat &band_y, cv::Mat &band_uv, int w, const SnapFram
  * @brief Читает соответствие кадров до конца индекса или нулевого хвоста после последней строки.
  * @param[in] path Путь к индексу рядом с исходным видео.
  * @param[out] frames Номера кадров журнала в порядке кодирования.
+ * @param[out] independent Раздельные захват и VO, допустимы видеокадры без снимка.
  * @param[out] times Время каждого кадра камеры в микросекундах.
  * @param[out] indexed Признак записи с отдельным индексом.
  * @return true для корректного индекса и старых записей без индекса.
  */
-static bool read_video_index(const std::string &path, std::vector<int> &frames, bool &indexed, std::vector<int64_t> &times)
+static bool read_video_index(const std::string &path, std::vector<int> &frames, bool &indexed, bool &independent, std::vector<int64_t> &times)
 {
     std::ifstream index(path, std::ios::binary);
     indexed = index.is_open();
     if (!indexed) return errno == ENOENT;
     std::string line;
     if (!std::getline(index, line)) return false;
+    independent = line.find(",camera_sequence") != std::string::npos;
     while (std::getline(index, line)) {
         if (!line.empty() && line.front() == '\0') {
             // При обрыве записи после последней полной строки может остаться нулевой хвост.
@@ -138,8 +140,8 @@ int main(int argc, char **argv)
     if (stat(vpath.c_str(), &st) < 0 && errno == ENOENT) vpath = dir + "/video.h264";
     std::vector<int> confirmed;
     std::vector<int64_t> times;
-    bool indexed = false;
-    if (!read_video_index(dir + "/video_index.csv", confirmed, indexed, times)) {
+    bool indexed = false, independent = false;
+    if (!read_video_index(dir + "/video_index.csv", confirmed, indexed, independent, times)) {
         fprintf(stderr, "flight_render: invalid video_index.csv\n");
         return 1;
     }
@@ -182,46 +184,65 @@ int main(int argc, char **argv)
     double t0 = -1;
     std::vector<int64_t> rendered_times;
     int n_rec = 0, n_all = 0, last_pct = -1;
-    while (snaplog_read(pf, f)) {
-        n_all++;
-        if (t0 < 0) t0 = f.t;
-        // Хвосты: каждой точке добавляем её положение (как tracker.cpp делает каждый кадр); исчезнувшие — забываем.
-        std::map<int, std::vector<cv::Point2f>> next;
-        for (size_t i = 0; i < f.pts.size(); i++) {
-            std::vector<cv::Point2f> tr;
-            auto it = hist.find(f.pts[i].id);
-            if (it != hist.end()) tr.swap(it->second);
-            tr.push_back(f.pts[i].q);
-            if ((int)tr.size() > TRAIL_LEN) tr.erase(tr.begin());
-            f.pts[i].trail = tr;
-            next[f.pts[i].id].swap(tr);
+    bool have = snaplog_read(pf, f);
+    while (indexed ? n_rec < (int)confirmed.size() : have) {
+        bool match = have;
+        if (have && (!indexed || f.frame <= confirmed[n_rec])) {
+            ++n_all;
+            if (t0 < 0) t0 = indexed ? std::min(f.t, times.front()*1e-6) : f.t;
+            // Хвосты: каждой точке добавляем её положение (как tracker.cpp делает каждый кадр); исчезнувшие — забываем.
+            std::map<int, std::vector<cv::Point2f>> next;
+            for (size_t i = 0; i < f.pts.size(); i++) {
+                std::vector<cv::Point2f> tr;
+                auto it = hist.find(f.pts[i].id);
+                if (it != hist.end()) tr.swap(it->second);
+                tr.push_back(f.pts[i].q);
+                if ((int)tr.size() > TRAIL_LEN) tr.erase(tr.begin());
+                f.pts[i].trail = tr;
+                next[f.pts[i].id].swap(tr);
+            }
+            hist.swap(next);
+            if (indexed ? f.frame < confirmed[n_rec] : !f.rec) {
+                have = snaplog_read(pf, f);
+                continue;
+            }
+            if (indexed && llround(f.t*1e6) != times[n_rec]) {
+                fprintf(stderr, "flight_render: capture time mismatch at %d\n", f.frame);
+                return 1;
+            }
+        } else {
+            if (!independent) {
+                if (!have) break;
+                fprintf(stderr, "flight_render: missing snapshot\n");
+                return 1;
+            }
+            match = false;
         }
-        hist.swap(next);
-        if (indexed) {
-            if (n_rec>=(int)confirmed.size()) break;
-            if (f.frame<confirmed[n_rec]) continue;
-            if (f.frame!=confirmed[n_rec]) { fprintf(stderr,"flight_render: missing snapshot\n"); return 1; }
-        } else if (!f.rec) continue;                       // кадра нет в видео (кодер пропустил) — рисовать не на чем
-
         if (fread(y.data, 1, (size_t)W * H, din) != (size_t)W * H) break;   // видео кончилось раньше журнала
         rendered_times.push_back(indexed ? times[n_rec] : llround(f.t*1e6));
         n_rec++;
         uv.setTo(cv::Scalar(128, 128));             // серая картинка
-        tracker_set_snapshot(f.s, f.pts);           // рисовать то, что плата насчитала на этом кадре
-        Overlay ov;
-        ov.y = y;
-        ov.uv = uv;
-        ov.scale = W / (float)fw;
-        tracker_draw(ov);
-        render_band(band_y, band_uv, W, f, t0);
-        band_y.copyTo(y.rowRange(0, band_y.rows));
-        band_uv.copyTo(uv.rowRange(0, band_uv.rows));
+        Overlay ov{y, uv, W / (float)fw};
+        if (match) {
+            tracker_set_snapshot(f.s, f.pts);
+            tracker_draw(ov);
+            render_band(band_y, band_uv, W, f, t0);
+            band_y.copyTo(y.rowRange(0, band_y.rows));
+            band_uv.copyTo(uv.rowRange(0, band_uv.rows));
+        } else {
+            char label[96];
+            snprintf(label, sizeof(label), "frame %d   t %.2f s   VO: no snapshot",
+                     confirmed[n_rec-1], (times[n_rec-1]-times.front())*1e-6);
+            y.rowRange(0, ov_line_height(W)+2).setTo(cv::Scalar(16));
+            ov_text(ov, 0, label, OV_YELLOW);
+        }
         fwrite(y.data, 1, (size_t)W * H, eout);
         fwrite(uv.data, 1, (size_t)W * H / 2, eout);
 
+        if (match) have = snaplog_read(pf, f);
         int pct = psize > 0 ? (int)(100.0 * ftell(pf) / psize) : 0;
         if (pct / 5 != last_pct / 5) {              // ход — каждые 5 %
-            printf("render: %d %%  (frame %d)\n", pct, f.frame);
+            printf("render: %d %%  (frame %d)\n", pct, indexed ? confirmed[n_rec-1] : f.frame);
             fflush(stdout);
             last_pct = pct;
         }
@@ -229,7 +250,7 @@ int main(int argc, char **argv)
     fclose(pf);
     pclose(din);
     int rc = pclose(eout);
-    if (rc != 0 || !flight_mux(intermediate, out, rendered_times)) return 1;
+    if ((independent && n_rec != (int)confirmed.size()) || rc != 0 || !flight_mux(intermediate, out, rendered_times)) return 1;
     printf("render: done, %d video frames (%d journal records) -> %s\n", n_rec, n_all, out.c_str());
     return 0;
 }

@@ -37,7 +37,7 @@ def recorded_frames(directory, frames, index_tail=False):
         if int(row['video_index']) != index or frame <= previous or capture <= last_capture:
             raise ValueError('Повреждён video_index.csv: нельзя точно сопоставить кадры')
         if frame not in by_id:
-            if not index_tail or frame <= last_logged or not result:
+            if 'camera_sequence' not in row and (not index_tail or frame <= last_logged or not result):
                 raise ValueError('Нет подтверждённой временной привязки кадра')
             # После обрыва frames.csv индекс кодера ещё содержит время съёмки.
             source = {'frame':str(frame), 'capture_ns':row['capture_ns']}
