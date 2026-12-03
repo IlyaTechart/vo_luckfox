@@ -13,13 +13,14 @@
      траектории сверху, путь по времени, расхождение, высота и режим трекера.
 
 Время в подсказках: «запись m:ss» — как жёлтая строка «t» в отладочном видео; «видео m:ss» — время в плеере
-video_debug.mp4 (оно идёт 30 к/с, а плата писала меньше, поэтому времена различаются).
+video_debug.mp4 по временным меткам файла.
 
 Запуск (нужен pymavlink — есть в tools/webui/.venv):
   tools/webui/.venv/bin/python tools/track_compare.py video/flights/007_0101_1202 "/mnt/c/.../log_44.bin" [--out f.html]
 """
 import argparse, contextlib, csv, html as html_utils, io, json, math, os
 from pathlib import Path
+import subprocess
 import numpy as np
 from webui.flight_gps import board_gps_points
 from webui.flight_timing import log_rows, recorded_frames
@@ -42,6 +43,19 @@ def read_gps(path):
             unix = GPS_EPOCH + m.GWk * 604800 + m.GMS / 1000.0 - LEAP
             rows.append((m.TimeUS / 1e6, unix, m.Lat, m.Lng, m.Alt, m.Spd, m.NSats, m.HDop))
     return np.array(rows)
+
+
+def video_times(directory, count):
+    """@brief Время кадров в плеере для новых и ранее собранных MP4."""
+    for name in ('video_debug.mp4', 'video.mp4'):
+        path = Path(directory) / name
+        if path.is_file():
+            result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                                     '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', str(path)],
+                                    capture_output=True, text=True)
+            if result.returncode == 0 and result.stdout.strip():
+                return np.array(sorted(map(float, result.stdout.split()))[:count])
+    return np.arange(count) / 30
 
 
 def read_flight(d):
@@ -159,9 +173,10 @@ def main():
 
     rec_s = lambda t: mmss(t - t_start)
     rounded = lambda values: np.round(values, 3).tolist()
+    pts = video_times(a.flight_dir, len(rec_t))
     data = dict(
-        t=rounded(tt - t_start), video=rounded(np.interp(tt, rec_t, np.arange(len(rec_t)) / 30))
-            if len(rec_t) else None,
+        t=rounded(tt - t_start), video=rounded(np.interp(tt, rec_t[:len(pts)], pts))
+            if len(pts) else None,
         gt=rounded(gt[gk] - t_start), gx=rounded(ge[gk]), gy=rounded(gn[gk]),
         gps_info=[detail for detail, keep in zip(details, gk) if keep],
         px=rounded(gxi), py=rounded(gyi), rx=rounded(rx), ry=rounded(ry),

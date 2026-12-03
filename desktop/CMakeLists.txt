@@ -39,6 +39,7 @@ target_link_libraries(vo_desktop ${OpenCV_LIBS} pthread)
 # flight_render — отладочное видео полёта «как в вебе»: сырое видео платы + снимки трекера (points.bin),
 # рисует тем же кодом (tracker_draw/tracker_text), сжимает ffmpeg/libx264 → video_debug.mp4
 add_executable(flight_render
+    flight_mux.cpp
     flight_render.cpp
     ${SRC}/vo/snaplog.cpp
     ${SRC}/vo/tracker.cpp
@@ -46,7 +47,7 @@ add_executable(flight_render
     ${SRC}/debug/overlay.cpp
 )
 target_include_directories(flight_render PRIVATE ${CMAKE_SOURCE_DIR} ${SRC}/vo ${SRC}/debug ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(flight_render ${OpenCV_LIBS} pthread)
+target_link_libraries(flight_render ${OpenCV_LIBS} avformat avcodec avutil pthread)
 
 enable_testing()
 add_executable(ccorr_test ../experiments/ccorr/check.cpp ${SRC}/vo_ccorr/ccorr.cpp)

@@ -33,6 +33,8 @@
 #include "tracker.h"
 #include "overlay.h"
 #include "snaplog.h"
+#include "flight_mux.h"
+#include <unistd.h>
 
 #define TRAIL_LEN  30       ///< длина хвоста точки, кадров — как TRAIL_LEN в tracker.cpp (1 секунда)
 #define TEXT_LINES 7        ///< строк текста: 6 как в вебе + строка трекера в метрах и контроллера
@@ -86,10 +88,11 @@ static void render_band(cv::Mat &band_y, cv::Mat &band_uv, int w, const SnapFram
  * @brief Читает соответствие кадров до конца индекса или нулевого хвоста после последней строки.
  * @param[in] path Путь к индексу рядом с исходным видео.
  * @param[out] frames Номера кадров журнала в порядке кодирования.
+ * @param[out] times Время каждого кадра камеры в микросекундах.
  * @param[out] indexed Признак записи с отдельным индексом.
  * @return true для корректного индекса и старых записей без индекса.
  */
-static bool read_video_index(const std::string &path, std::vector<int> &frames, bool &indexed)
+static bool read_video_index(const std::string &path, std::vector<int> &frames, bool &indexed, std::vector<int64_t> &times)
 {
     std::ifstream index(path, std::ios::binary);
     indexed = index.is_open();
@@ -103,10 +106,13 @@ static bool read_video_index(const std::string &path, std::vector<int> &frames, 
             break;
         }
         int number, frame_id;
+        long long capture_ns;
         if (line.find('\0') != std::string::npos ||
-            sscanf(line.c_str(), "%d,%d,", &number, &frame_id) != 2 ||
+            sscanf(line.c_str(), "%d,%d,%lld", &number, &frame_id, &capture_ns) != 3 ||
             number != (int)frames.size() || frame_id < 0 ||
             (!frames.empty() && frame_id <= frames.back())) return false;
+        if (capture_ns <= 0 || (!times.empty() && (capture_ns+500)/1000 <= times.back())) return false;
+        times.push_back((capture_ns+500)/1000);
         frames.push_back(frame_id);
     }
     return !index.bad() && !frames.empty();
@@ -118,7 +124,7 @@ static bool read_video_index(const std::string &path, std::vector<int> &frames, 
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: flight_render FLIGHT_DIR [--out file.mp4] [--w 960]\n");
+        fprintf(stderr, "usage: flight_render FLIGHT_DIR [--camera-only | --out file.mp4 --w 960]\n");
         return 1;
     }
     std::string dir = argv[1], out = dir + "/video_debug.mp4";
@@ -130,6 +136,16 @@ int main(int argc, char **argv)
     std::string vpath = dir + "/video.h265", ppath = dir + "/points.bin";
     struct stat st;
     if (stat(vpath.c_str(), &st) < 0 && errno == ENOENT) vpath = dir + "/video.h264";
+    std::vector<int> confirmed;
+    std::vector<int64_t> times;
+    bool indexed = false;
+    if (!read_video_index(dir + "/video_index.csv", confirmed, indexed, times)) {
+        fprintf(stderr, "flight_render: invalid video_index.csv\n");
+        return 1;
+    }
+
+    if (argc==3 && !strcmp(argv[2],"--camera-only"))
+        return flight_mux(vpath, dir+"/video.mp4", times) ? 0 : 1;
     int fw = 0, fh = 0;
     FILE *pf = snaplog_read_open(ppath.c_str(), fw, fh);
     if (!pf) {
@@ -139,21 +155,18 @@ int main(int argc, char **argv)
     int H = (int)lrint((double)W * fh / fw) & ~1;   // высота — с тем же соотношением сторон, чётная (NV12)
     long psize = file_size(ppath.c_str());
 
-    std::vector<int> confirmed;
-    bool indexed = false;
-    if (!read_video_index(dir + "/video_index.csv", confirmed, indexed)) {
-        fprintf(stderr, "flight_render: invalid video_index.csv\n");
-        fclose(pf);
-        return 1;
-    }
-
     // Чтение: ffmpeg раскодирует видео платы и сразу уменьшит до W×H, отдаёт серые кадры.
-    std::string dec = "ffmpeg -hide_banner -loglevel error -i '" + vpath + "' -f rawvideo -pix_fmt gray -s " +
+    std::string intermediate=out+".render.XXXXXX";
+    int tmp_fd=mkstemp(intermediate.data());
+    if (tmp_fd<0) { fclose(pf); return 1; }
+    close(tmp_fd);
+    struct Cleanup { std::string path; ~Cleanup() { unlink(path.c_str()); } } cleanup{intermediate};
+    std::string dec = "ffmpeg -hide_banner -loglevel error -i '" + vpath + "' -fps_mode passthrough -f rawvideo -pix_fmt gray -s " +
                       std::to_string(W) + "x" + std::to_string(H) + " -";
     // Запись: кадры NV12 → H.264 (libx264) в mp4, faststart — чтобы браузер начинал играть сразу.
     std::string enc = "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt nv12 -s " + std::to_string(W) +
                       "x" + std::to_string(H) + " -r 30 -i - -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
-                      "-movflags +faststart '" + out + "'";
+                      "-bf 0 -f mp4 '" + intermediate + "'";
     FILE *din = popen(dec.c_str(), "r");
     FILE *eout = popen(enc.c_str(), "w");
     if (!din || !eout) {
@@ -167,6 +180,7 @@ int main(int argc, char **argv)
     std::map<int, std::vector<cv::Point2f>> hist;   // хвосты: номер точки → её последние положения
     SnapFrame f;
     double t0 = -1;
+    std::vector<int64_t> rendered_times;
     int n_rec = 0, n_all = 0, last_pct = -1;
     while (snaplog_read(pf, f)) {
         n_all++;
@@ -190,6 +204,7 @@ int main(int argc, char **argv)
         } else if (!f.rec) continue;                       // кадра нет в видео (кодер пропустил) — рисовать не на чем
 
         if (fread(y.data, 1, (size_t)W * H, din) != (size_t)W * H) break;   // видео кончилось раньше журнала
+        rendered_times.push_back(indexed ? times[n_rec] : llround(f.t*1e6));
         n_rec++;
         uv.setTo(cv::Scalar(128, 128));             // серая картинка
         tracker_set_snapshot(f.s, f.pts);           // рисовать то, что плата насчитала на этом кадре
@@ -214,7 +229,7 @@ int main(int argc, char **argv)
     fclose(pf);
     pclose(din);
     int rc = pclose(eout);
-    printf("render: done, %d video frames (%d journal records) -> %s%s\n", n_rec, n_all, out.c_str(),
-           rc ? "  (ffmpeg error!)" : "");
-    return rc ? 1 : 0;
+    if (rc != 0 || !flight_mux(intermediate, out, rendered_times)) return 1;
+    printf("render: done, %d video frames (%d journal records) -> %s\n", n_rec, n_all, out.c_str());
+    return 0;
 }

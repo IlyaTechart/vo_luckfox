@@ -110,7 +110,13 @@ get)
         raw="$local_dir/video.h264"
         tag=()
     fi
-    ffmpeg -hide_banner -loglevel error -y -r 30 -i "$raw" -c copy "${tag[@]}" "$local_dir/video.mp4" || exit 1
+    if [[ -f "$local_dir/video_index.csv" ]]; then
+        cmake -S desktop -B desktop/build && cmake --build desktop/build --target flight_render -j"$(nproc)" || exit 1
+        ./desktop/build/flight_render "$local_dir" --camera-only || exit 1
+    else
+        # Старые записи без индекса времени камеры.
+        ffmpeg -hide_banner -loglevel error -y -r 30 -i "$raw" -c copy "${tag[@]}" "$local_dir/video.mp4" || exit 1
+    fi
 
     echo "copied to $local_dir (video.mp4 to watch; run on the stand: ./desktop/build/vo_desktop $local_dir/video.mp4)"
     # отладочное видео «как в вебе»: сырое видео + снимки трекера (если плата их писала)
