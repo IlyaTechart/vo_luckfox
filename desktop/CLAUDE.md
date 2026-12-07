@@ -3,6 +3,8 @@
 Сборка `./desktop/build.sh` (системный g++ и OpenCV 4.6 WSL) → `desktop/build/vo_desktop`. Те же `src/vo/*`, KLT — OpenCV,
 RVE/RGA — заглушки (`hw_stubs.cpp`). Выводы прошлых экспериментов — `docs/findings.md`, история — `docs/journal.md`.
 
+Перед повтором реальной записи и сравнением с бортом прочитайте [правила покадрового повтора](../docs/flight_replay.md).
+
 ## Файлы
 
 `flight_research.cpp` — повторная обработка реальных кадров и телеметрии, общий KLT + фазовая
