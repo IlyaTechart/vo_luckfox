@@ -779,21 +779,38 @@ for p in $(pidof vo); do
     esac
 done
 set -- /flights/[0-9][0-9][0-9]_*
-if [ -d "$1" ]; then echo "COUNT $#"; else echo "COUNT 0"; fi
+if [ -d "$1" ]; then
+    echo "COUNT $#"
+    for dir do echo "NAME ${dir##*/}"; done
+else echo "COUNT 0"; fi
 tail -6 /flights/flight_run.log 2>/dev/null | tr -d '\000' | sed 's/^/L /'
 """
 FLIGHT_INFO_SH = r"""
 for d in /flights/[0-9][0-9][0-9]_*; do
     [ -d "$d" ] || continue
-    st=$(awk -F, 'NR==2 {t0=$2} NR>1 {n++; t1=$2; if ($4=="OK") k++} END {printf "%d %d %.1f", n, k, t1-t0}' $d/frames.csv 2>/dev/null)
+    # Большой журнал может занимать сотни МБ. Для списка достаточно начала и хвоста.
+    st="0 0 0"; sampled=0
+    if [ -s "$d/frames.csv" ]; then
+        first=$(head -c 8192 "$d/frames.csv" | awk -F, 'NR==2 {print $2;exit}')
+        if [ "$(ls -ln "$d/frames.csv" | awk '{print $5}' )" -gt 1048576 ]; then sampled=1; fi
+        st=$(
+            if [ "$sampled" = 1 ]; then tail -c 65536 "$d/frames.csv"; else cat "$d/frames.csv"; fi |
+            awk -F, -v first="$first" 'NR>1 && $1~/^[0-9]+$/ && $2~/^[0-9]+([.][0-9]+)?$/ && $4~/^(OK|LOST|PRED)$/ {
+                n++; t=$2; if ($4=="OK") k++
+            } END {printf "%d %d %.1f", n, k, (n && t>=first ? t-first : 0)}'
+        )
+    fi
     video="$d/video.h265"
     [ -f "$video" ] || video="$d/video.h264"
     sz=$(ls -l "$video" 2>/dev/null | awk '{print $5}')
-    mv=$([ -s $d/mav.csv ] && wc -l < $d/mav.csv || echo 0)
+    mv=0
+    if [ -s "$d/mav.csv" ]; then
+        if [ "$(ls -ln "$d/mav.csv" | awk '{print $5}' )" -gt 1048576 ]; then mv=-1; else mv=$(wc -l < "$d/mav.csv"); fi
+    fi
     hf=$(head -1 $d/track.csv 2>/dev/null | sed -n 's/.*hfov_deg=\([0-9.]*\).*/\1/p')
-    tk=$(tail -1 $d/track.csv 2>/dev/null | awk -F, -v hf="${hf:-0}" 'NF>=5 && $3+0==$3 {printf "%.1f %.1f %.1f %s", $3, $4, $5, hf}')
+    tk=$(tail -c 8192 "$d/track.csv" 2>/dev/null | tail -1 | awk -F, -v hf="${hf:-0}" 'NF>=5 && $3+0==$3 {printf "%.1f %.1f %.1f %s", $3, $4, $5, hf}')
     camera=$(awk '$1 ~ /^--?camera$/ {v=$2} END {print v}' "$d/vo.cfg" 2>/dev/null)
-    echo "F $(basename $d) ${st:-0 0 0} ${sz:-0} $mv ${tk:--} ${camera:-imx462}"
+    echo "F $(basename $d) ${st:-0 0 0} ${sz:-0} $mv ${tk:--} ${camera:-imx462} $sampled"
 done
 """ + FLIGHT_STATE_SH
 
@@ -904,18 +921,26 @@ def api_flight_info():
     """
     @brief Состояние записи полёта на плате и список полётов на ней.
     """
-    host = board_host()
-    if not host:
-        return jsonify(ok=False, msg="плата не видна (ни USB, ни Wi-Fi)")
     live = request.args.get("live") == "1"
-    try:
-        r = subprocess.run(SSH + [host, "sh -s"], input=FLIGHT_STATE_SH if live else FLIGHT_INFO_SH,
-                           capture_output=True, text=True, timeout=8 if live else 30)
-    except (OSError, subprocess.TimeoutExpired):
-        return jsonify(ok=False, msg="Плата не ответила вовремя"), 503
-    if r.returncode or "COUNT " not in r.stdout:
-        return jsonify(ok=False, msg="Не удалось получить состояние с платы"), 503
-    out = {"ok": True, "host": host, "flights": [], "log": []}
+    preferred = board_host()
+    # Индикатор ping может запаздывать. Доступность для списка проверяет сам SSH.
+    hosts = list(dict.fromkeys(h for h in (preferred, BOARD["usb"][0], BOARD["wifi"][0]) if h))
+    for host in hosts:
+        try:
+            r = subprocess.run(SSH + [host, "sh -s"], input=FLIGHT_STATE_SH if live else FLIGHT_INFO_SH,
+                               capture_output=True, text=True, timeout=8 if live else 30)
+        except subprocess.TimeoutExpired:
+            return jsonify(ok=False, msg="Истекло время получения данных с платы"), 503
+        except OSError:
+            continue
+        if r.returncode == 255:
+            continue
+        if r.returncode or "COUNT " not in r.stdout:
+            return jsonify(ok=False, msg="Не удалось получить состояние с платы"), 503
+        break
+    else:
+        return jsonify(ok=False, msg="Нет SSH-соединения с платой по USB и Wi-Fi"), 503
+    out = {"ok": True, "host": host, "flights": [], "names": [], "log": []}
     for line in r.stdout.splitlines():
         p = line.split(" ", 1)
         if len(p) < 2:
@@ -926,6 +951,8 @@ def api_flight_info():
             out[p[0].lower()] = p[1].strip()
         elif p[0] == "ACTIVE" and BOARD_FLIGHT.fullmatch(p[1]):
             out["active"] = p[1]
+        elif p[0] == "NAME" and BOARD_FLIGHT.fullmatch(p[1]):
+            out["names"].append(p[1])
         elif p[0] == "COUNT":
             out["count"] = int(p[1])
         elif p[0] == "FREE":
@@ -933,10 +960,11 @@ def api_flight_info():
         elif p[0] == "F":
             f = p[1].split()
             if len(f) >= 6 and BOARD_FLIGHT.fullmatch(f[0]):
+                sampled = f.pop() == "1"
                 n, ok = int(f[1]), int(f[2])
-                fl = {"name": f[0], "frames": n, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
+                fl = {"name": f[0], "frames": None if sampled else n, "sampled": sampled, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
                       "dur": float(f[3]), "video_mb": round(int(f[4]) / 1048576, 1),
-                      "mav_lines": max(0, int(f[5]) - 1)}
+                      "mav_lines": None if int(f[5]) < 0 else max(0, int(f[5]) - 1)}
                 if len(f) >= 9:     # трекер: X, Y (м от старта) и пройденный путь — по последней строке track.csv
                     sc = 1.0        # пересчёт под текущий угол обзора vo.cfg (метры ∝ tg(угол/2))
                     hf_rec, hf_now = float(f[9]) if len(f) >= 10 else 0.0, camera_hfov(f[-1])

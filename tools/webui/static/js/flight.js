@@ -88,6 +88,10 @@ async function pollFlightState() {
     const d = await fetch("/api/flight/info?live=1", {cache:"no-store"}).then(r => r.json());
     if (!d.ok) throw new Error(d.msg);
     $("#fl-host").textContent = "· через " + (d.host === "luckfox-usb" ? "USB" : "Wi-Fi");
+    if (d.names?.length && !$("#fl-table").querySelector("button")) {
+      $("#fl-table").innerHTML = "<tr><th>полёт</th></tr>" +
+        d.names.slice().reverse().map(name => `<tr><td>${name}</td></tr>`).join("");
+    }
     showIrCut(d);
     if (!modeSaving && version === modeVersion) showFlightMode(d);
     const label = d.active ? (d.video ? "идёт" : "запускается") : d.rec ? "ожидает запуска vo" : "нет";
@@ -126,7 +130,7 @@ async function loadFlightTables() {
     $("#fl-table").textContent = d.msg;
   } else {
     const rows = d.flights.slice().reverse().map((f) => `<tr><td><b>${f.name}</b></td><td>${flDur(f.dur)}</td>
-      <td>${f.ok_pct} %</td><td>${f.video_mb} МБ</td><td>${f.mav_lines ? "✓ " + f.mav_lines : "—"}</td>
+      <td>${f.sampled ? "≈ " : ""}${f.ok_pct} %${f.sampled ? " (конец)" : ""}</td><td>${f.video_mb} МБ</td><td>${f.mav_lines == null ? "✓" : f.mav_lines ? "✓ " + f.mav_lines : "—"}</td>
       <td title="${f.track ? `пройденный путь ${Math.round(f.track.dist)} м` : "нет track.csv"}">${f.track ? Math.round(Math.hypot(f.track.x, f.track.y)) + " м" : "—"}</td>
       <td><button data-fl-plot="${f.name}">Графики</button> <button data-fl-get="${f.name}"
         title="скачать на ПК все файлы полёта и собрать отладочное видео (точки и текст, как в вебе)">Скачать + отладка</button>
