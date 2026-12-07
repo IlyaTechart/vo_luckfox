@@ -62,9 +62,12 @@ target_include_directories(tracker_test PRIVATE ${SRC}/vo ${SRC}/hw ${SRC}/debug
 target_link_libraries(tracker_test ${OpenCV_LIBS} pthread)
 add_test(NAME vo_core COMMAND tracker_test)
 
-add_executable(phase_buffer_probe phase_buffer_probe.cpp ../src/vo/phase_masked.cpp)
-target_include_directories(phase_buffer_probe PRIVATE ../src/vo ${OpenCV_INCLUDE_DIRS})
+add_executable(phase_buffer_probe phase_buffer_probe.cpp ../src/vo_phase/phase_masked.cpp
+    ../src/vo_phase/ortho.cpp ../src/vo_klt/lens.cpp)
+target_compile_definitions(phase_buffer_probe PRIVATE VO_PHASE_ORTHO)
+target_include_directories(phase_buffer_probe PRIVATE ../src/vo ../src/vo_phase ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(phase_buffer_probe ${OpenCV_LIBS})
+add_test(NAME phase_ortho COMMAND phase_buffer_probe --ortho-test)
 add_test(NAME phase_buffer_probe COMMAND phase_buffer_probe --self-test)
 
 add_executable(imu_geometry_probe imu_geometry_probe.cpp ../src/vo/phase_masked.cpp)

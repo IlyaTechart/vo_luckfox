@@ -104,6 +104,7 @@ static int          mav_roll_sign = 1;  ///< знак крена контрол�
 static int          mav_pitch_sign = 1; ///< знак тангажа контроллера (ключ -mav-pitch-sign, ±1): +1 — нос вверх положителен
 
 static std::string camera_model = "imx462"; ///< Профиль CSI, выбираемый при загрузке платы.
+static bool phase_ortho = false; ///< Ортокарта на горизонтальную землю для IMX290.
 static bool klt_undistort = true; ///< Применять калибровку точек, если задан профиль.
 static std::string lens_imx290 = "0", lens_imx462 = "0"; ///< Профили KLT из vo.cfg.
 static float imx290_hfov = 83.0f; ///< Номинальный горизонтальный угол штатной оптики Waveshare.
@@ -438,6 +439,11 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
             camera_model = v;
             continue;
         }
+        if (k == "phase-ortho") {
+            if (strcmp(v,"0") && strcmp(v,"1")) return -1;
+            phase_ortho = v[0]=='1';
+            continue;
+        }
         if (k == "klt-undistort") {
             if (strcmp(v, "0") && strcmp(v, "1")) {
                 fprintf(stderr, "vo: -klt-undistort expects 0 or 1\n");
@@ -528,6 +534,14 @@ int main(int argc, char **argv)
     int out_h = small ? SMALL_H : CAM_H;
     const double focal = out_w / (2.0*tan(cam_hfov*M_PI/360.0));
     const std::string &lens = camera_model == "imx290" ? lens_imx290 : lens_imx462;
+    if (phase_ortho && !strcmp(engine_name(),"phase")) {
+        if (camera_model!="imx290" || lens=="0" || !mav_tilt || !mav_yaw ||
+            engine_option("phase-ortho-profile",lens.c_str())!=1) {
+            fprintf(stderr,"vo: phase-ortho requires IMX290 calibration, mav-tilt and mav-yaw\n");
+            return 1;
+        }
+        fprintf(stderr,"vo: phase-ortho on (IMX290, common height per pair)\n");
+    }
     int lens_status = engine_option("klt-lens", klt_undistort ? lens.c_str() : "0");
     if (lens_status < 0) {
         fprintf(stderr, "vo: invalid -klt-lens-%s calibration\n", camera_model.c_str());

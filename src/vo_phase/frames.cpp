@@ -2,6 +2,9 @@
  * @brief Полноразмерная яркость DMA и малая копия RGA для фазовой корреляции. */
 #include "tracker_frames.h"
 #include "phase_size.h"
+#ifdef VO_PHASE_ORTHO
+#include "ortho.h"
+#endif
 #include "rga_prep.h"
 #include "rk_mpi_mmz.h"
 #include "rk_mpi_mb.h"
@@ -16,13 +19,23 @@ const char *engine_name() { return "ccorr"; }
 #else
 const char *engine_name() { return "phase"; }
 #endif
-int engine_option(const std::string &, const char *) { return 0; }
+int engine_option(const std::string &key, const char *value)
+{
+#ifdef VO_PHASE_ORTHO
+    if (key=="phase-ortho-profile")
+        return klt_lens_parse(value,phase_ortho_lens) ? 1 : -1;
+#endif
+    return 0;
+}
 
 bool engine_open(cv::Size size, bool cpu)
 {
     // Прототип ZNCC измеряем с программным уменьшением.
 #ifndef VO_USE_CCORR
     hardware_copy = !cpu && tracker_params()->phase_width == PHASE_DEFAULT_SIZE.width;
+#endif
+#ifdef VO_PHASE_ORTHO
+    if (phase_ortho_lens.fx>0) hardware_copy=false;
 #endif
     cv::Size target = phase_copy_size(size, tracker_params()->phase_width);
     fprintf(stderr, "vo: %s resize on %s (%dx%d)\n", engine_name(), hardware_copy ? "RGA" : "CPU", target.width, target.height);

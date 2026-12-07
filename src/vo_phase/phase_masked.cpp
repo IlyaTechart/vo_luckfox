@@ -9,6 +9,9 @@
 #include <opencv2/imgproc.hpp>
 #include "phase_masked.h"
 #include "phase_size.h"
+#ifdef VO_PHASE_ORTHO
+#include "ortho.h"
+#endif
 #ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
 #endif
@@ -204,12 +207,17 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
     if (!std::isfinite(prediction.x) || !std::isfinite(prediction.y)) prediction=cv::Point2d();
     const cv::Size size = phase_copy_size(gray.size(), state.width);
     const int height = size.height;
+    cv::Size source_size=size;
+#ifdef VO_PHASE_ORTHO
+    const bool ortho=phase_ortho_lens.fx>0;
+    if (ortho) source_size=cv::Size(std::min(gray.cols,2*size.width),std::min(gray.rows,2*size.height));
+#endif
     cv::Mat small;
     spot &= cv::Rect(0, 0, gray.cols, gray.rows);
-    if (scaled.size() == size && scaled.type() == CV_8UC1) {
+    if (scaled.size() == source_size && scaled.type() == CV_8UC1) {
         small = spot.empty() ? scaled : scaled.clone();
     } else {
-        cv::resize(gray,small,size,0,0,cv::INTER_AREA);
+        cv::resize(gray,small,source_size,0,0,cv::INTER_AREA);
     }
     if (!spot.empty()) {
         // INTER_AREA смешивает все исходные пиксели блока. Округляем границы наружу.
@@ -227,6 +235,9 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
     }
     cv::Matx33d r=imu_valid ? phase_rotation(roll,pitch,yaw,state.imu_axes) : cv::Matx33d::eye();
     result.ready=state.ready && state.previous_imu==imu_valid;
+#ifdef VO_PHASE_ORTHO
+    if (ortho && !imu_valid) result.ready=0;
+#endif
     result.reference_yaw=state.yaw;
 #ifdef VO_PHASE_TRACE
     if (result.ready && imu_valid)
@@ -237,7 +248,15 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
     if (result.ready) {
         // cv::Mat присваивается без копирования пикселей. Отдельный буфер нужен,
         // иначе warpPerspective изменит small и следующий опорный получит чужую ориентацию.
-        cv::Mat aligned=small.clone(),mask;
+        cv::Mat reference=state.previous,aligned,mask;
+#ifdef VO_PHASE_ORTHO
+        if (ortho) {
+            reference.release();
+            phase_ortho_pair(state.previous,small,state.previous_r,r,state.yaw,gray.size(),size,
+                             focal,prediction,reference,aligned,mask);
+            result.overlap=cv::countNonZero(mask)/double(size.area());
+        } else
+#endif
         if (imu_valid || prediction.x!=0 || prediction.y!=0) {
             double cx=gray.cols/2.0, cy=gray.rows/2.0;
             cv::Matx33d K(focal,0,cx,0,focal,cy,0,0,1);
@@ -254,13 +273,14 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
             cv::erode(mask,mask,cv::Mat());
             result.overlap=cv::countNonZero(mask)/(double)mask.total();
         } else {
+            aligned=small;
             result.overlap=1;
         }
         cv::Rect roi=!mask.empty() ? phase_valid_rect(mask) : cv::Rect(0,0,small.cols,small.rows);
         result.roi=roi;
-        result.crop=roi.area()/(double)small.total();
+        result.crop=roi.area()/(double)size.area();
         if (debug) {
-            state.previous.copyTo(result.previous);
+            reference.copyTo(result.previous);
             aligned.copyTo(result.aligned);
             if (mask.empty()) mask=cv::Mat(small.size(),CV_8U,cv::Scalar(255));
             mask.copyTo(result.mask);
@@ -271,7 +291,7 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                                           gray.rows/(double)height,result,debug,state.ccorr_min_peak_gap);
             if (result.accepted) result.delta+=prediction;
 #else
-            phase_correlate(state.previous(roi),aligned(roi),gray.cols/(double)state.width,
+            phase_correlate(reference(roi),aligned(roi),gray.cols/(double)state.width,
                             gray.rows/(double)height,state,result,debug);
             result.accepted=result.response>0 && result.response>=state.min_response && result.psr>=state.min_psr;
             result.delta+=prediction;

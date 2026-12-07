@@ -14,6 +14,7 @@
 #include <string>
 #include <opencv2/opencv.hpp>
 #include "phase_masked.h"
+#include "ortho.h"
 
 struct Sample {
     double t=0,h=NAN,roll=0,pitch=0,yaw=0; ///< Время, высота и углы в радианах.
@@ -157,11 +158,34 @@ static int self_test()
     puts("buffer self-test passed");return 0;
 }
 
+/** @brief Проверить знак сдвига, обработку прогноза и потерю IMU в ортопроекции.
+ * @return Ноль при выполнении всех проверок.
+ */
+static int ortho_self_test()
+{
+    // При известном переносе знак должен сохраняться, а подсказка учитывается один раз.
+    MaskedPhaseState ortho;
+    masked_phase_init(ortho,128,.2,.5,.2,0);
+    klt_lens_parse("1440,1440,959.5,539.5,0,0,0,0,0",phase_ortho_lens);
+    cv::Mat ortho_texture(180,320,CV_8U), moved;
+    cv::RNG(17).fill(ortho_texture,cv::RNG::UNIFORM,0,255);
+    cv::resize(ortho_texture,ortho_texture,{640,360},0,0,cv::INTER_LINEAR);
+    cv::warpAffine(ortho_texture,moved,cv::Matx23d(1,0,-10,0,1,15),ortho_texture.size());
+    MaskedPhaseResult check;
+    masked_phase_update(ortho,ortho_texture,480,1,0,0,0,check,0,{},{});
+    masked_phase_update(ortho,moved,480,1,0,0,0,check,0,{-8,12},{});
+    if (!check.accepted || cv::norm(check.delta-cv::Point2d(-10,15))>2) return 1;
+    masked_phase_update(ortho,moved,480,0,0,0,0,check,0,{},{});
+    if (check.ready || check.accepted) return 1;
+    return 0;
+}
+
 /** @brief Прочитать серый поток и метаданные; записать все варианты в один CSV.
  * @param argc число аргументов @param argv meta.csv result.csv @return код завершения. */
 int main(int argc,char **argv)
 {
     cv::setNumThreads(1);
+    if(argc==2 && !strcmp(argv[1],"--ortho-test"))return ortho_self_test();
     if(argc==2 && !strcmp(argv[1],"--self-test"))return self_test();
     if(argc!=3)return 1;
     std::ifstream meta(argv[1]);FILE *out=fopen(argv[2],"w");if(!meta||!out)return 2;
