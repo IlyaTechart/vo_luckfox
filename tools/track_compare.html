@@ -20,7 +20,7 @@ button:hover,select:hover{background:#edf3f6}button:focus-visible,select:focus-v
 details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}details p{margin-top:6px}
 @media(max-width:640px){main{padding-top:14px}.stats{grid-template-columns:1fr 1fr}.stats div:nth-child(3){border-left:0}.stats div:nth-child(n+3){border-top:1px solid #dce4e8}.stats div{padding:9px 12px}.bar{gap:8px}.map{height:390px}.chart{height:300px}}
 </style></head><body><main>
-<header><p>Полёт __TITLE__</p><h1>Сравнение GPS и VO</h1><p id="coverage"></p></header>
+<header><p>Полёт __TITLE__</p><h1>Сравнение GPS и VO</h1><p id="coverage"></p>__LINKS__</header>
 <dl class="stats" aria-label="Весь общий интервал GPS и VO">
 <div><dt>Путь GPS</dt><dd id="gpsDist"></dd></div><div><dt>Путь VO</dt><dd id="voDist"></dd></div>
 <div><dt>RMSE положения</dt><dd id="rmse"></dd></div><div><dt>Расхождение в конце</dt><dd id="endErr"></dd></div></dl>
@@ -65,7 +65,8 @@ const map=el('map'),chart=el('chart'),cursor=el('cursor');
 const jump=Number(query.get('video'));
 let selected=D.video && query.has('video') && Number.isFinite(jump) ? Math.min(last,lower(clocks,jump)) : last;
 if(part && !query.has('video'))selected=0;
-if(['30','60'].includes(query.get('window')))el('window').value=query.get('window');
+if(D.focusWindow)el('window').add(new Option('Участок '+D.focusWindow+' секунд',String(D.focusWindow)));
+if(Array.from(el('window').options).some(o=>o.value===query.get('window')))el('window').value=query.get('window');
 cursor.min=0;cursor.max=last;cursor.value=selected;
 el('coverage').textContent=(part?'Общий старт участка · ':'Итоги за весь общий интервал · ')+clockName.toLowerCase()+' '+stamp(clocks[0])+' – '+stamp(clocks[last]);
 for(const [id,value] of [['gpsDist',D.gdist[last]],['voDist',D.vdist[last]],['rmse',D.rmse],['endErr',D.err1[last]]])el(id).textContent=fmt(value)+' м';

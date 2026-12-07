@@ -101,6 +101,22 @@ def mmss(s):
     return '%d:%02d' % (s // 60, s % 60)
 
 
+def write_report(out, title, summary, data, links=''):
+    """@brief Собирает автономную страницу с картой, ползунком и графиками.
+    @param out Выходной HTML. @param title Название полёта. @param summary Описание расчёта.
+    @param data Синхронизированные ряды. @param links Дополнительные ссылки из кода генератора.
+    """
+    base = Path(__file__).parent
+    template = (base / 'track_compare.html').read_text(encoding='utf-8')
+    for key, value in [('__TITLE__', html_utils.escape(title)), ('__SUMMARY__', html_utils.escape(summary)),
+                       ('__LINKS__', links),
+                       ('__SEGMENT_JS__', (base / 'track_compare_segment.js').read_text(encoding='utf-8')),
+                       ('__DATA__', json.dumps(data, ensure_ascii=False, allow_nan=False).replace('<', r'\u003c')),
+                       ('__PLOTLY__', (base / 'vendor/plotly-2.35.2.min.js').read_text(encoding='utf-8'))]:
+        template = template.replace(key, value)
+    Path(out).write_text(template, encoding='utf-8')
+
+
 def main():
     ap = argparse.ArgumentParser(description='vo track vs flight controller GPS -> interactive HTML')
     ap.add_argument('flight_dir')
@@ -198,13 +214,7 @@ def main():
         math.degrees(ang), ', зеркально' if mir < 0 else '', math.degrees(ang2), sc2, err1[-1], err2[-1])
     summ = 'Источник GPS — %s. ' % source + summ
     print(summ)
-    # Plotly встраиваем в файл целиком (~4,5 МБ): страница открывается без интернета (в поле)
-    plotly = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor', 'plotly-2.35.2.min.js'), encoding='utf-8').read()
-    template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
-    template = template.replace('__SEGMENT_JS__', Path(__file__).with_name('track_compare_segment.js').read_text(encoding='utf-8'))
-    html = template.replace('__TITLE__', html_utils.escape(Path(a.flight_dir).resolve().name)).replace('__SUMMARY__', html_utils.escape(summ)) \
-                   .replace('__DATA__', json.dumps(data, ensure_ascii=False)).replace('__PLOTLY__', plotly)
-    open(out, 'w', encoding='utf-8').write(html)
+    write_report(out, Path(a.flight_dir).resolve().name, summ, data)
     print('written', out)
 
 
