@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,6 +31,7 @@ typedef struct {
     uint64_t last_sync;          ///< Монотонная метка предыдущего сброса на диск.
     FILE *raw_log;               ///< Отладочная запись фактических порций UART.
     uint64_t raw_sync_ns;        ///< Время последнего fsync сырого журнала.
+    int group_sync;              ///< Общий писатель VO подтверждает файлы этого сеанса.
     int log_failed;              ///< Ошибка записи, приводящая к завершению службы.
 } Service;
 
@@ -78,7 +80,7 @@ static void raw_bytes(void *ctx, uint64_t ns, const char *direction, const uint8
     for (size_t i = 0; i < size; ++i) fprintf(s->raw_log, "%02X", data[i]);
     fputc('\n', s->raw_log);
     int failed = ferror(s->raw_log) || fflush(s->raw_log);
-    if (!failed && ns - s->raw_sync_ns >= 1000000000) {
+    if (!failed && !s->group_sync && ns - s->raw_sync_ns >= 1000000000) {
         failed = fsync(fileno(s->raw_log));
         s->raw_sync_ns = ns;
     }
@@ -110,7 +112,7 @@ static void publish(void *ctx, const RangeEvent *e)
     for (size_t i = 0; i < e->length; ++i) fprintf(s->log,"%02X",e->bytes[i]);
     fputc('\n',s->log);
     if (e->mono_ns - s->last_sync >= 1000000000) {
-        if (fflush(s->log) || fsync(fileno(s->log))) s->log_failed = 1;
+        if (fflush(s->log) || (!s->group_sync && fsync(fileno(s->log)))) s->log_failed = 1;
         s->last_sync = e->mono_ns;
     }
     if (ferror(s->log) || s->log_failed) {
@@ -127,6 +129,7 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--reset")) return range_reset_request("/dev/ttyS3");
     Service s = {0};
+    s.group_sync = getenv("VO_RECORD_GROUP_SYNC") != NULL;
     int debug = argc == 5 && !strcmp(argv[4], "--trace-uart");
     if ((argc != 4 && !debug) || strlen(argv[2]) >= sizeof(s.target.sun_path)) {
         fprintf(stderr,"usage: rangefinder UART SOCKET RANGE_CSV [--trace-uart]\n");

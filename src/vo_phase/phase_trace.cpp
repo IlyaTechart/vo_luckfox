@@ -1,6 +1,7 @@
 /** @file phase_trace.cpp
  * @brief Покадровая диагностика фазовой корреляции при запуске vo -vo-mode phase -rec DIR.
  */
+#include "../app/record_io.h"
 #include "../vo/capture_id.h"
 #include "phase_trace.h"
 #include <cstdio>
@@ -23,7 +24,7 @@ static void clear_peaks()
 
 bool phase_trace_open(const char *dir)
 {
-    file = fopen((std::string(dir)+"/phase_attempts.csv").c_str(),"w");
+    file = record_open((std::string(dir)+"/phase_attempts.csv").c_str(),"w");
     if (!file) { perror("phase_attempts.csv"); return false; }
     return fputs("frame,ref_frame,dt_ms,attempt,reason,roi_w,roi_h,overlap,crop,ref_sigma,cur_sigma,"
                  "peak_x,peak_y,second_x,second_y,best,second,gap,psr,min_response,min_psr,"
@@ -95,7 +96,7 @@ void phase_trace_finish(const char *decision, const char *selected, double error
 
 bool phase_trace_flush()
 {
-    return !file || (!ferror(file) && fflush(file)==0 && fsync(fileno(file))==0);
+    return !file || (record_flush(file)==0);
 }
 
 bool phase_trace_close()

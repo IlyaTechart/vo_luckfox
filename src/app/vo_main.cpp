@@ -29,12 +29,12 @@
  *  - `track.csv` — **трекер в метрах**, строка на кадр: смещение от точки включения по X (вправо по кадру) и Y
  *    (к верхнему краю кадра), пройденный путь, высота. Метры = приращение пути vo в пикселях × H / f, где
  *    H — подтверждённая дальность JC02-1 или свежая относительная высота ФК, f — фокусное в пикселях из угла обзора -cam-hfov.
- * Оба файла раз в секунду принудительно сбрасываются на диск (fsync): при выключении питания теряется не
- * больше ~1 с. «Голый» H.265 (не MP4) не портится от обрыва. Запускает обычно scripts/board/flight_run.sh.
+ * Данные передаются писателю в ОЗУ. Он раз в секунду запускает синхронизацию файловой системы. «Голый» H.265 (не MP4) не портится от обрыва. Запускает обычно scripts/board/flight_run.sh.
  *
  * Полётный контроллер: `-mav /dev/ttyS0 -mav-baud 115200` — приём MAVLink процессом flight_controller: крен, тангаж, курс,
  * высота, GPS. При записи полёта — `mav.csv` (все сообщения) и углы/высота в каждой строке frames.csv. Углы передаются трекеру на момент кадра. Порт не открылся — vo работает дальше без контроллера.
  */
+#include "record_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,7 +178,7 @@ static double now_sec(void)
 static void *stream_thread(void *arg)
 {
     (void)arg;
-    double t_sync = now_sec();
+    prctl(PR_SET_NAME, "vo-encode");
     while (true) {
         int r = h265enc_run_once(stream_out, rec_dir.empty() ? &running : nullptr);
         if (r == 1) break;              // h265enc_stop(): программа завершается
@@ -187,12 +187,6 @@ static void *stream_thread(void *arg)
             fprintf(stderr, "stream: write failed, stopping\n");
             running = 0;
             break;
-        }
-        // Запись полёта: раз в секунду — на диск (fsync), чтобы при выключении питания терять ≤ 1 с.
-        if (!rec_dir.empty() && now_sec() - t_sync >= 1.0) {
-            fsync(fileno(stream_out));
-            if (rec_index) fsync(fileno(rec_index));
-            t_sync = now_sec();
         }
     }
     return NULL;
@@ -356,6 +350,7 @@ static bool capture_failed; ///< Ошибка захвата, читается �
 static void *capture_thread(void *arg)
 {
     (void)arg;
+    prctl(PR_SET_NAME, "vo-capture");
     int frame = 0, queue_drops = 0;
     unsigned previous = 0, driver_drops = 0;
     const int fd = RK_MPI_MB_Handle2Fd(capture_gray);
@@ -553,6 +548,7 @@ int main(int argc, char **argv)
     MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0, strcmp(engine_name(), "phase") == 0);
     const MetricResult &tk = metric.result();
     tracker_params()->imu_axes=ImuAxes::BodyFRD;
+    FILE *status_log = stdout;
     FILE *rec_video = NULL;
     if (!rec_dir.empty()) {
         // Запись полёта — сырой полный кадр из DMA-буфера; с -s кодер занят отладочным видео.
@@ -561,14 +557,17 @@ int main(int argc, char **argv)
             return 1;
         }
         std::string vpath = rec_dir + "/video.h265", cpath = rec_dir + "/frames.csv";
-        rec_video = fopen(vpath.c_str(), "wb");
-        rec_csv = fopen(cpath.c_str(), "w");
+        // Дочерние службы пишут в тот же каталог; их CSV попадут в общий syncfs.
+        if (setenv("VO_RECORD_GROUP_SYNC", "1", 1)) { perror("record environment"); return 1; }
+        if (record_start(rec_dir.c_str()) < 0) { perror("record writer"); return 1; }
+        rec_video = record_open(vpath.c_str(), "wb");
+        rec_csv = record_open(cpath.c_str(), "w");
 #ifdef VO_USE_CCORR
         if (!ccorr_trace_open(rec_dir.c_str())) return 1;
 #elif defined(VO_PHASE_TRACE)
         if (!phase_trace_open(rec_dir.c_str())) return 1;
 #endif
-        rec_index=fopen((rec_dir+"/video_index.csv").c_str(),"w");
+        rec_index=record_open((rec_dir+"/video_index.csv").c_str(),"w");
         h265enc_set_index(rec_index);
         if (!rec_video || !rec_csv || !rec_index) {
             fprintf(stderr, "vo: cannot write to %s: %s\n", rec_dir.c_str(), strerror(errno));
@@ -577,7 +576,7 @@ int main(int argc, char **argv)
         fprintf(rec_csv, "frame,t,rec,mode,x,y,psi_deg,points,tracked,inliers,cells,refs,ref_why,noise,feig,fdw,ms_prep,ms_vo,"
                          "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms,algorithm,phase_response,phase_overlap,phase_crop,phase_psr,phase_ms,initialized,no_height,capture_ns,fc_boot_s,sync_valid,sync_offset_s,sync_rtt_s,sync_epoch,att_boot_ms,pos_boot_ms,att_receive_t,pos_receive_t,att_alignment,pos_alignment,att_used_boot_s,pos_used_boot_s,phase_min_response\n");
         // Трекер в метрах — отдельный маленький файл: по нему веб-интерфейс строит маршрут.
-        track_csv = fopen((rec_dir + "/track.csv").c_str(), "w");
+        track_csv = record_open((rec_dir + "/track.csv").c_str(), "w");
         if (track_csv) {
             fprintf(track_csv, "# hfov_deg=%.5f h0_m=%.2f frame_w=%d\n",
                     cam_hfov, track_h0, small ? SMALL_W : CAM_W);
@@ -642,7 +641,8 @@ int main(int argc, char **argv)
     const bool encoder_started = encode && pthread_create(&th, NULL, stream_thread, NULL) == 0;    // сжатие и отправка/запись видео
     const bool draw_started = stream && encoder_started && pthread_create(&th_draw, NULL, draw_thread, NULL) == 0; // рисование пометок (только -s)
 
-    bool failed = (encode && !encoder_started) || (stream && !draw_started);
+    if (rec_csv && !(status_log = record_status_stream())) perror("record status log");
+    bool failed = !status_log || (encode && !encoder_started) || (stream && !draw_started);
     if (failed) { fprintf(stderr, "vo: cannot start video threads\n"); running = false; }
 
     pthread_t capture;
@@ -803,35 +803,34 @@ int main(int argc, char **argv)
             ms[0] = t_work * 1000 / frames_in_sec;
             ms[1] = t_vo * 1000 / frames_in_sec;
             static const char *mode_name[] = { "OK", "PRED", "LOST" };
-            printf("frame %d: %.1f fps, prep %.1f ms, vo %.2f ms (klt %.1f ransac %.1f fill %.1f bg %.1f) | "
+            fprintf(status_log, "frame %d: %.1f fps, prep %.1f ms, vo %.2f ms (klt %.1f ransac %.1f fill %.1f bg %.1f) | "
                    "pts %d klt %d inl %d new %d feig %.2g fdw %d noise %.1f %s | path X %+.1f Y %+.1f psi %+.2f deg | pred %d lost %d | ref #%d age %d %s\n",
                    frame, fps, ms[0], ms[1], ts->ms_klt, ts->ms_ransac, ts->ms_fill, ts->ms_fill_bg,
                    ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, ts->noise, mode_name[ts->mode],
                    ts->X, ts->Y, ts->psi * 180 / 3.14159265, ts->frames_pred, ts->frames_lost,
                    ts->refs, ts->ref_age, ts->ref_why ? ts->ref_why : "-");
-            if (auto_exposure) imx290_ae_report();
+            if (auto_exposure) imx290_ae_report(status_log);
             if (mav_on) {       // контроллер: углы, высота, сколько пакетов (видно, жива ли связь)
                 MavState s;
                 fc_latest(&s);
-                printf("     mav: msgs %u crc err %u att %u | roll %+.1f pitch %+.1f yaw %+.1f deg | alt %.1f m | "
+                fprintf(status_log, "     mav: msgs %u crc err %u att %u | roll %+.1f pitch %+.1f yaw %+.1f deg | alt %.1f m | "
                        "gps fix %d sats %d\n", s.n_msgs, s.n_crc_err, s.n_att, s.roll * 57.29578f, s.pitch * 57.29578f,
                        s.yaw * 57.29578f, s.alt_rel, s.fix, s.sats);
             }
-            printf("     track: X %+.1f m Y %+.1f m | from start %.1f m | path %.1f m | H %.1f m (%s)\n",
+            fprintf(status_log, "     track: X %+.1f m Y %+.1f m | from start %.1f m | path %.1f m | H %.1f m (%s)\n",
                    tk.x, tk.y, sqrt(tk.x * tk.x + tk.y * tk.y), tk.dist, tk.h, tk.src);
-            fflush(stdout);     // сразу вывести строку (по ssh вывод иначе копится в буфере)
-            if (rec_csv) {      // журнал полёта — на диск раз в секунду (обрыв питания — потеря ≤ 1 с)
+            fflush(status_log);
+            if (rec_csv) {      // Передаём последние строки из stdio в очередь писателя.
 #ifdef VO_USE_CCORR
                 ccorr_trace_flush();
 #elif defined(VO_PHASE_TRACE)
                 if (!phase_trace_flush()) { perror("phase_attempts.csv"); failed=true; running=false; }
 #endif
                 fflush(rec_csv);
-                fsync(fileno(rec_csv));
+                if (record_error()) { failed = true; running = false; }
             }
             if (track_csv) {
                 fflush(track_csv);
-                fsync(fileno(track_csv));
             }
             snaplog_sync();     // points.bin — тоже раз в секунду
             frames_in_sec = 0;
@@ -859,22 +858,23 @@ int main(int argc, char **argv)
         if (encoder_started) pthread_join(th, NULL);
         h265enc_close();
     }
-    if (rec_index) { fflush(rec_index); fsync(fileno(rec_index)); fclose(rec_index); }
+    if (rec_index) { fclose(rec_index); }
 #ifdef VO_USE_CCORR
     ccorr_trace_close();
 #elif defined(VO_PHASE_TRACE)
     if (!phase_trace_close()) { perror("phase_attempts.csv"); failed=true; }
 #endif
-    if (rec_csv) { fflush(rec_csv); fsync(fileno(rec_csv)); fclose(rec_csv); }
+    if (rec_csv) { fclose(rec_csv); }
     metric.finish(write_metric);
-    if (track_csv) { fflush(track_csv); fsync(fileno(track_csv)); fclose(track_csv); }
+    if (track_csv) { fclose(track_csv); }
     imx290_ae_close();
     snaplog_close();
-    if (rec_video) { fflush(rec_video); fsync(fileno(rec_video)); fclose(rec_video); }
+    if (rec_video) { fclose(rec_video); }
     engine_close();
     rga_prep_close();
     camera_close();
     RK_MPI_SYS_Exit();
+    if (record_finish() < 0) { perror("recording"); failed = true; }
     printf("vo: processed %d VO frames\n", processed);
     return failed || output_failed ? 1 : 0;
 }

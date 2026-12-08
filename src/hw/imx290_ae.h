@@ -3,6 +3,7 @@
  */
 #pragma once
 #include <stddef.h>
+#include <stdio.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,8 +12,8 @@ extern "C" {
  * @param stride Шаг строки в байтах. @param t Монотонное время экспозиции, с.
  */
 void imx290_ae_update(const unsigned char *y, int width, int height, size_t stride, double t);
-/** @brief Вывести последнюю прочитанную выдержку и измеренную яркость в журнал vo. */
-void imx290_ae_report(void);
+/** @brief Вывести последнюю прочитанную выдержку и измеренную яркость в журнал vo. @param out Поток статистики. */
+void imx290_ae_report(FILE *out);
 /** @brief Закрыть шину и сбросить состояние после сеанса камеры. */
 void imx290_ae_close(void);
 #ifdef __cplusplus

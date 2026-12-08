@@ -114,10 +114,10 @@ failed:
     next = t + 1;
 }
 
-void imx290_ae_report(void)
+void imx290_ae_report(FILE *out)
 {
     if (!fault && actual > 0)
-        printf("     IMX290 AE: read %.3f ms (%d lines), mean Y %d\n",
+        fprintf(out, "     IMX290 AE: read %.3f ms (%d lines), mean Y %d\n",
                actual * (double)hmax / 148500.0, actual, brightness);
 }
 

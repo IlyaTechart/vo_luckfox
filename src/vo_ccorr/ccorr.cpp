@@ -1,5 +1,6 @@
 /** @file ccorr.cpp
  * @brief Поиск переноса текстуры на CPU через OpenCV, режим vo -vo-mode ccorr. */
+#include "../app/record_io.h"
 #include "../vo/capture_id.h"
 #include "ccorr.h"
 #include "ccorr_trace.h"
@@ -22,14 +23,14 @@ static Attempt attempt; ///< Данные текущей попытки в по�
 
 bool ccorr_trace_open(const char *directory)
 {
-    trace_file = fopen((std::string(directory) + "/ccorr.csv").c_str(), "w");
+    trace_file = record_open((std::string(directory) + "/ccorr.csv").c_str(), "w");
     if (!trace_file) { perror("ccorr.csv"); return false; }
     fputs("frame,ref_frame,dt_ms,attempt,reason,roi_w,roi_h,overlap,crop,template_sigma,match_sigma,peak_x,peak_y,best,second,gap,psr,dx,dy\n", trace_file);
     return true;
 }
 
 void ccorr_trace_frame(int frame) { trace_set_capture(frame); }
-void ccorr_trace_flush() { if (trace_file) { fflush(trace_file); fsync(fileno(trace_file)); } }
+void ccorr_trace_flush() { if (trace_file) { record_flush(trace_file); } }
 void ccorr_trace_close() { if (trace_file) { ccorr_trace_flush(); fclose(trace_file); trace_file = nullptr; } }
 
 void ccorr_trace_attempt(const MaskedPhaseResult &r, int ref_id, double dt, bool retry,

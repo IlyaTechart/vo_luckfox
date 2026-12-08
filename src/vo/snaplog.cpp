@@ -2,6 +2,7 @@
  * @file snaplog.cpp
  * @brief Журнал снимков трекера points.bin (см. snaplog.h): запись на плате, чтение на ПК.
  */
+#include "../app/record_io.h"
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
@@ -18,7 +19,7 @@ static FILE *snap_f = NULL;     ///< открытый журнал (запись
 
 int snaplog_open(const char *path, int w, int h)
 {
-    snap_f = fopen(path, "wb");
+    snap_f = record_open(path, "wb");
     if (!snap_f) return -1;
     SnapFileHdr hd = { SNAP_MAGIC, 2, (uint16_t)w, (uint16_t)h, 0 };
     fwrite(&hd, sizeof(hd), 1, snap_f);
@@ -75,8 +76,7 @@ void snaplog_write(int frame, int rec, double t, const SnapExtra &ex)
 void snaplog_sync(void)
 {
     if (!snap_f) return;
-    fflush(snap_f);
-    fsync(fileno(snap_f));
+    record_flush(snap_f);
 }
 
 void snaplog_close(void)

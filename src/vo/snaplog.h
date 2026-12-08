@@ -99,7 +99,7 @@ int snaplog_open(const char *path, int w, int h);
 void snaplog_write(int frame, int rec, double t, const SnapExtra &ex);
 
 /**
- * @brief Сбросить на диск (fflush + fsync) — раз в секунду, вместе с остальными файлами полёта.
+ * @brief Передать накопленные снимки писателю на плате или синхронизировать файл при прямой записи на ПК.
  */
 void snaplog_sync(void);
 

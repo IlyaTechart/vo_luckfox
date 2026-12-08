@@ -125,12 +125,13 @@ static void log_line(double t, const char *msg, const char *fields, uint64_t sou
     log_dirty=true;
 }
 
-/** @brief Сбрасывает накопленные CSV по таймеру, включая паузу в потоке UART. */
-static void flush_logs()
+/** @brief Сбрасывает накопленные CSV по таймеру, включая паузу в потоке UART. @param final Подтвердить запись при закрытии. */
+static void flush_logs(bool final)
 {
-    if (!log_dirty) return;
-    if (log_f) { fflush(log_f); fsync(fileno(log_f)); }
-    if (gps_f) { fflush(gps_f); fsync(fileno(gps_f)); }
+    if (!log_dirty && !final) return;
+    bool sync_files = final || !getenv("VO_RECORD_GROUP_SYNC");
+    if (log_f) { fflush(log_f); if (sync_files) fsync(fileno(log_f)); }
+    if (gps_f) { fflush(gps_f); if (sync_files) fsync(fileno(gps_f)); }
     log_dirty=false;
 }
 
@@ -329,7 +330,7 @@ int mav_poll(int timeout_ms)
     if (port.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
     double t = mono();
     if (log_dirty && t-log_sync>=1.) {
-        flush_logs();
+        flush_logs(false);
         log_sync=t;
     }
     if (is_tty) {
@@ -479,7 +480,7 @@ void mav_write_live(const char *path, const char *who)
 
 void mav_close(void)
 {
-    flush_logs();
+    flush_logs(true);
     if (fd > 0) close(fd);
     fd = -1;
     gps_f = log_f = NULL;

@@ -34,6 +34,7 @@ target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-
 
 set(VO_SOURCES
     src/app/vo_arguments.cpp
+    src/app/record_io.c
     src/app/vo_main.cpp
     src/app/vo_session.cpp
     src/hw/camera.cpp
@@ -51,6 +52,7 @@ set(VO_SOURCES
 )
 list(TRANSFORM VO_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 function(configure_board_tracker target)
+    target_compile_definitions(${target} PRIVATE VO_RECORD_IO)
     target_sources(${target} PRIVATE ${VO_SOURCES})
     target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/src/app ${PROJECT_SOURCE_DIR}/src/hw
         ${PROJECT_SOURCE_DIR}/src/vo ${PROJECT_SOURCE_DIR}/src/debug ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
