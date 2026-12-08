@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="565" viewBox="0 0 1240 565" role="img" aria-labelledby="title desc">
+  <title id="title">Кто обрабатывает кадр во время записи vo_phase</title>
+  <desc id="desc">Камера передаёт кадр потоку захвата. Захват публикует последний кадр для главного потока и ставит копию в очередь кодера из четырёх буферов. Два внешних процесса читают UART и передают данные двум принимающим потокам. Главный поток и кодер независимо ждут записи своих файлов на общий накопитель.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1,1 L9,5 L1,9 Z" fill="#456478"/></marker>
+    <marker id="disk" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1,1 L9,5 L1,9 Z" fill="#aa4919"/></marker>
+    <style>
+      text {font-family:'DejaVu Sans',sans-serif;fill:#17354a}
+      .heading {font-size:29px;font-weight:bold}
+      .scope {font-size:16px;fill:#476476}
+      .group {font-size:17px;font-weight:bold;fill:#266369}
+      .title {font-size:19px;font-weight:bold}
+      .body {font-size:15px}
+      .small {font-size:14px;fill:#486274}
+      .arrow {fill:none;stroke:#456478;stroke-width:2;stroke-linejoin:round;marker-end:url(#arrow)}
+      .storage {fill:none;stroke:#aa4919;stroke-width:2;marker-end:url(#disk)}
+      .wait {font-size:16px;fill:#933f17;font-weight:bold}
+      .block {fill:white;stroke:#92b4c1;stroke-width:1.5}
+      .source {fill:#f4f6f9;stroke:#b4c3ce;stroke-width:1.5}
+    </style>
+  </defs>
+  <rect width="1240" height="565" fill="white"/>
+  <text class="heading" x="24" y="40">Как кадр попадает в видео и в расчёт пути</text>
+  <text class="scope" x="25" y="69">Luckfox RV1106 · Фазовая корреляция · Режим автономной записи</text>
+  <rect x="330" y="93" width="603" height="418" rx="14" fill="#edf6f5" stroke="#a5c6c2"/>
+  <text class="group" x="348" y="121">Процесс vo_phase</text>
+
+  <rect class="source" x="24" y="146" width="253" height="92" rx="8"/>
+  <text class="title" x="40" y="176">Камера IMX290</text>
+  <text class="body" x="40" y="200">Экспозиция и её время</text>
+  <text class="body" x="40" y="221">Обычно один кадр за 40 мс</text>
+  <path class="arrow" d="M278 189 H346"/>
+
+  <rect class="block" x="348" y="146" width="238" height="92" rx="8"/>
+  <text class="title" x="363" y="176">Поток захвата</text>
+  <text class="body" x="363" y="200">Забирает кадр из V4L2,</text>
+  <text class="body" x="363" y="221">готовит яркость через RGA</text>
+
+  <path class="arrow" d="M587 189 H661"/>
+  <text class="small" x="624" y="177" text-anchor="middle">4 буфера</text>
+  <rect class="block" x="663" y="146" width="251" height="92" rx="8"/>
+  <text class="title" x="677" y="176">Поток кодера</text>
+  <text class="body" x="677" y="200">Берёт кадр из очереди,</text>
+  <text class="body" x="677" y="221">вызывает H.265-кодер</text>
+
+  <path class="arrow" d="M465 239 V273 H786 V313"/>
+  <text class="small" x="622" y="266" text-anchor="middle">Только последний кадр</text>
+
+  <rect class="source" x="24" y="300" width="253" height="90" rx="8"/>
+  <text class="title" x="40" y="326">flight_controller</text>
+  <text class="body" x="40" y="350">Отдельный процесс · UART0</text>
+  <text class="small" x="40" y="372">mav.csv и gps_track.csv</text>
+  <path class="arrow" d="M278 346 H346"/>
+
+  <rect class="block" x="348" y="306" width="238" height="76" rx="8"/>
+  <text class="title" x="362" y="334">Приём телеметрии</text>
+  <text class="body" x="362" y="358">Сохраняет историю углов</text>
+  <text class="body" x="362" y="376">и высоты контроллера</text>
+  <path class="arrow" d="M587 346 H661"/>
+
+  <rect class="source" x="24" y="410" width="253" height="90" rx="8"/>
+  <text class="title" x="40" y="436">rangefinder</text>
+  <text class="body" x="40" y="460">Отдельный процесс · UART3</text>
+  <text class="small" x="40" y="482">range.csv и range_uart.log¹</text>
+  <path class="arrow" d="M278 455 H346"/>
+
+  <rect class="block" x="348" y="417" width="238" height="74" rx="8"/>
+  <text class="title" x="362" y="446">Приём дальности</text>
+  <text class="body" x="362" y="470">Сохраняет отсчёты JC02-1</text>
+  <path class="arrow" d="M587 455 H661"/>
+
+  <rect class="block" x="663" y="315" width="251" height="165" rx="8"/>
+  <text class="title" x="677" y="346">Главный поток VO</text>
+  <text class="body" x="677" y="373">Берёт кадр и показания</text>
+  <text class="body" x="677" y="393">датчиков на его время.</text>
+  <text class="body" x="677" y="423">Считает сдвиг ФК,</text>
+  <text class="body" x="677" y="443">переводит его в метры</text>
+  <text class="body" x="677" y="463">и пишет журналы VO.</text>
+
+  <path class="storage" d="M915 189 H963"/>
+  <path class="storage" d="M915 393 H963"/>
+  <rect x="965" y="93" width="251" height="418" rx="14" fill="#fff6eb" stroke="#dfb798"/>
+  <text class="wait" x="981" y="122">Накопитель eMMC</text>
+  <text class="title" x="981" y="169">Запись видео</text>
+  <text class="body" x="981" y="197">video.h265</text>
+  <text class="body" x="981" y="219">video_index.csv</text>
+  <text class="wait" x="981" y="250">Кодер ждёт fsync</text>
+  <path d="M981 280 H1199" stroke="#e2c6b2"/>
+  <text class="title" x="981" y="330">Запись журналов</text>
+  <text class="body" x="981" y="358">phase_attempts.csv</text>
+  <text class="body" x="981" y="380">frames.csv · track.csv</text>
+  <text class="body" x="981" y="402">points.bin</text>
+  <text class="wait" x="981" y="441">Главный поток</text>
+  <text class="wait" x="981" y="461">ждёт fsync</text>
+
+  <text class="small" x="24" y="533">¹ При включённом журнале UART. Файлы датчиков тоже пишутся на eMMC.</text>
+  <text class="small" x="24" y="553">Кодер и главный поток VO запрашивают fsync каждый по своему таймеру, примерно раз в секунду.</text>
+</svg>
