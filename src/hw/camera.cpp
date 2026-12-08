@@ -24,7 +24,8 @@
 #include "camera.h"
 
 #define DEV_NAME "/dev/video0"  ///< устройство камеры (драйвер rkcif)
-#define NUM_BUFS 4              ///< число буферов кадров
+#define NUM_BUFS 10             ///< Верхняя граница очереди DMA камеры при записи с ФК.
+#define MIN_BUFS 4              ///< Штатная глубина для просмотра и других режимов.
 #define I2C_DEV  "/dev/i2c-4"   ///< шина I2C, на которой сидит модуль камеры
 #define I2C_ADDR 0x3b           ///< адрес модуля VEYE на шине
 #define REG_DAYNIGHT 0x0002     ///< регистр режима день/ночь модуля VEYE (адрес 16-битный)
@@ -45,7 +46,7 @@ int camera_profile_ready(const char *model)
     return 0;
 }
 
-int camera_open(void)
+int camera_open(bool buffered)
 {
     const bool raw = access("/sys/bus/i2c/drivers/imx290/4-001a", F_OK) == 0;
     const char *device = raw ? "/dev/v4l/by-path/platform-rkisp-vir0-video-index1" : DEV_NAME;
@@ -81,25 +82,33 @@ int camera_open(void)
     memset(&pc, 0, sizeof(pc));
     pc.u64MBSize   = size < fmt.fmt.pix_mp.plane_fmt[0].sizeimage ? fmt.fmt.pix_mp.plane_fmt[0].sizeimage : size;
     size = pc.u64MBSize;
-    pc.u32MBCnt    = NUM_BUFS;
+    pc.u32MBCnt    = buffered ? NUM_BUFS : MIN_BUFS;
     pc.enAllocType = MB_ALLOC_TYPE_DMA;
     pc.enRemapMode = MB_REMAP_MODE_CACHED;
     pool = RK_MPI_MB_CreatePool(&pc);
+    if (pool == MB_INVALID_POOLID && buffered) {
+        pc.u32MBCnt = MIN_BUFS;
+        pool = RK_MPI_MB_CreatePool(&pc);
+    }
     if (pool == MB_INVALID_POOLID) { fprintf(stderr, "RK_MPI_MB_CreatePool failed\n"); return -1; }
 
     // Драйверу камеры говорим: буферы будут чужие (DMABUF), свои выделять не нужно.
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
-    req.count  = NUM_BUFS;
+    req.count  = pc.u32MBCnt;
     req.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     req.memory = V4L2_MEMORY_DMABUF;
     if (ioctl(fd, VIDIOC_REQBUFS, &req) < 0) { perror("VIDIOC_REQBUFS"); return -1; }
 
-    for (int i = 0; i < NUM_BUFS; i++) {
-        blks[i] = RK_MPI_MB_GetMB(pool, size, RK_TRUE);
-        if (!blks[i]) { fprintf(stderr, "RK_MPI_MB_GetMB failed\n"); return -1; }
-        if (camera_put(i) < 0) return -1;
+    unsigned allocated = 0;
+    while (allocated < req.count && allocated < pc.u32MBCnt) {
+        blks[allocated] = RK_MPI_MB_GetMB(pool, size, RK_FALSE);
+        if (!blks[allocated]) break;
+        if (camera_put(allocated) < 0) return -1;
+        ++allocated;
     }
+    fprintf(stderr, "camera: %u capture buffers\n", allocated);
+    if (allocated < MIN_BUFS) return -1;
 
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     if (ioctl(fd, VIDIOC_STREAMON, &type) < 0) { perror("VIDIOC_STREAMON"); return -1; }

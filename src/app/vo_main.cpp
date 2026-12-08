@@ -336,15 +336,46 @@ static void send_debug_frame(int idx, int stride, int algo_w, bool use_cpu, int 
     pthread_mutex_unlock(&dbg_mtx);
 }
 
-/** @brief Последняя яркость доступна VO только на время копирования в собственную ячейку. */
-static MB_BLK capture_gray; ///< DMA-буфер захвата, включая запас под NV12.
-static std::mutex capture_mutex; ///< Владение яркостью и описанием одной экспозиции.
+/** @brief Слот очереди VO с данными одной экспозиции. */
+struct CaptureFrame {
+    MB_BLK gray;       ///< Буфер яркости RGA с запасом под NV12.
+    int frame;         ///< Сквозной номер захвата.
+    int recorded;      ///< Этот же кадр передан кодеру.
+    double time;       ///< Время экспозиции V4L2.
+};
+static CaptureFrame captures[6]; ///< Запас на короткую паузу VO, без копирования кадров процессором.
+static int capture_capacity, capture_first, capture_count; ///< Выделенные слоты, начало и длина очереди.
+static std::mutex capture_mutex; ///< Защищает слоты до завершения копирования RGA.
 static std::condition_variable capture_ready; ///< Новый кадр либо завершение захвата.
-static int latest_frame = -1, latest_recorded; ///< Номер экспозиции и результат постановки в кодер.
-static double latest_time; ///< CLOCK_MONOTONIC от камеры.
-static bool capture_failed; ///< Ошибка захвата, читается после join.
+static bool capture_done, capture_failed; ///< Завершение под мьютексом и ошибка для main после join.
 
-/** @brief Захват и запись продолжаются, пока главный поток считает VO или сбрасывает журналы.
+/** @brief Освободить один DMA-слот при переполнении очереди (под capture_mutex).
+ * @param incoming Время новой экспозиции. Удаляем кадр, соседи которого ближе всего по времени.
+ */
+static void make_capture_room(double incoming)
+{
+    int remove = 0;
+    if (capture_count > 1) {
+        // Сохраняем ближайший к последнему обработанному кадр при поступлении целой пачки.
+        double smallest_span = INFINITY;
+        for (int i = 1; i < capture_count; ++i) {
+            double left = captures[(capture_first + i - 1) % capture_capacity].time;
+            double right = i + 1 == capture_count ? incoming :
+                           captures[(capture_first + i + 1) % capture_capacity].time;
+            if (right - left < smallest_span) {
+                smallest_span = right - left;
+                remove = i;
+            }
+        }
+    }
+    // Переставляем только дескрипторы и метки. Последний слот достанется новой экспозиции.
+    for (int i = remove; i + 1 < capture_count; ++i)
+        std::swap(captures[(capture_first + i) % capture_capacity],
+                  captures[(capture_first + i + 1) % capture_capacity]);
+    --capture_count;
+}
+
+/** @brief Захват и запись продолжаются во время расчёта VO.
  * @param arg Не используется. @return NULL после штатной остановки или ошибки камеры/RGA.
  */
 static void *capture_thread(void *arg)
@@ -353,7 +384,7 @@ static void *capture_thread(void *arg)
     prctl(PR_SET_NAME, "vo-capture");
     int frame = 0, queue_drops = 0;
     unsigned previous = 0, driver_drops = 0;
-    const int fd = RK_MPI_MB_Handle2Fd(capture_gray);
+    int vo_drops = 0, high_water = 0;
     while (running) {
         int idx = camera_wait(250);
         if (idx < 0 && (errno == EINTR || errno == EAGAIN)) continue;
@@ -363,6 +394,14 @@ static void *capture_thread(void *arg)
         if (frame) driver_drops += sequence - previous - 1;
         previous = sequence;
         std::unique_lock<std::mutex> lock(capture_mutex);
+        if (capture_count == capture_capacity) {
+            make_capture_room(time);
+            ++vo_drops;
+        }
+        CaptureFrame &slot = captures[(capture_first + capture_count) % capture_capacity];
+        // Этот слот пока не входит в capture_count. Поток VO может забирать предыдущие кадры.
+        lock.unlock();
+        int fd = RK_MPI_MB_Handle2Fd(slot.gray);
         int rc = rga_prep_run(camera_fd(idx), fd);
         if (camera_put(idx) < 0 || rc < 0) { capture_failed = true; break; }
 
@@ -376,19 +415,24 @@ static void *capture_thread(void *arg)
             }
             h265enc_commit(buf, frame, llround(time * 1e9), sequence);
         } else ++queue_drops;
-        latest_frame = frame++;
-        latest_time = time;
-        latest_recorded = buf >= 0;
+        lock.lock();
+        slot.frame = frame++;
+        slot.time = time;
+        slot.recorded = buf >= 0;
+        ++capture_count;
+        if (capture_count > high_water) high_water = capture_count;
         lock.unlock();
         capture_ready.notify_one();
     }
     {
         std::lock_guard<std::mutex> lock(capture_mutex);
+        capture_done = true;
         running = false;
     }
     capture_ready.notify_one();
     fprintf(stderr, "capture: frames=%d driver_gaps=%u encoder_queue_drops=%d error=%d\n",
             frame, driver_drops, queue_drops, capture_failed);
+    fprintf(stderr, "capture: VO queue peak=%d/%d dropped=%d\n", high_water, capture_capacity, vo_drops);
     return nullptr;
 }
 
@@ -621,13 +665,14 @@ int main(int argc, char **argv)
     if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
 
     const bool auto_exposure = camera_model == "imx290";
-    int stride = camera_open();
+    const bool buffered_phase = rec_csv && auto_exposure && !strcmp(engine_name(), "phase");
+    int stride = camera_open(buffered_phase);
     // При включении питания камера сбрасывает режим. Установить фильтр до обработки первого кадра.
     if (stride >= 0 && camera_model == "imx462" && ir_cut >= 0 && camera_set_mono(!ir_cut) < 0)
         fprintf(stderr, "vo: cannot set IR-cut filter to %d; camera mode unknown\n", ir_cut);
     if (stride < 0 || (!use_cpu && rga_prep_open(CAM_W, CAM_H, stride/2, out_w, out_h) != 0) ||
         !engine_open({out_w, out_h}, use_cpu) ||
-        (encode && h265enc_open(CAM_W, CAM_H, dbg_kbps) < 0)) {
+        (encode && h265enc_open(CAM_W, CAM_H, dbg_kbps, buffered_phase) < 0)) {
         fprintf(stderr,"vo: camera, DMA buffer or video encoder initialization failed\n");
         h265enc_close();
         engine_close();
@@ -648,12 +693,13 @@ int main(int argc, char **argv)
     pthread_t capture;
     bool capture_started = false;
     if (rec_csv && !failed) {
-        capture_started = RK_MPI_MMZ_Alloc(&capture_gray, CAM_W*((CAM_H+15)&~15)*3/2,
-                                           RK_MMZ_ALLOC_TYPE_CMA) == 0 &&
-                          pthread_create(&capture, nullptr, capture_thread, nullptr) == 0;
+        const int wanted = buffered_phase ? int(sizeof(captures) / sizeof(captures[0])) : 1;
+        while (capture_capacity < wanted && RK_MPI_MMZ_Alloc(&captures[capture_capacity].gray,
+               CAM_W*((CAM_H+15)&~15)*3/2, RK_MMZ_ALLOC_TYPE_CMA) == 0) ++capture_capacity;
+        capture_started = capture_capacity > 0 && pthread_create(&capture, nullptr, capture_thread, nullptr) == 0;
         if (!capture_started) { fprintf(stderr, "vo: cannot start capture\n"); running=false; failed=true; }
     }
-    int consumed_frame = -1, processed = 0;
+    int processed = 0;
     cv::Mat y_full(CAM_H, CAM_W, CV_8UC1);  // яркость полного кадра 1920×1080 (только для -cpu)
     cv::Mat cpu_gray(out_h, out_w, CV_8UC1);// кадр алгоритма в режиме -cpu
 
@@ -663,7 +709,7 @@ int main(int argc, char **argv)
     double fps = 0;                         // последний измеренный fps (для подписи на картинке)
     double ms[2] = { 0, 0 };                // последние средние времена подготовки и фазы, мс
 
-    while (running) {
+    while (running || capture_started) {
         // 1. Захват: ждём кадр. Пока буфер у нас, камера пишет в другие буферы.
         int idx = -1, recorded = 0;
         double t_frame = 0;
@@ -682,14 +728,17 @@ int main(int argc, char **argv)
         if (!use_cpu) {
             if (capture_started) {
                 std::unique_lock<std::mutex> lock(capture_mutex);
-                capture_ready.wait(lock, [&]{ return !running || latest_frame != consumed_frame; });
-                if (!running) break;
+                capture_ready.wait(lock, [&]{ return capture_count || capture_done; });
+                if (!capture_count) break;
+                const CaptureFrame &slot = captures[capture_first];
                 t0 = now_sec();
-                frame = consumed_frame = latest_frame;
-                t_frame = latest_time;
-                recorded = latest_recorded;
-                if (rga_scale_gray(RK_MPI_MB_Handle2Fd(capture_gray), CAM_W, CAM_H,
+                frame = slot.frame;
+                t_frame = slot.time;
+                recorded = slot.recorded;
+                if (rga_scale_gray(RK_MPI_MB_Handle2Fd(slot.gray), CAM_W, CAM_H,
                                    gray_fd, out_w, out_h) < 0) { failed = true; break; }
+                capture_first = (capture_first + 1) % capture_capacity;
+                --capture_count;
             } else {
                 int ok = rga_prep_run(camera_fd(idx), gray_fd) == 0;
                 if ((!stream && camera_put(idx) < 0) || !ok) { failed = true; break; }
@@ -846,7 +895,7 @@ int main(int argc, char **argv)
         pthread_join(capture, nullptr);
         failed |= capture_failed;
     }
-    if (capture_gray) RK_MPI_MMZ_Free(capture_gray);
+    for (int i = 0; i < capture_capacity; ++i) RK_MPI_MMZ_Free(captures[i].gray);
     if (draw_started) {
         pthread_mutex_lock(&dbg_mtx);
         pthread_cond_signal(&dbg_cv);       // разбудить поток рисования — он увидит running = 0

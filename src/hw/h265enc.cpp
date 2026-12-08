@@ -23,7 +23,7 @@
 #include "rga/im2d.h"
 
 #define VENC_CH  0  ///< номер канала кодера rockit
-#define NUM_BUFS 4  ///< число буферов кадра
+#define NUM_BUFS 8  ///< Предел очереди при поступлении сразу нескольких экспозиций.
 
 /**
  * @brief Состояние буфера кадра.
@@ -33,7 +33,7 @@ enum BufState { FREE, FILLING, READY, ENCODING };
 static MB_POOL   pool = MB_INVALID_POOLID;      ///< пул памяти под буферы кадра
 static MB_BLK    blks[NUM_BUFS];                ///< буферы кадра NV12
 static BufState  state[NUM_BUFS];               ///< состояние каждого буфера
-static int active_buffers; ///< При записи четыре буфера FIFO, при просмотре два.
+static int active_buffers; ///< Фактическая глубина очереди NV12.
 static unsigned sequences[NUM_BUFS]; ///< Номер экспозиции V4L2 для индекса.
 static int       ready_buf = -1;                ///< какой буфер ждёт сжатия (-1 — никакой)
 static int       stopping = 0;                  ///< 1 — пора выходить из h265enc_run_once
@@ -54,10 +54,12 @@ void h265enc_set_index(FILE *f)
     if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length,camera_sequence\n");
 }
 
-int h265enc_open(int w, int h, int kbps)
+int h265enc_open(int w, int h, int kbps, bool buffered)
 {
     ready_buf=-1; stopping=0;
-    active_buffers = index_file ? NUM_BUFS : 2;
+    active_buffers = 0;
+    const int minimum = index_file ? 4 : 2;
+    const int wanted = buffered ? NUM_BUFS : minimum;
     enc_w = w;
     enc_h = h;
     vir_h = (h + 15) & ~15;     // кодер работает блоками 16×16, высоту в памяти выравниваем
@@ -66,14 +68,19 @@ int h265enc_open(int w, int h, int kbps)
     MB_POOL_CONFIG_S pc;
     memset(&pc, 0, sizeof(pc));
     pc.u64MBSize   = w * vir_h * 3 / 2;
-    pc.u32MBCnt    = active_buffers;
+    pc.u32MBCnt    = wanted;
     pc.enAllocType = MB_ALLOC_TYPE_DMA;
     pc.enRemapMode = MB_REMAP_MODE_CACHED;
     pool = RK_MPI_MB_CreatePool(&pc);
+    if (pool == MB_INVALID_POOLID && wanted > minimum) {
+        pc.u32MBCnt = minimum;
+        pool = RK_MPI_MB_CreatePool(&pc);
+    }
     if (pool == MB_INVALID_POOLID) { fprintf(stderr, "h265enc: CreatePool failed\n"); return -1; }
-    for (int i = 0; i < active_buffers; i++) {
-        blks[i] = RK_MPI_MB_GetMB(pool, pc.u64MBSize, RK_TRUE);
-        if (!blks[i]) { fprintf(stderr, "h265enc: GetMB failed\n"); return -1; }
+    for (unsigned i = 0; i < pc.u32MBCnt; i++) {
+        blks[i] = RK_MPI_MB_GetMB(pool, pc.u64MBSize, RK_FALSE);
+        if (!blks[i]) break;
+        ++active_buffers;
         if (index_file) {
             auto *base = static_cast<unsigned char *>(RK_MPI_MB_Handle2VirAddr(blks[i]));
             memset(base + w*vir_h, 128, w*vir_h/2);
@@ -81,6 +88,8 @@ int h265enc_open(int w, int h, int kbps)
         }
         state[i] = FREE;
     }
+    fprintf(stderr, "encoder: %d input buffers\n", active_buffers);
+    if (active_buffers < minimum) return -1;
 
     // Канал кодера: H.265, вход NV12 (в rockit он называется YUV420SP), постоянный битрейт.
     VENC_CHN_ATTR_S attr;
