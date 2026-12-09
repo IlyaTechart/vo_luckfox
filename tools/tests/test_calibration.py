@@ -1,6 +1,7 @@
 """@file test_calibration.py
 @brief Сквозная проверка захвата углов и профиля на доске с известной оптикой, без платы.
 """
+import base64
 import io
 import json
 import sys
@@ -109,6 +110,38 @@ class CalibrationTest(unittest.TestCase):
             self.assertTrue(client.post("/api/calibration/reset").json["saved"])
             with client.get("/api/calibration/profile") as response:
                 self.assertEqual(response.json, profile)
+
+    def test_live_shutter_uses_displayed_frame(self):
+        """@brief Сохранить показанный кадр после прихода следующего, проверить галерею и сброс."""
+        with tempfile.TemporaryDirectory() as name:
+            app = Flask(__name__)
+            app.register_blueprint(routes(name, lambda: "test", []))
+            client = app.test_client()
+            def frames():
+                yield np.full(SIZE[::-1], 160, np.uint8)
+                for i in range(12):
+                    yield image_for_pose(i)
+            with patch("calibration.live_frames", return_value=frames()):
+                with client.get("/api/calibration/live?camera=imx462", buffered=False) as stream:
+                    packets = [json.loads(line) for line in stream.response]
+            self.assertIsNone(packets[0]["frame"])
+            def save(frame):
+                return client.post("/api/calibration/view", data=dict(frame=frame, width_mm=240))
+            for i, packet in enumerate(packets[1:], 1):
+                result = save(packet["frame"])
+                self.assertEqual(result.status_code, 200, result.json)
+                self.assertEqual(result.json["count"], i)
+                self.assertEqual(result.json["preview"], packet["preview"])
+                url = "/api/calibration/photo/imx462/" + result.json["photos"][-1]
+                self.assertEqual(client.get(url).data, base64.b64decode(packet["preview"]))
+                raw = client.get(url + "/original").data
+                gray = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
+                np.testing.assert_array_equal(gray, image_for_pose(i-1))
+            self.assertEqual(save(packets[-1]["frame"]).status_code, 422)
+            self.assertEqual(client.post("/api/calibration/solve").json["result"]["views"], 12)
+            self.assertEqual(client.post("/api/calibration/reset").json["photos"], [])
+            self.assertEqual(client.get(url).status_code, 404)
+            self.assertEqual(save(packets[-1]["frame"]).status_code, 409)
 
     def test_parallel_views_rejected(self):
         obj = np.zeros((54,3), np.float32)

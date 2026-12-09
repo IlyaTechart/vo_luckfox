@@ -7,7 +7,8 @@
   const widths = [...tab.querySelectorAll(".cal-width")];
   const versions = tab.querySelectorAll('input[name="cal-version"]');
   let state = {count: 0}, busy = false, cell = 0;
-  let comparison = null;
+  let comparison = null, live = null, displayed = null;
+  let galleryKeys = "";
 
   function message(value) {
     tab.querySelectorAll(".cal-message").forEach(node => { node.textContent = value; });
@@ -16,6 +17,7 @@
     $("#cal-result").textContent = "Сохранён профиль для " + r.views + " ракурсов. RMS проекции "
       + r.rms_px.toFixed(3) + " пикс. Фокус fx / fy "
       + r.camera_matrix[0][0].toFixed(1) + " / " + r.camera_matrix[1][1].toFixed(1)
+      + " пикс. Главная точка cx / cy " + r.camera_matrix[0][2].toFixed(1) + " / " + r.camera_matrix[1][2].toFixed(1)
       + " пикс. Угол для VO " + r.vo_hfov_deg.toFixed(4) + "°.";
     const [k1,k2,p1,p2,k3] = r.distortion;
     $("#cal-result").textContent += " Радиальные коэффициенты: k1 = " + k1.toFixed(5)
@@ -34,6 +36,24 @@
       + " пикс. при 1920×1080.";
   }
   versions.forEach(input => input.addEventListener("change", showComparison));
+  /** @brief Обновить галерею принятых сервером ракурсов в порядке съёмки. */
+  function showGallery() {
+    const photos = state.photos || [];
+    if (photos.join() === galleryKeys) return;
+    galleryKeys = photos.join();
+    $("#cal-gallery-card").hidden = !photos.length;
+    $("#cal-gallery").replaceChildren(...photos.map((key, i) => {
+      const figure = document.createElement("figure"), label = document.createElement("figcaption");
+      label.textContent = "Ракурс " + (i + 1);
+      const image = new Image(), link = document.createElement("a");
+      image.alt = label.textContent + " с найденными углами";
+      image.src = "/api/calibration/photo/" + state.camera + "/" + key;
+      link.href = image.src + "/original";
+      link.target = "_blank"; link.rel = "noopener";
+      link.append(image); figure.append(link, label);
+      return figure;
+    }));
+  }
   function render() {
     tab.querySelectorAll(".cal-progress").forEach(node => {
       node.textContent = "Снято ракурсов: " + state.count + " · минимум 12";
@@ -45,14 +65,22 @@
       if (state.width_mm != null) input.value = state.width_mm;
       input.disabled = busy || state.width_mm != null;
     });
-    for (const id of ["cal-view","cal-scale","cal-reset","cal-files","cal-target-view","cal-target-scale"])
+    for (const id of ["cal-target-view","cal-target-scale"])
       $("#"+id).disabled = busy;
-    for (const id of ["cal-solve","cal-target-solve"]) $("#"+id).disabled = busy || state.count < 12;
+    for (const id of ["cal-view","cal-scale","cal-target-open","cal-reset","cal-check","cal-files"])
+      $("#"+id).disabled = busy || !!live;
+    $("#cal-start").hidden = !!live;
+    $("#cal-start").disabled = busy || !state.camera;
+    $("#cal-stop").hidden = !live;
+    $("#cal-live").hidden = !live;
+    $("#cal-shutter").disabled = busy || !displayed;
+    showGallery();
+    for (const id of ["cal-solve","cal-target-solve"]) $("#"+id).disabled = busy || !!live || state.count < 12;
     $("#cal-apply").hidden = !state.saved;
     $("#cal-apply").disabled = busy;
     $("#cal-download").hidden = !state.saved;
     $("#cal-check-controls").hidden = !state.saved;
-    $("#cal-check").disabled = $("#cal-check-file").disabled = busy;
+    $("#cal-check-file").disabled = busy || !!live;
     $("#cal-scale-value").textContent = state.scale
       ? "Масштаб по ширине и высоте доски: " + [state.scale.mm_per_px_along_board_width, state.scale.mm_per_px_along_board_height].map(v => v.toFixed(4)).join(" × ") + " мм/пикс"
       : "";
@@ -61,11 +89,12 @@
     widths.forEach(other => { if (other !== input) other.value = input.value; });
   }));
 
-  async function submit(action, image) {
+  async function submit(action, image, frame) {
     const body = new FormData();
     if (!state.camera) throw Error("Обновите вкладку калибровки.");
     body.set("camera", state.camera);
     body.set("width_mm", widths[0].value);
+    if (frame) body.set("frame", frame);
     if (image) body.set("image", image);
     const response = await fetch("/api/calibration/"+action, {method:"POST", body});
     const data = await response.json();
@@ -78,7 +107,7 @@
       }
       showComparison();
     }
-    if (data.preview) {
+    if (data.preview && !live) {
       $("#cal-preview").src = "data:image/jpeg;base64," + data.preview;
       $("#cal-preview").hidden = false;
     }
@@ -86,6 +115,93 @@
     message(data.msg);
     return data.ok;
   }
+  /** @brief Закрыть поток и исключить съёмку старого кадра после переключения вкладки. */
+  function stopLive() {
+    if (!live) return;
+    live.abort();
+    live = displayed = null;
+    $("#cal-live-frame").hidden = true;
+    render();
+  }
+
+  /** @brief Показать кадр и связать пробел с разметкой именно этой экспозиции. */
+  async function startLive() {
+    if (busy || live) return;
+    const controller = new AbortController();
+    live = controller;
+    $("#cal-preview").hidden = true;
+    comparison = null; showComparison(); message("");
+    $("#cal-found").textContent = "Подключение к камере…";
+    render();
+    try {
+      const response = await fetch("/api/calibration/live?camera=" + state.camera, {signal:controller.signal});
+      if (!response.ok) throw Error((await response.json()).msg);
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      while (live === controller) {
+        const {done,value} = await reader.read();
+        if (done) throw Error("Поток камеры завершён.");
+        pending += value;
+        const lines = pending.split("\n");
+        pending = lines.pop();
+        if (!lines.length) continue;
+        const packet = JSON.parse(lines[lines.length - 1]);
+        if (packet.error) throw Error(packet.error);
+        const image = new Image();
+        image.src = "data:image/jpeg;base64," + packet.preview;
+        await image.decode();
+        if (live !== controller) break;
+        const canvas = $("#cal-live-frame");
+        canvas.getContext("2d").drawImage(image, 0, 0);
+        canvas.hidden = false;
+        displayed = packet.frame;
+        $("#cal-shutter").disabled = busy || !displayed;
+        const hint = displayed ? "Найдены 54 угла. Удерживайте доску и нажмите пробел."
+                               : "Покажите всю доску с белой рамкой.";
+        if ($("#cal-found").textContent !== hint) $("#cal-found").textContent = hint;
+      }
+    } catch (e) {
+      if (live === controller) message(e.message);
+    } finally {
+      if (live === controller) stopLive();
+    }
+  }
+
+  /** @brief Добавить видимый ракурс без повторного захвата с платы. */
+  async function saveLive() {
+    if (busy || !live || !displayed) return;
+    if (!(widths[0].valueAsNumber >= 1 && widths[0].valueAsNumber <= 3000)) {
+      message("Введите ширину всех 10 клеток в миллиметрах.");
+      widths[0].focus();
+      return;
+    }
+    busy = true;
+    render();
+    try {
+      if (await submit("view", null, displayed)) {
+        if (state.count === 12) {
+          stopLive();
+          message("Снято 12 ракурсов. Проверьте снимки серии и нажмите «Рассчитать и сохранить».");
+        } else message("Сохранён ракурс " + state.count + ". Измените положение или наклон доски.");
+      }
+    } catch (e) { message(e.message); }
+    finally { busy = false; render(); }
+  }
+  $("#cal-start").onclick = startLive;
+  $("#cal-stop").onclick = stopLive;
+  $("#cal-shutter").onclick = saveLive;
+  document.addEventListener("keydown", e => {
+    if (e.code !== "Space" || !live || !tab.classList.contains("active") ||
+        e.target.matches("input, textarea, select, [contenteditable=true]")) return;
+    e.preventDefault();
+    if (!e.repeat) saveLive();
+  });
+  document.querySelectorAll("#tabs button").forEach(b => {
+    if (b.dataset.tab !== "calibration") b.addEventListener("click", stopLive);
+  });
+  window.addEventListener("pagehide", stopLive);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stopLive(); });
+
   async function run(action, files) {
     if (busy) return;
     if (action === "reset" && (state.count || state.scale) && !confirm("Очистить ракурсы текущей серии? Сохранённый профиль останется доступен.")) return;

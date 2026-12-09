@@ -212,3 +212,9 @@ select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid 
 .cal-target-controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; padding: 6px; background: var(--card); color: var(--text); }
 .cal-target-controls input { width: 6em; }
 #tab-calibration .cal-message { min-height: 1.5em; }
+
+#cal-live-frame { width: 100%; height: auto; }
+#cal-gallery-card { margin-top: 1rem; }
+#cal-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .75rem; }
+#cal-gallery figure { margin: 0; }
+#cal-gallery img { width: 100%; height: auto; }

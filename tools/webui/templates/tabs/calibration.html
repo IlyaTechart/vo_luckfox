@@ -6,7 +6,9 @@
       <div class="buttons"><button id="cal-target-open">Открыть мишень на весь экран</button></div>
       <label class="field">Ширина 10 клеток, мм <input class="cal-width" type="number" min="1" max="3000" step="any"></label>
       <p>Снимите минимум 12 неподвижных ракурсов. Меняйте расстояние, наклон вокруг обеих осей и положение доски у краёв кадра. Оставляйте видимой белую рамку.</p>
-      <div class="buttons"><button class="primary" id="cal-view">Снять ракурс с платы</button><button id="cal-scale">Измерить масштаб</button></div>
+      <div class="buttons"><button class="primary" id="cal-start">Начать калибровку</button>
+        <button id="cal-stop" hidden>Остановить просмотр</button></div>
+      <div class="buttons"><button id="cal-view">Снять ракурс с платы</button><button id="cal-scale">Измерить масштаб</button></div>
       <p class="small muted">Для масштаба расположите доску параллельно камере. Значение в мм/пикс действует на этой дистанции. Для съёмки с платы освободите камеру от записи и просмотра.</p>
       <label>Или загрузить ракурсы с этой камеры (1920×1080)
         <input type="file" id="cal-files" accept="image/png,image/jpeg,image/bmp" multiple></label>
@@ -23,7 +25,12 @@
       </div>
     </div>
     <div class="card">
-      <h2>Последний кадр</h2>
+      <h2>Изображение с камеры</h2>
+      <div id="cal-live" hidden>
+        <canvas id="cal-live-frame" width="768" height="432" hidden aria-label="Кадр камеры и углы шахматной доски"></canvas>
+        <p id="cal-found" role="status"></p>
+        <button id="cal-shutter" disabled>Сохранить ракурс · пробел</button>
+      </div>
       <p class="cal-message" role="status"></p>
       <img id="cal-preview" hidden alt="Кадр камеры с найденными углами" style="width:100%;height:auto">
       <div id="cal-comparison" hidden>
@@ -33,6 +40,10 @@
         <p id="cal-check-values"></p>
       </div>
     </div>
+  </div>
+  <div class="card" id="cal-gallery-card" hidden>
+    <h2>Снимки серии</h2>
+    <div id="cal-gallery"></div>
   </div>
   <dialog id="cal-target" aria-label="Калибровочная доска">
     <div class="cal-target-body">
