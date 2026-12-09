@@ -107,6 +107,37 @@ def thumbnail(gray, corners):
     return base64.b64encode(data).decode("ascii") if success else None
 
 
+def line_rms(corners):
+    """@brief Измерить прямолинейность рядов и столбцов шахматной доски.
+    @param corners Координаты всех внутренних углов в исходном разрешении.
+    @return RMS перпендикулярных расстояний до прямых в пикселях.
+    """
+    grid = corners.reshape(PATTERN[1], PATTERN[0], 2)
+    squared = 0.
+    for line in [*grid, *grid.transpose(1, 0, 2)]:
+        centered = line - line.mean(axis=0)
+        # Меньшее сингулярное число даёт суммарное поперечное отклонение в квадратуре.
+        squared += np.linalg.svd(centered, compute_uv=False)[-1] ** 2
+    return float(np.sqrt(squared / (2 * grid.shape[0] * grid.shape[1])))
+
+
+def check_distortion(gray, corners, profile):
+    """@brief Сравнить геометрию одного ракурса по сохранённому профилю камеры.
+    @param gray Исходный кадр яркости. @param corners Распознанные углы доски.
+    @param profile Матрица камеры и коэффициенты OpenCV.
+    @return Два превью и показатели в пикселях исходного разрешения.
+    """
+    matrix = np.asarray(profile["camera_matrix"], np.float64)
+    dist = np.asarray(profile["distortion"], np.float64)
+    # Одинаковая матрица на выходе сохраняет фокус и главную точку при сравнении.
+    corrected = cv2.undistort(gray, matrix, dist, None, matrix)
+    ideal = cv2.undistortPointsIter(corners, matrix, dist, None, matrix,
+                                    (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-8))
+    return dict(before=thumbnail(gray, None), after=thumbnail(corrected, None),
+                max_shift_px=float(np.linalg.norm(ideal-corners, axis=2).max()),
+                line_rms_before_px=line_rms(corners), line_rms_after_px=line_rms(ideal))
+
+
 def routes(root, board_host, ssh, apply_profile=None):
     """@brief Создать API одной стендовой серии и сохранённого профиля для webui."""
     bp = Blueprint("calibration", __name__, url_prefix="/api/calibration")
@@ -178,11 +209,18 @@ def routes(root, board_host, ssh, apply_profile=None):
                 tmp.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
                 tmp.replace(profile)
                 return jsonify(ok=True, msg="Профиль сохранён.", result=result, **state(model))
-            if action not in ("view", "scale"):
+            if action not in ("view", "scale", "check"):
                 return jsonify(ok=False, msg="Неизвестное действие."), 404
-            width = float(request.form.get("width_mm") or "nan")
-            if not 1 <= width <= 3000 or (square and not math.isclose(width, square*10)):
-                raise ValueError("Введите ширину 10 клеток в мм. Она должна быть одинаковой для всей серии.")
+            if action == "check":
+                if not profile.is_file():
+                    raise ValueError("Для проверки сначала рассчитайте и сохраните профиль камеры.")
+                saved = json.loads(profile.read_text(encoding="utf-8"))
+                if saved.get("camera") != model or tuple(saved["image_size_px"]) != SIZE:
+                    raise ValueError("Профиль не соответствует выбранной камере или размеру кадра.")
+            else:
+                width = float(request.form.get("width_mm") or "nan")
+                if not 1 <= width <= 3000 or (square and not math.isclose(width, square*10)):
+                    raise ValueError("Введите ширину 10 клеток в мм. Она должна быть одинаковой для всей серии.")
             if action == "view" and len(views) >= 80:
                 raise ValueError("Серия заполнена. Выполните расчёт.")
             upload = request.files.get("image")
@@ -197,6 +235,9 @@ def routes(root, board_host, ssh, apply_profile=None):
             if gray is None or gray.shape[::-1] != SIZE:
                 raise ValueError("Нужен исходный кадр камеры 1920×1080.")
             found, corners = cv2.findChessboardCornersSB(gray, PATTERN)
+            if found and action == "check":
+                return jsonify(ok=True, msg="Контрольный ракурс обработан.",
+                               comparison=check_distortion(gray, corners, saved), **state(model))
             preview = thumbnail(gray, corners if found else None)
             if not found:
                 return jsonify(ok=False, msg="Углы не найдены. Включите в кадр всю доску с белым полем.",

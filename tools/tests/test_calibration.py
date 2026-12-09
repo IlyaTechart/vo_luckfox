@@ -2,6 +2,7 @@
 @brief Сквозная проверка захвата углов и профиля на доске с известной оптикой, без платы.
 """
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,36 @@ def image_for_pose(index):
 
 
 class CalibrationTest(unittest.TestCase):
+    def test_distorted_control_view(self):
+        """@brief Проверить коррекцию отдельного снимка без добавления его в серию."""
+        matrix = np.float64([[1200, 0, 960], [0, 1200, 540], [0, 0, 1]])
+        dist = np.float64([-.30, .10, .001, -.001, 0])
+        # Сэмплируем идеальный кадр по лучам входных пикселей и получаем искривлённые ряды.
+        pixels = np.indices(SIZE[::-1], np.float32)[::-1].transpose(1, 2, 0).copy()
+        coords = cv2.undistortPointsIter(pixels.reshape(-1, 1, 2), matrix, dist, None, matrix,
+                                         (cv2.TERM_CRITERIA_COUNT, 15, 0)).reshape(pixels.shape)
+        gray = cv2.remap(image_for_pose(1), coords, None, cv2.INTER_LINEAR, borderValue=165)
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            directory = root / "desktop/calibration"
+            directory.mkdir(parents=True)
+            profile = directory / "imx290.json"
+            profile.write_text(json.dumps(dict(camera="imx290", image_size_px=SIZE,
+                                               camera_matrix=matrix.tolist(), distortion=dist.tolist())))
+            (root / "vo.cfg").write_text("-camera imx290\n")
+            app = Flask(__name__)
+            app.register_blueprint(routes(root, lambda: None, []))
+            client = app.test_client()
+            upload = io.BytesIO(cv2.imencode(".png", gray)[1].tobytes())
+            response = client.post("/api/calibration/check", data={"image": (upload, "board.png")})
+            self.assertEqual(response.status_code, 200, response.json.get("msg"))
+            check = response.json["comparison"]
+            self.assertTrue(check["before"] and check["after"] and check["before"] != check["after"])
+            self.assertGreater(check["max_shift_px"], 5)
+            self.assertLess(check["line_rms_after_px"], check["line_rms_before_px"] * .4)
+            self.assertEqual(response.json["count"], 0)
+            self.assertIsNone(response.json["width_mm"])
+
     def test_series(self):
         with tempfile.TemporaryDirectory() as name:
             app = Flask(__name__)

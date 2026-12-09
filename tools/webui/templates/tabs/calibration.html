@@ -14,11 +14,24 @@
       <div class="cal-progress" aria-live="polite"></div>
       <p id="cal-scale-value"></p>
       <p id="cal-result"></p><button id="cal-apply" hidden>Записать калибровку в локальный vo.cfg</button> <a id="cal-download" href="/api/calibration/profile" hidden>Скачать профиль JSON</a>
+      <div id="cal-check-controls" hidden>
+        <h3>Проверка дисторсии по сохранённому профилю</h3>
+        <p>Для независимой проверки снимите ещё один ракурс с доской ближе к краю кадра. Вся сетка и белая рамка должны быть видны.</p>
+        <button id="cal-check">Проверить кадр с платы</button>
+        <label>Или выбрать контрольный кадр 1920×1080
+          <input type="file" id="cal-check-file" accept="image/png,image/jpeg,image/bmp"></label>
+      </div>
     </div>
     <div class="card">
       <h2>Последний кадр</h2>
       <p class="cal-message" role="status"></p>
       <img id="cal-preview" hidden alt="Кадр камеры с найденными углами" style="width:100%;height:auto">
+      <div id="cal-comparison" hidden>
+        <label><input type="radio" name="cal-version" value="before"> До коррекции</label>
+        <label><input type="radio" name="cal-version" value="after" checked> После коррекции</label>
+        <img id="cal-check-image" alt="Контрольный кадр доски" style="width:100%;height:auto">
+        <p id="cal-check-values"></p>
+      </div>
     </div>
   </div>
   <dialog id="cal-target" aria-label="Калибровочная доска">
