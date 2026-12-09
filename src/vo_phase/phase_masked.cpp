@@ -189,6 +189,16 @@ void masked_phase_init(MaskedPhaseState &state, int width, double response,
     state.min_psr=psr;
 }
 
+cv::Size phase_source_size(cv::Size full, int width)
+{
+    const cv::Size size = phase_copy_size(full, width);
+#ifdef VO_PHASE_ORTHO
+    if (phase_ortho_lens.fx > 0)
+        return {std::min(full.width, 2*size.width), std::min(full.height, 2*size.height)};
+#endif
+    return size;
+}
+
 double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double focal,
                            int imu_valid, double roll, double pitch, double yaw,
                            MaskedPhaseResult &result, int debug, cv::Point2d prediction, cv::Rect spot)
@@ -200,31 +210,32 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double focal,
                            int imu_valid, double roll, double pitch, double yaw,
                            MaskedPhaseResult &result, int debug, cv::Point2d prediction, cv::Rect spot,
-                           const cv::Mat &scaled)
+                           const cv::Mat &scaled, cv::Size full)
 {
     double begin=cv::getTickCount();
     result=MaskedPhaseResult();
     if (!std::isfinite(prediction.x) || !std::isfinite(prediction.y)) prediction=cv::Point2d();
-    const cv::Size size = phase_copy_size(gray.size(), state.width);
+    if (full.empty()) full = gray.size();
+    const cv::Size size = phase_copy_size(full, state.width);
     const int height = size.height;
-    cv::Size source_size=size;
+    const cv::Size source_size=phase_source_size(full,state.width);
 #ifdef VO_PHASE_ORTHO
     const bool ortho=phase_ortho_lens.fx>0;
-    if (ortho) source_size=cv::Size(std::min(gray.cols,2*size.width),std::min(gray.rows,2*size.height));
 #endif
     cv::Mat small;
-    spot &= cv::Rect(0, 0, gray.cols, gray.rows);
+    spot &= cv::Rect(0, 0, full.width, full.height);
     if (scaled.size() == source_size && scaled.type() == CV_8UC1) {
         small = spot.empty() ? scaled : scaled.clone();
     } else {
+        CV_Assert(gray.size() == full);
         cv::resize(gray,small,source_size,0,0,cv::INTER_AREA);
     }
     if (!spot.empty()) {
         // INTER_AREA смешивает все исходные пиксели блока. Округляем границы наружу.
-        int left = spot.x * small.cols / gray.cols;
-        int right = ((spot.x + spot.width) * small.cols + gray.cols - 1) / gray.cols;
-        int top = spot.y * small.rows / gray.rows;
-        int bottom = ((spot.y + spot.height) * small.rows + gray.rows - 1) / gray.rows;
+        int left = spot.x * small.cols / full.width;
+        int right = ((spot.x + spot.width) * small.cols + full.width - 1) / full.width;
+        int top = spot.y * small.rows / full.height;
+        int bottom = ((spot.y + spot.height) * small.rows + full.height - 1) / full.height;
         for (int y = top; y < bottom; ++y) {
             uchar *row = small.ptr<uchar>(y);
             int a = left > 0 ? row[left-1] : (right < small.cols ? row[right] : 0);
@@ -252,15 +263,15 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 #ifdef VO_PHASE_ORTHO
         if (ortho) {
             reference.release();
-            phase_ortho_pair(state.previous,small,state.previous_r,r,state.yaw,gray.size(),size,
+            phase_ortho_pair(state.previous,small,state.previous_r,r,state.yaw,full,size,
                              focal,prediction,reference,aligned,mask);
             result.overlap=cv::countNonZero(mask)/double(size.area());
         } else
 #endif
         if (imu_valid || prediction.x!=0 || prediction.y!=0) {
-            double cx=gray.cols/2.0, cy=gray.rows/2.0;
+            double cx=full.width/2.0, cy=full.height/2.0;
             cv::Matx33d K(focal,0,cx,0,focal,cy,0,0,1);
-            cv::Matx33d S(state.width/(double)gray.cols,0,0,0,height/(double)gray.rows,0,0,0,1);
+            cv::Matx33d S(state.width/(double)full.width,0,0,0,height/(double)full.height,0,0,0,1);
             cv::Matx33d rotation=imu_valid ? K*state.previous_r.inv()*r*K.inv() : cv::Matx33d::eye();
             // После компенсации вращения переносим текущий кадр назад на прогноз.
             // FFT измеряет остаток; прогноз сам по себе измерением не является.
@@ -287,12 +298,12 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         }
         if (result.overlap>=state.min_overlap && result.crop>=state.min_crop && roi.width>=8 && roi.height>=8) {
 #ifdef VO_USE_CCORR
-            result.accepted=ccorr_compare(state.previous(roi),aligned(roi),gray.cols/(double)state.width,
-                                          gray.rows/(double)height,result,debug,state.ccorr_min_peak_gap);
+            result.accepted=ccorr_compare(state.previous(roi),aligned(roi),full.width/(double)state.width,
+                                          full.height/(double)height,result,debug,state.ccorr_min_peak_gap);
             if (result.accepted) result.delta+=prediction;
 #else
-            phase_correlate(reference(roi),aligned(roi),gray.cols/(double)state.width,
-                            gray.rows/(double)height,state,result,debug);
+            phase_correlate(reference(roi),aligned(roi),full.width/(double)state.width,
+                            full.height/(double)height,state,result,debug);
             result.accepted=result.response>0 && result.response>=state.min_response && result.psr>=state.min_psr;
             result.delta+=prediction;
 #endif

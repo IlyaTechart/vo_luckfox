@@ -180,11 +180,46 @@ static int ortho_self_test()
     return 0;
 }
 
+/** @brief Сверить вход ФК из очереди с обработкой полного кадра при том же прогнозе и пятне.
+ * @return Ноль при совпадении изображений, решений и сдвигов для обеих геометрий.
+ */
+static int prepared_self_test()
+{
+    cv::Mat texture(360,720,CV_8UC1);
+    cv::RNG(42).fill(texture,cv::RNG::UNIFORM,0,255);
+    cv::GaussianBlur(texture,texture,{},2);
+    const cv::Size full(640,360);
+    const cv::Rect spot(423,235,23,17);
+    for (int ortho=0; ortho<=1; ++ortho) {
+        if (ortho) klt_lens_parse("1440,1440,959.5,539.5,0,0,0,0,0",phase_ortho_lens);
+        MaskedPhaseState direct,queued;
+        masked_phase_init(direct,64,.2,.5,.2,0);
+        masked_phase_init(queued,64,.2,.5,.2,0);
+        cv::Mat copy;
+        const cv::Size size=phase_source_size(full,64);
+        if (size!=(ortho?cv::Size(128,72):cv::Size(64,36))) return 1;
+        for (int i=0;i<4;i++) {
+            cv::Mat frame=texture(cv::Rect(10*i,0,full.width,full.height));
+            cv::resize(frame,copy,size,0,0,cv::INTER_AREA);
+            cv::Mat saved=copy.clone();
+            MaskedPhaseResult a,b;
+            masked_phase_update(direct,frame,480,1,.05,-.07,.03,a,1,{-8,0},spot);
+            masked_phase_update(queued,{},480,1,.05,-.07,.03,b,1,{-8,0},spot,copy,full);
+            if (cv::norm(copy,saved,cv::NORM_INF)!=0 || a.ready!=b.ready || a.accepted!=b.accepted) return 2;
+            if (i && (!a.accepted || cv::norm(a.delta-b.delta)>1e-8 ||
+                      cv::norm(a.previous,b.previous,cv::NORM_INF)!=0 ||
+                      cv::norm(a.aligned,b.aligned,cv::NORM_INF)!=0)) return 3;
+        }
+    }
+    return 0;
+}
+
 /** @brief Прочитать серый поток и метаданные; записать все варианты в один CSV.
  * @param argc число аргументов @param argv meta.csv result.csv @return код завершения. */
 int main(int argc,char **argv)
 {
     cv::setNumThreads(1);
+    if(argc==2 && !strcmp(argv[1],"--prepared-test"))return prepared_self_test();
     if(argc==2 && !strcmp(argv[1],"--ortho-test"))return ortho_self_test();
     if(argc==2 && !strcmp(argv[1],"--self-test"))return self_test();
     if(argc!=3)return 1;

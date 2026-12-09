@@ -69,6 +69,7 @@
 #include "ccorr_trace.h"
 #elif defined(VO_PHASE_TRACE)
 #include "phase_trace.h"
+#include "phase_masked.h"
 #endif
 #include "rga_prep.h"
 #include "tracker_frames.h"
@@ -436,6 +437,106 @@ static void *capture_thread(void *arg)
     return nullptr;
 }
 
+#ifdef VO_PHASE_TRACE
+/** @brief Готовая к ФК экспозиция. Все координаты пятна относятся к полному кадру. */
+struct PhaseExposure {
+    cv::Mat small;       ///< Независимая яркость до применения маски и прогноза.
+    cv::Rect spot;       ///< Область пятна, найденная на полном кадре.
+    int frame, recorded; ///< Номер захвата и признак записи в видео.
+    double time;         ///< Монотонное время экспозиции.
+    double prep_ms;      ///< Время обработки в потоке подготовки, мс.
+    double sampled;      ///< Момент выбора телеметрии, для проверки её свежести.
+    MavState mav;        ///< Ориентация и высота контроллера для этой экспозиции.
+    M01History laser;    ///< Данные дальномера для этой экспозиции.
+};
+static constexpr int phase_capacity = 16; ///< Число готовых копий между подготовкой и трекером.
+static PhaseExposure ready_phase[phase_capacity]; ///< Кольцо малых кадров перед ФК.
+static int phase_first, phase_count;  ///< Начало и число опубликованных экспозиций.
+static bool prepare_done, prepare_failed; ///< Конец очереди и результат подготовки.
+static std::mutex phase_mutex;        ///< Только передача владения готовым слотом.
+static std::condition_variable phase_ready; ///< Новый малый кадр или конец записи.
+static MB_BLK prep_input;             ///< Полный DMA-буфер в работе, обменивается со слотом захвата.
+
+/** @brief Подготовить яркость и телеметрию отдельно от захвата и ФК.
+ * @param arg Поток статистики сеанса. @return nullptr после опустошения входной очереди или ошибки. */
+static void *prepare_phase(void *arg)
+{
+    prctl(PR_SET_NAME, "vo-phase-prep");
+    FILE *log = static_cast<FILE *>(arg);
+    const cv::Size full(CAM_W, CAM_H);
+    const cv::Size size = phase_source_size(full, tracker_params()->phase_width);
+    bool use_rga = size == cv::Size(64,36) && !phase_ortho;
+    int dropped = 0, peak = 0;
+    double next_report = 0;
+    PhaseExposure item{};
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(capture_mutex);
+            capture_ready.wait(lock, []{ return capture_count || capture_done; });
+            if (!capture_count) break;
+            CaptureFrame &slot = captures[capture_first];
+            std::swap(prep_input, slot.gray);
+            item.frame = slot.frame;
+            item.time = slot.time;
+            item.recorded = slot.recorded;
+            capture_first = (capture_first + 1) % capture_capacity;
+            --capture_count;
+        }
+        const double start = now_sec();
+        const int fd = RK_MPI_MB_Handle2Fd(prep_input);
+        if (use_rga && !rga_phase_copy(fd, full, item.small)) {
+            fprintf(stderr, "phase prep: RGA resize failed, switching to CPU\n");
+            use_rga = false;
+        }
+        void *pixels = RK_MPI_MB_Handle2VirAddr(prep_input);
+        if (!pixels || RK_MPI_MMZ_FlushCacheStart(prep_input,0,full.area(),RK_MMZ_SYNC_READONLY)) {
+            prepare_failed = true;
+            break;
+        }
+        cv::Mat gray(full, CV_8UC1, pixels);
+        imx290_ae_update(gray.data, full.width, full.height, gray.step, item.time);
+        item.spot = m01_spot(gray);
+        if (!use_rga) cv::resize(gray, item.small, size, 0, 0, cv::INTER_AREA);
+        if (RK_MPI_MMZ_FlushCacheEnd(prep_input,0,full.area(),RK_MMZ_SYNC_READONLY)) {
+            prepare_failed = true;
+            break;
+        }
+        if (item.time >= next_report) {
+            imx290_ae_report(log);
+            next_report = item.time + 1;
+        }
+        fc_frame(&item.mav, item.time);
+        m01_frame_history(item.time, &item.laser);
+        item.sampled = now_sec();
+        item.prep_ms = (item.sampled-start)*1000;
+        {
+            std::lock_guard<std::mutex> lock(phase_mutex);
+            if (phase_count == phase_capacity) {
+                // При длительной перегрузке ограничиваем возраст результата.
+                phase_first = (phase_first + 1) % phase_capacity;
+                --phase_count;
+                ++dropped;
+            }
+            std::swap(item, ready_phase[(phase_first + phase_count) % phase_capacity]);
+            peak = std::max(peak, ++phase_count);
+        }
+        phase_ready.notify_one();
+    }
+    if (prepare_failed) {
+        fprintf(stderr, "phase prep: DMA cache synchronization failed\n");
+        running = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(phase_mutex);
+        prepare_done = true;
+    }
+    phase_ready.notify_one();
+    fprintf(stderr, "phase prep: ready queue peak=%d/%d dropped=%d error=%d\n",
+            peak, phase_capacity, dropped, prepare_failed);
+    return nullptr;
+}
+#endif
+
 /**
  * @brief Разобрать ключи (из файла и командной строки) и записать их в настройки.
  *
@@ -618,7 +719,7 @@ int main(int argc, char **argv)
             return 1;
         }
         fprintf(rec_csv, "frame,t,rec,mode,x,y,psi_deg,points,tracked,inliers,cells,refs,ref_why,noise,feig,fdw,ms_prep,ms_vo,"
-                         "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms,algorithm,phase_response,phase_overlap,phase_crop,phase_psr,phase_ms,initialized,no_height,capture_ns,fc_boot_s,sync_valid,sync_offset_s,sync_rtt_s,sync_epoch,att_boot_ms,pos_boot_ms,att_receive_t,pos_receive_t,att_alignment,pos_alignment,att_used_boot_s,pos_used_boot_s,phase_min_response\n");
+                         "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms,algorithm,phase_response,phase_overlap,phase_crop,phase_psr,phase_ms,initialized,no_height,capture_ns,fc_boot_s,sync_valid,sync_offset_s,sync_rtt_s,sync_epoch,att_boot_ms,pos_boot_ms,att_receive_t,pos_receive_t,att_alignment,pos_alignment,att_used_boot_s,pos_used_boot_s,phase_min_response,result_age_ms\n");
         // Трекер в метрах — отдельный маленький файл: по нему веб-интерфейс строит маршрут.
         track_csv = record_open((rec_dir + "/track.csv").c_str(), "w");
         if (track_csv) {
@@ -692,13 +793,27 @@ int main(int argc, char **argv)
 
     pthread_t capture;
     bool capture_started = false;
+    bool prepared = false;
+#ifdef VO_PHASE_TRACE
+    pthread_t prep_thread;
+    if (buffered_phase && !failed) {
+        prepared = RK_MPI_MMZ_Alloc(&prep_input, CAM_W*((CAM_H+15)&~15)*3/2,
+                                    RK_MMZ_ALLOC_TYPE_CMA | RK_MMZ_ALLOC_CACHEABLE) == 0;
+        if (!prepared) { fprintf(stderr, "vo: cannot allocate phase prep buffer\n"); failed=true; running=false; }
+    }
+#endif
     if (rec_csv && !failed) {
         const int wanted = buffered_phase ? int(sizeof(captures) / sizeof(captures[0])) : 1;
         while (capture_capacity < wanted && RK_MPI_MMZ_Alloc(&captures[capture_capacity].gray,
-               CAM_W*((CAM_H+15)&~15)*3/2, RK_MMZ_ALLOC_TYPE_CMA) == 0) ++capture_capacity;
+               CAM_W*((CAM_H+15)&~15)*3/2, prepared ? RK_MMZ_ALLOC_TYPE_CMA | RK_MMZ_ALLOC_CACHEABLE : RK_MMZ_ALLOC_TYPE_CMA) == 0) ++capture_capacity;
         capture_started = capture_capacity > 0 && pthread_create(&capture, nullptr, capture_thread, nullptr) == 0;
         if (!capture_started) { fprintf(stderr, "vo: cannot start capture\n"); running=false; failed=true; }
     }
+#ifdef VO_PHASE_TRACE
+    bool prep_started = prepared && capture_started && pthread_create(&prep_thread, nullptr, prepare_phase, status_log) == 0;
+    if (prepared && !prep_started) { fprintf(stderr, "vo: cannot start phase prep\n"); failed=true; running=false; }
+    PhaseExposure item{};
+#endif
     int processed = 0;
     cv::Mat y_full(CAM_H, CAM_W, CV_8UC1);  // яркость полного кадра 1920×1080 (только для -cpu)
     cv::Mat cpu_gray(out_h, out_w, CV_8UC1);// кадр алгоритма в режиме -cpu
@@ -709,7 +824,7 @@ int main(int argc, char **argv)
     double fps = 0;                         // последний измеренный fps (для подписи на картинке)
     double ms[2] = { 0, 0 };                // последние средние времена подготовки и фазы, мс
 
-    while (running || capture_started) {
+    while (!failed && (running || capture_started)) {
         // 1. Захват: ждём кадр. Пока буфер у нас, камера пишет в другие буферы.
         int idx = -1, recorded = 0;
         double t_frame = 0;
@@ -724,43 +839,61 @@ int main(int argc, char **argv)
         }
         double t0 = now_sec();
         cv::Mat gray;
-        int gray_fd = use_cpu ? -1 : engine_next_fd();
-        if (!use_cpu) {
-            if (capture_started) {
-                std::unique_lock<std::mutex> lock(capture_mutex);
-                capture_ready.wait(lock, [&]{ return capture_count || capture_done; });
-                if (!capture_count) break;
-                const CaptureFrame &slot = captures[capture_first];
-                t0 = now_sec();
-                frame = slot.frame;
-                t_frame = slot.time;
-                recorded = slot.recorded;
-                if (rga_scale_gray(RK_MPI_MB_Handle2Fd(slot.gray), CAM_W, CAM_H,
-                                   gray_fd, out_w, out_h) < 0) { failed = true; break; }
-                capture_first = (capture_first + 1) % capture_capacity;
-                --capture_count;
+        double prep_ms = 0;
+#ifdef VO_PHASE_TRACE
+        if (prepared) {
+            std::unique_lock<std::mutex> lock(phase_mutex);
+            phase_ready.wait(lock, []{ return phase_count || prepare_done; });
+            if (!phase_count) break;
+            std::swap(item, ready_phase[phase_first]);
+            phase_first = (phase_first + 1) % phase_capacity;
+            --phase_count;
+            frame = item.frame;
+            recorded = item.recorded;
+            t_frame = item.time;
+            prep_ms = item.prep_ms;
+        } else
+#endif
+        {
+            int gray_fd = use_cpu ? -1 : engine_next_fd();
+            if (!use_cpu) {
+                if (capture_started) {
+                    std::unique_lock<std::mutex> lock(capture_mutex);
+                    capture_ready.wait(lock, [&]{ return capture_count || capture_done; });
+                    if (!capture_count) break;
+                    const CaptureFrame &slot = captures[capture_first];
+                    t0 = now_sec();
+                    frame = slot.frame;
+                    t_frame = slot.time;
+                    recorded = slot.recorded;
+                    if (rga_scale_gray(RK_MPI_MB_Handle2Fd(slot.gray), CAM_W, CAM_H,
+                                       gray_fd, out_w, out_h) < 0) { failed = true; break; }
+                    capture_first = (capture_first + 1) % capture_capacity;
+                    --capture_count;
+                } else {
+                    int ok = rga_prep_run(camera_fd(idx), gray_fd) == 0;
+                    if ((!stream && camera_put(idx) < 0) || !ok) { failed = true; break; }
+                }
+                gray = engine_gray();
+                if (gray.empty()) { fprintf(stderr,"vo: unavailable gray frame\n"); failed=true; break; }
             } else {
-                int ok = rga_prep_run(camera_fd(idx), gray_fd) == 0;
-                if ((!stream && camera_put(idx) < 0) || !ok) { failed = true; break; }
+                // Процессор. UYVY: на 2 пикселя 4 байта U Y0 V Y1. Если смотреть на кадр как на
+                // 2-канальную картинку, яркость Y — это канал 1. cv::Mat здесь не копирует данные,
+                // а «смотрит» прямо на буфер камеры.
+                cv::Mat uyvy(CAM_H, CAM_W, CV_8UC2, (void *)camera_ptr(idx), stride);
+                cv::extractChannel(uyvy, y_full, 1);
+                if (!stream && camera_put(idx) < 0) { failed = true; break; }
+                if (small)      // INTER_AREA усредняет пиксели — лучший способ уменьшения без «лесенки»
+                    cv::resize(y_full, cpu_gray, cpu_gray.size(), 0, 0, cv::INTER_AREA);
+                else
+                    y_full.copyTo(cpu_gray);
+                gray = cpu_gray;
             }
-            gray = engine_gray();
-            if (gray.empty()) { fprintf(stderr,"vo: unavailable gray frame\n"); failed=true; break; }
-        } else {
-            // Процессор. UYVY: на 2 пикселя 4 байта U Y0 V Y1. Если смотреть на кадр как на
-            // 2-канальную картинку, яркость Y — это канал 1. cv::Mat здесь не копирует данные,
-            // а «смотрит» прямо на буфер камеры.
-            cv::Mat uyvy(CAM_H, CAM_W, CV_8UC2, (void *)camera_ptr(idx), stride);
-            cv::extractChannel(uyvy, y_full, 1);
-            if (!stream && camera_put(idx) < 0) { failed = true; break; }
-            if (small)      // INTER_AREA усредняет пиксели — лучший способ уменьшения без «лесенки»
-                cv::resize(y_full, cpu_gray, cpu_gray.size(), 0, 0, cv::INTER_AREA);
-            else
-                y_full.copyTo(cpu_gray);
-            gray = cpu_gray;
+            if (auto_exposure) imx290_ae_update(gray.data, gray.cols, gray.rows, gray.step, t_frame);
+            engine_prepare(gray_fd, gray);
+            prep_ms = (now_sec()-t0)*1000;
         }
-        if (auto_exposure) imx290_ae_update(gray.data, gray.cols, gray.rows, gray.step, t_frame);
-        engine_prepare(gray_fd, gray);
-        t_work += now_sec() - t0;
+        t_work += prep_ms*0.001;
 
         // 3. Алгоритм: измерение сдвига и накопление пути.
 #ifdef VO_USE_CCORR
@@ -771,10 +904,23 @@ int main(int argc, char **argv)
         double t1 = now_sec();
         ImuSample imu = {};
         MavState frame_mav={};
-        if (mav_on) fc_frame(&frame_mav,t_frame);
+        M01History laser{};
+        double sample_time;
+#ifdef VO_PHASE_TRACE
+        if (prepared) {
+            frame_mav = item.mav;
+            laser = item.laser;
+            sample_time = item.sampled;
+        } else
+#endif
+        {
+            if (mav_on) fc_frame(&frame_mav,t_frame);
+            m01_frame_history(t_frame, &laser);
+            sample_time = now_sec();
+        }
         if (mav_on) {
             const MavState &s=frame_mav;
-            double now=now_sec();
+            double now=sample_time;
             if ((mav_yaw || mav_tilt) && s.t_att>0 && (s.sync_valid || (now-s.t_att>=0 && now-s.t_att<0.2))) {
                 // Знаки крена/тангажа уже применены при приёме MAVLink.
                 double yaw=unwrap_yaw(s.yaw);
@@ -784,10 +930,13 @@ int main(int argc, char **argv)
         const double fc_height = metric_fc_height(t_frame,frame_mav.t_pos,
             frame_mav.sync_valid && (frame_mav.pos_alignment==1 || frame_mav.pos_alignment==2),
             frame_mav.alt_rel,track_h0);
-        M01History laser;
-        m01_frame_history(t_frame, &laser);
         const int prev_refs = tracker_state()->refs;
-        engine_update(gray,t_frame,imu.valid?&imu:NULL,m01_spot(gray));
+#ifdef VO_PHASE_TRACE
+        if (prepared) phase_update_prepared(item.small, {out_w,out_h}, t_frame, imu.valid?&imu:nullptr, item.spot);
+        else
+#endif
+            engine_update(gray,t_frame,imu.valid?&imu:NULL,m01_spot(gray));
+        const double result_age_ms = (now_sec() - t_frame)*1000;
         t_vo += now_sec() - t1;
         const TrackerState *state = tracker_state();
         // Без TIMESYNC углы относятся ко времени их приёма, которое может быть позже экспозиции.
@@ -815,21 +964,21 @@ int main(int argc, char **argv)
                              s.yaw * 57.29578f, s.t_pos > 0 ? cv::format("%.2f", s.alt_rel).c_str() : "",
                              (now_sec() - s.t_att) * 1000);
             }
-            fprintf(rec_csv, "%d,%.4f,%d,%s,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,%s,%.2f,%.3g,%d,%.1f,%.1f,%s,%s,%.4f,%.4f,%.4f,%.2f,%.3f,%d,%d,%llu,%.9f,%d,%.9f,%.6f,%u,%u,%u,%.9f,%.9f,%d,%d,%.9f,%.9f,%.6f\n",
+            fprintf(rec_csv, "%d,%.4f,%d,%s,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,%s,%.2f,%.3g,%d,%.1f,%.1f,%s,%s,%.4f,%.4f,%.4f,%.2f,%.3f,%d,%d,%llu,%.9f,%d,%.9f,%.6f,%u,%u,%u,%.9f,%.9f,%d,%d,%.9f,%.9f,%.6f,%.3f\n",
                     frame, t_frame, recorded, mn[tr->mode], tr->X, tr->Y, tr->psi * 180 / 3.14159265,
                     tr->points, tr->tracked, tr->m.inliers, tr->cells, tr->refs,
                     (tr->ref_age == 0 || tr->refs != prev_refs) && tr->ref_why ? tr->ref_why : "-", tr->noise, tr->feig, tr->fdw,
-                    (t1 - t0) * 1000, (now_sec() - t1) * 1000, mv,engine_name(),
+                    prep_ms, (now_sec() - t1) * 1000, mv,engine_name(),
                     tr->phase.response,tr->phase.overlap,tr->phase.crop,tr->phase.psr,tr->phase.ms,
                     tr->initialized,tr->no_height,(unsigned long long)llround(t_frame*1e9),
                     frame_mav.sync_valid?t_frame+frame_mav.sync_offset:NAN,frame_mav.sync_valid,
                     frame_mav.sync_offset,frame_mav.sync_rtt,frame_mav.sync_epoch,
                     frame_mav.att_boot_ms,frame_mav.pos_boot_ms,frame_mav.t_att,frame_mav.t_pos,
-                    frame_mav.att_alignment,frame_mav.pos_alignment,frame_mav.att_used_boot_s,frame_mav.pos_used_boot_s,tr->phase_min_response);
+                    frame_mav.att_alignment,frame_mav.pos_alignment,frame_mav.att_used_boot_s,frame_mav.pos_used_boot_s,tr->phase_min_response,result_age_ms);
             // Снимок трекера для отладочного видео (ПК нарисует его поверх сырого видео тем же кодом, что в вебе).
             SnapExtra ex;
             ex.fps = (float)fps;
-            ex.ms_prep = (float)((t1 - t0) * 1000);
+            ex.ms_prep = (float)prep_ms;
             ex.ms_vo = (float)((now_sec() - t1) * 1000);
             ex.tk_x = (float)tk.x; ex.tk_y = (float)tk.y; ex.tk_dist = (float)tk.dist; ex.tk_h = (float)tk.h;
             ex.roll = ex.pitch = ex.alt_rel = NAN;
@@ -858,7 +1007,7 @@ int main(int argc, char **argv)
                    ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, ts->noise, mode_name[ts->mode],
                    ts->X, ts->Y, ts->psi * 180 / 3.14159265, ts->frames_pred, ts->frames_lost,
                    ts->refs, ts->ref_age, ts->ref_why ? ts->ref_why : "-");
-            if (auto_exposure) imx290_ae_report(status_log);
+            if (auto_exposure && !prepared) imx290_ae_report(status_log);
             if (mav_on) {       // контроллер: углы, высота, сколько пакетов (видно, жива ли связь)
                 MavState s;
                 fc_latest(&s);
@@ -895,6 +1044,13 @@ int main(int argc, char **argv)
         pthread_join(capture, nullptr);
         failed |= capture_failed;
     }
+#ifdef VO_PHASE_TRACE
+    if (prep_started) {
+        pthread_join(prep_thread, nullptr);
+        failed |= prepare_failed;
+    }
+    if (prep_input) RK_MPI_MMZ_Free(prep_input);
+#endif
     for (int i = 0; i < capture_capacity; ++i) RK_MPI_MMZ_Free(captures[i].gray);
     if (draw_started) {
         pthread_mutex_lock(&dbg_mtx);

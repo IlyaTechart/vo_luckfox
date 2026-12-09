@@ -95,7 +95,13 @@ void tracker_reset(void)
     dispatch_size=cv::Size();
 }
 
-void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, double, cv::Rect spot, const cv::Mat &scaled)
+/** @brief Сравнить кадр один раз с нужными опорами и обновить путь.
+ * @param gray Полная яркость для программной подготовки или пустая при готовой копии.
+ * @param full Размер изображения, в пикселях которого выражаются все сдвиги.
+ * @param t Время экспозиции. @param imu Углы или nullptr. @param spot Засветка в исходнике.
+ * @param scaled Подготовленная яркость либо пустая матрица. */
+static void update_phase(const cv::Mat &gray, cv::Size full, double t, const ImuSample *imu,
+                         cv::Rect spot, const cv::Mat &scaled)
 {
     st.phase_min_response=NAN;
 #ifdef VO_USE_CCORR
@@ -114,11 +120,11 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
         return;
     }
     double dt=dispatch_time>=0 ? t-dispatch_time : 0;
-    if (dispatch_size!=gray.size() || dt<=0 || dt>DT_MAX) discard_reference();
+    if (dispatch_size!=full || dt<=0 || dt>DT_MAX) discard_reference();
     const ImuSample filtered=tilt_filter.update(valid_imu ? *imu : ImuSample{},t,tp_.tilt_filter_ms);
     imu=filtered.valid ? &filtered : nullptr;
     dispatch_time=t;
-    dispatch_size=gray.size();
+    dispatch_size=full;
     bool imu_changed=phase_state.ready && phase_state.previous_imu!=(int)valid_imu;
     if ((!phase_state.ready || imu_changed) && valid_imu) phase_yaw_offset=st.psi-imu->yaw;
     double yaw=valid_imu ? imu->yaw+phase_yaw_offset : st.psi;
@@ -128,11 +134,11 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                     t-phase_rate_time<=PHASE_HINT_SECONDS && dt>0;
     cv::Point2d hint=hint_valid ? phase_texture_hint(phase_rate*dt,phase_state.yaw) : cv::Point2d();
     // При прогнозе за пределами заметного перекрытия используем обычную пару.
-    if (fabs(hint.x)>.4*gray.cols || fabs(hint.y)>.4*gray.rows) hint=cv::Point2d();
+    if (fabs(hint.x)>.4*full.width || fabs(hint.y)>.4*full.height) hint=cv::Point2d();
     bool had_gap=phase_rate_time>=0 && t-phase_rate_time>dt+1e-6;
     MaskedPhaseResult result;
     double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
-                                  valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled);
+                                  valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled,full);
 #ifdef VO_USE_CCORR
     ccorr_trace_attempt(result, trace_previous_id, dt, false, tp_.phase_overlap, tp_.phase_crop);
 #elif defined(VO_PHASE_TRACE)
@@ -159,7 +165,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                 target+=phase_rate*(t-phase_rate_time);
                 guess=phase_texture_hint(target-cv::Point2d(a.x,a.y),a.state.yaw);
             }
-            double overlap=std::max(0.,1-fabs(guess.x)/gray.cols)*std::max(0.,1-fabs(guess.y)/gray.rows);
+            double overlap=std::max(0.,1-fabs(guess.x)/full.width)*std::max(0.,1-fabs(guess.y)/full.height);
             if (overlap<tp_.phase_overlap) continue;
             double score=overlap*std::max(.05,a.quality)/(1+age*30);
             if (score>best_score) { best=i; best_score=score; best_hint=guess; }
@@ -170,7 +176,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
             trial.previous=a.state.previous.clone();
             MaskedPhaseResult bridge;
             ms+=masked_phase_update(trial,gray,focal,valid_imu,
-                                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled);
+                                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,bridge,0,best_hint,spot,scaled,full);
 #ifdef VO_USE_CCORR
             ccorr_trace_attempt(bridge, a.capture_id, t-a.time, true, tp_.phase_overlap, tp_.phase_crop);
 #elif defined(VO_PHASE_TRACE)
@@ -189,7 +195,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
 #endif
     // Независимая опора проверяет конечную позицию, даже если основной пик принят.
     if (result.accepted && hint_valid) {
-        double pixel = gray.cols / double(tp_.phase_width);
+        double pixel = full.width / double(tp_.phase_width);
         auto camera_step = [](const MaskedPhaseResult &r) {
             double c = cos(r.reference_yaw), s = sin(r.reference_yaw);
             return cv::Point2d(-c*r.delta.x+s*r.delta.y, -s*r.delta.x-c*r.delta.y);
@@ -218,7 +224,7 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
                 MaskedPhaseResult independent;
                 // Без подсказки скорости: не навязываем второй паре спорный перенос.
                 ms += masked_phase_update(trial,gray,focal,valid_imu,
-                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,independent,0,{},spot,scaled);
+                    valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,independent,0,{},spot,scaled,full);
                 cv::Point2d second = cv::Point2d(other->x,other->y) + camera_step(independent);
                 const double distance = independent.accepted ? cv::norm(second-target) : NAN;
                 result.accepted = independent.accepted && distance <= pixel;
@@ -269,6 +275,16 @@ void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, do
         a.quality=st.ok?result.response:.05;
         phase_anchor_write=(phase_anchor_write+1)%PHASE_ANCHORS;
     }
+}
+
+void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, double, cv::Rect spot, const cv::Mat &scaled)
+{
+    update_phase(gray, gray.size(), t, imu, spot, scaled);
+}
+
+void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu, cv::Rect spot)
+{
+    update_phase({}, full, t, imu, spot, copy);
 }
 
 // ---- Снимок для рисования из другого потока ----

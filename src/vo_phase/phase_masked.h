@@ -6,6 +6,7 @@
 #define PHASE_MASKED_H
 
 #include "camera_attitude.h"
+struct ImuSample;
 #include "../vo_ccorr/ccorr.h"
 #include <limits>
 #include <opencv2/core.hpp>
@@ -52,6 +53,15 @@ struct MaskedPhaseState {
 void masked_phase_init(MaskedPhaseState &state, int width, double response,
                        double overlap, double crop, double psr);
 
+/** @brief Передать трекеру готовую малую яркость без владения исходным кадром.
+ * @param copy Копия размера phase_source_size. @param full Размер кадра камеры.
+ * @param t Время экспозиции. @param imu Углы или nullptr. @param spot Засветка в полном кадре. */
+void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu, cv::Rect spot);
+
+/** @brief Размер входной копии до выравнивания или ортопроекции.
+ * @param full Размер исходника. @param width Ширина сетки ФК. @return Размер яркости для одной экспозиции. */
+cv::Size phase_source_size(cv::Size full, int width);
+
 /** @brief Обработать кадр и сравнить его с предыдущим.
  * @param[in,out] state состояние @param gray серый кадр @param focal фокус в пикселях кадра
  * @param imu_valid 1 — углы доступны @param roll крен, рад @param pitch тангаж, рад @param yaw курс, рад
@@ -67,11 +77,12 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 /** @overload
  * @param[in] scaled Готовая малая копия CV_8UC1, только на время вызова.
  * Если размеры или формат не подходят, используется программное уменьшение gray.
+ * @param full Размер исходного кадра, когда передана только подготовленная копия.
  */
 double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double focal,
                            int imu_valid, double roll, double pitch, double yaw,
                            MaskedPhaseResult &result, int debug, cv::Point2d prediction,
-                           cv::Rect spot, const cv::Mat &scaled);
+                           cv::Rect spot, const cv::Mat &scaled, cv::Size full = {});
 
 /** @brief Измерить перенос текстуры на всём изображении в исходном разрешении.
  * @param[in] previous Предыдущий одноканальный кадр CV_8UC1, минимум 2×2.
