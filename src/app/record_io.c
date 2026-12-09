@@ -17,12 +17,11 @@
 #define QUEUE_BYTES (8u * 1024 * 1024) ///< Лимит памяти очереди, включая блок в работе.
 #define OUTPUT_COUNT 10 ///< Видео, индекс, статистика и журналы одного трекера.
 
-typedef struct Block {
-    struct Block *next; ///< Следующий блок по порядку поступления.
-    size_t size;        ///< Число байт в data.
-    int fd;             ///< Действителен до завершения писателя.
-    char data[];        ///< Копия байтов; буфер кодера можно вернуть сразу.
-} Block;
+typedef struct {
+    uint32_t size; ///< Размер данных в байтах. Ноль, пока производитель копирует данные.
+    int fd;        ///< Дескриптор файла, открыт до остановки писателя.
+} BlockHeader;
+_Static_assert(QUEUE_BYTES % sizeof(BlockHeader) == 0, "ring size must fit whole headers");
 
 typedef struct {
     int fd;             ///< Настоящий файл; доступ к диску только у писателя.
@@ -34,7 +33,8 @@ static int count, directory = -1;    ///< Число файлов и дескр�
 static pthread_t writer;             ///< Владелец write и syncfs.
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; ///< Защита очереди и ошибки.
 static pthread_cond_t ready;         ///< Пробуждение на поступление данных или остановку.
-static Block *head, *tail;           ///< FIFO всех файлов, включая видео перед строкой индекса.
+static unsigned char *ring;          ///< Кольцо для всех файлов, выделяется один раз на сеанс.
+static size_t head;                  ///< Начало старейшей записи, включая передаваемую ядру.
 static size_t used, peak;            ///< Занятые байты и максимум за сеанс.
 static int stopping, failure;         ///< Завершение и первая ошибка сеанса под lock.
 
@@ -52,32 +52,53 @@ int record_error(void)
     return err;
 }
 
-/** @brief Скопировать данные в ограниченную очередь stdio. @param cookie Выходной файл.
+/** @brief Найти место под заголовок и данные с округлением до границы следующего заголовка.
+ * @param bytes Длина данных до QUEUE_BYTES. @return Число занятых байтов кольца. */
+static size_t block_span(size_t bytes)
+{
+    const size_t unit = sizeof(BlockHeader);
+    return unit + ((bytes + unit - 1) / unit) * unit;
+}
+
+/** @brief Найти длину непрерывного участка до конца кольца.
+ * @param pos Позиция в кольце. @param bytes Оставшаяся длина. @return Длина первой части. */
+static size_t contiguous(size_t pos, size_t bytes)
+{
+    return bytes < QUEUE_BYTES - pos ? bytes : QUEUE_BYTES - pos;
+}
+
+/** @brief Зарезервировать место, скопировать данные без мьютекса и опубликовать блок.
+ * @param cookie Выходной файл.
  * @param data Данные производителя. @param size Число байт. @return Принято байт или 0 при ошибке. */
 static ssize_t enqueue(void *cookie, const char *data, size_t size)
 {
     if (!size) return 0;
     pthread_mutex_lock(&lock);
-    if (QUEUE_BYTES - used < sizeof(Block) || size > QUEUE_BYTES - used - sizeof(Block))
+    if (size > QUEUE_BYTES || block_span(size) > QUEUE_BYTES - used)
         fail(ENOBUFS);
-    Block *block = NULL;
-    if (!failure && !(block = malloc(sizeof(*block) + size))) fail(ENOMEM);
-    if (!block) {
+    if (failure) {
         int err = failure;
         pthread_mutex_unlock(&lock);
         errno = err;
         return 0;
     }
+    size_t offset = (head + used) % QUEUE_BYTES;
+    BlockHeader *block = (BlockHeader *)(ring + offset);
+    block->size = 0;
     block->fd = ((Output *)cookie)->fd;
-    block->size = size;
-    block->next = NULL;
-    memcpy(block->data, data, size);
-    if (tail) tail->next = block;
-    else head = block;
-    tail = block;
-    used += sizeof(*block) + size;
+    used += block_span(size);
     if (used > peak) peak = used;
-    if (head == block) pthread_cond_signal(&ready);
+    pthread_mutex_unlock(&lock);
+
+    size_t pos = (offset + sizeof(*block)) % QUEUE_BYTES;
+    size_t first = contiguous(pos, size);
+    memcpy(ring + pos, data, first);
+    if (first < size) memcpy(ring, data + first, size - first);
+
+    // Следующий производитель может закончить раньше. Писатель всегда начинает с head.
+    pthread_mutex_lock(&lock);
+    block->size = (uint32_t)size;
+    if (offset == head) pthread_cond_signal(&ready);
     pthread_mutex_unlock(&lock);
     return size;
 }
@@ -90,16 +111,17 @@ static int close_stream(void *cookie)
     return 0;
 }
 
-/** @brief Передать весь блок ядру с учётом частичной записи. @param b Блок очереди.
+/** @brief Передать ядру блок из кольца с учётом перехода через конец и частичных записей.
+ * @param fd Файл назначения. @param pos Начало данных. @param size Размер данных.
  * @return 0 при успехе, иначе код errno. */
-static int write_block(const Block *b)
+static int write_block(int fd, size_t pos, size_t size)
 {
-    size_t pos = 0;
-    while (pos < b->size) {
-        ssize_t n = write(b->fd, b->data + pos, b->size - pos);
+    while (size) {
+        ssize_t n = write(fd, ring + pos, contiguous(pos, size));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return n < 0 ? errno : EIO;
-        pos += n;
+        pos = (pos + (size_t)n) % QUEUE_BYTES;
+        size -= (size_t)n;
     }
     return 0;
 }
@@ -126,17 +148,15 @@ static void *write_loop(void *arg)
     pthread_mutex_lock(&lock);
     for (;;) {
         int rc = 0;
-        while (!head && !stopping && !rc)
+        BlockHeader *block = (BlockHeader *)(ring + head);
+        while (!(used && block->size) && !(stopping && !used) && !rc)
             rc = pthread_cond_timedwait(&ready, &lock, &deadline);
-        if (!head && stopping) break;
-        Block *b = head;
-        if (b) {
-            head = b->next;
-            if (!head) tail = NULL;
-        }
+        if (stopping && !used) break;
+        size_t size = used ? block->size : 0;
+        size_t pos = (head + sizeof(*block)) % QUEUE_BYTES;
         pthread_mutex_unlock(&lock);
         // При ошибке диска индекс не должен обогнать последний записанный видеопакет.
-        if (b && !io_error) io_error = write_block(b);
+        if (size && !io_error) io_error = write_block(block->fd, pos, size);
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec > deadline.tv_sec ||
             (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
@@ -146,9 +166,11 @@ static void *write_loop(void *arg)
         }
         pthread_mutex_lock(&lock);
         if (io_error) fail(io_error);
-        if (b) {
-            used -= sizeof(*b) + b->size;
-            free(b);
+        if (size) {
+            // Только после возврата из write этот участок можно отдать производителям снова.
+            size_t span = block_span(size);
+            head = (head + span) % QUEUE_BYTES;
+            used -= span;
         }
     }
     pthread_mutex_unlock(&lock);
@@ -165,6 +187,13 @@ int record_start(const char *dir)
 {
     directory = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return -1;
+    ring = malloc(QUEUE_BYTES);
+    if (!ring) {
+        close(directory);
+        directory = -1;
+        errno = ENOMEM;
+        return -1;
+    }
     pthread_condattr_t attr;
     int rc = pthread_condattr_init(&attr);
     if (!rc) {
@@ -176,7 +205,14 @@ int record_start(const char *dir)
         rc = pthread_create(&writer, NULL, write_loop, NULL);
         if (rc) pthread_cond_destroy(&ready);
     }
-    if (rc) { close(directory); directory = -1; errno = rc; return -1; }
+    if (rc) {
+        free(ring);
+        ring = NULL;
+        close(directory);
+        directory = -1;
+        errno = rc;
+        return -1;
+    }
     if (atexit(finish_on_exit)) { record_finish(); errno = ENOMEM; return -1; }
     return 0;
 }
@@ -222,6 +258,8 @@ int record_finish(void)
     pthread_cond_signal(&ready);
     pthread_mutex_unlock(&lock);
     pthread_join(writer, NULL);
+    free(ring);
+    ring = NULL;
     if (failure) err = failure;
     int sync_error = sync_volume();
     if (sync_error && !err) err = sync_error;
@@ -233,7 +271,7 @@ int record_finish(void)
     fprintf(stderr, "vo: record queue peak %zu/%u bytes, %s\n", peak, QUEUE_BYTES,
             err ? strerror(err) : "drained");
     count = stopping = failure = 0;
-    peak = 0;
+    head = used = peak = 0;
     if (err) { errno = err; return -1; }
     return 0;
 }

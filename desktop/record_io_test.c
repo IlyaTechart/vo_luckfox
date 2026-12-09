@@ -5,6 +5,7 @@
 #include "../src/app/record_io.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -12,6 +13,39 @@
 
 /** @brief Завершает тест с указанием нарушенного условия. @param expr Условие. */
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #expr, strerror(errno)); return 1; } } while (0)
+
+typedef struct {
+    FILE *out;     ///< Производитель пишет в свой файл через общее кольцо.
+    int reader;    ///< Читающий конец FIFO для побайтовой проверки.
+    unsigned seed; ///< Разные последовательности для обнаружения наложившихся записей.
+    int ok;        ///< Результат после join.
+} PipeTest;
+
+/** @brief Проверить блоки разной длины при одновременной публикации в два файла.
+ * @param arg Оба конца одного FIFO. @return NULL после завершения проверки. */
+static void *check_wrapped_blocks(void *arg)
+{
+    PipeTest *p = arg;
+    unsigned char sent[65521], received[4096];
+    for (unsigned i = 0; i < sizeof(sent); i++)
+        sent[i] = (unsigned char)(i * p->seed + i / 137);
+    for (unsigned i = 0; i < 180; i++) {
+        size_t len = sizeof(sent) - (i * p->seed) % 1021;
+        sent[0] = (unsigned char)i;
+        if (fwrite(sent, 1, len, p->out) != len) return NULL;
+        // Проверяем каждый блок до отправки следующего. Тест не зависит от скорости диска.
+        size_t pos = 0;
+        while (pos < len) {
+            size_t chunk = len - pos < sizeof(received) ? len - pos : sizeof(received);
+            ssize_t n = read(p->reader, received, chunk);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || memcmp(received, sent + pos, (size_t)n)) return NULL;
+            pos += (size_t)n;
+        }
+    }
+    p->ok = 1;
+    return NULL;
+}
 
 /** @brief Проверить порядок блоков, полный сброс, границу памяти и ошибку записи.
  * @return 0 при успехе. */
@@ -39,6 +73,30 @@ int main(void)
     CHECK(fgetc(video) == EOF && fgetc(index) == '\n' && fgetc(index) == EOF);
     fclose(video);
     fclose(index);
+
+    // Вместе производители делают более двух оборотов кольца, включая блоки на стыке.
+    CHECK(record_start(".") == 0);
+    const char *paths[] = {"pipe_a", "pipe_b"};
+    PipeTest pipes[2] = {0};
+    pthread_t threads[2];
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(mkfifo(paths[i], 0600) == 0);
+        pipes[i].reader = open(paths[i], O_RDONLY | O_NONBLOCK);
+        CHECK(pipes[i].reader >= 0);
+        pipes[i].out = record_open(paths[i], "wb");
+        CHECK(pipes[i].out && setvbuf(pipes[i].out, NULL, _IONBF, 0) == 0);
+        CHECK(fcntl(pipes[i].reader, F_SETFL, 0) == 0);
+        pipes[i].seed = i ? 31 : 17;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(pthread_create(&threads[i], NULL, check_wrapped_blocks, &pipes[i]) == 0);
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(pthread_join(threads[i], NULL) == 0 && pipes[i].ok);
+    CHECK(record_finish() == 0);
+    for (unsigned i = 0; i < 2; i++) {
+        close(pipes[i].reader);
+        CHECK(unlink(paths[i]) == 0);
+    }
 
     // Заблокировать только писателя, оставив читатель FIFO открытым. Производитель должен получить ENOBUFS.
     CHECK(mkfifo("slow", 0600) == 0);
