@@ -1260,7 +1260,8 @@ def flight_file(name, fname):
     @brief Файлы скачанного полёта для браузера: видео для проигрывателя (с перемоткой — Range поддерживает Flask)
     и страницы сравнения с GPS из video/flights/NNN_ММДД_ЧЧММ/; имена файлов ограничены списком.
     """
-    if not LOCAL_FLIGHT.fullmatch(name) or fname not in ("video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html"):
+    if not LOCAL_FLIGHT.fullmatch(name) or fname not in (
+            "video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html", "board_replay_compare.html"):
         return "", 404
     return send_from_directory(os.path.join(FLIGHTS_LOCAL, name), fname, conditional=True)
 
@@ -1280,6 +1281,7 @@ def api_flight_local():
                     "debug": os.path.exists(os.path.join(d, "video_debug.mp4")),   # отладочное видео собрано
                     "points": os.path.exists(os.path.join(d, "points.bin")),       # есть из чего собрать
                     "compare": os.path.exists(os.path.join(d, "track_compare.html")),  # сравнение с GPS построено
+                    "board_replay": os.path.isfile(os.path.join(d, "board_replay_compare.html")),
                     "board_gps": has_board_gps(os.path.join(d, "gps_track.csv")),
                     "mav": os.path.exists(os.path.join(d, "mav.csv")),             # без mav.csv не свести время с логом
                     "size_mb": round(sum(os.path.getsize(f) for f in glob.glob(d + "/*")) / 1048576, 1),
