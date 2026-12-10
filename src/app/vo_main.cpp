@@ -105,6 +105,7 @@ static int          mav_roll_sign = 1;  ///< знак крена контрол�
 static int          mav_pitch_sign = 1; ///< знак тангажа контроллера (ключ -mav-pitch-sign, ±1): +1 — нос вверх положителен
 
 static std::string camera_model = "imx462"; ///< Профиль CSI, выбираемый при загрузке платы.
+static bool phase_undistort = false; ///< Коррекция малой яркости в обычной ФК.
 static bool phase_ortho = false; ///< Ортокарта на горизонтальную землю для IMX290.
 static bool klt_undistort = true; ///< Применять калибровку точек, если задан профиль.
 static std::string lens_imx290 = "0", lens_imx462 = "0"; ///< Профили KLT из vo.cfg.
@@ -579,9 +580,13 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
             camera_model = v;
             continue;
         }
-        if (k == "phase-ortho") {
-            if (strcmp(v,"0") && strcmp(v,"1")) return -1;
-            phase_ortho = v[0]=='1';
+        if (k == "phase-ortho" || k == "phase-undistort") {
+            if (strcmp(v,"0") && strcmp(v,"1")) {
+                fprintf(stderr,"vo: -%s expects 0 or 1\n",k.c_str());
+                return -1;
+            }
+            if (k == "phase-ortho") phase_ortho = v[0]=='1';
+            else phase_undistort = v[0]=='1';
             continue;
         }
         if (k == "klt-undistort") {
@@ -681,6 +686,13 @@ int main(int argc, char **argv)
             return 1;
         }
         fprintf(stderr,"vo: phase-ortho on (IMX290, common height per pair)\n");
+    } else if (phase_undistort && !strcmp(engine_name(),"phase")) {
+        if (engine_option("phase-rectify-profile",lens.c_str())!=1) {
+            fprintf(stderr,"vo: invalid phase lens profile for %s\n",camera_model.c_str());
+            return 1;
+        }
+        fprintf(stderr,"vo: phase undistort %s (%s)\n",
+                lens=="0" ? "off: no profile" : "on",camera_model.c_str());
     }
     int lens_status = engine_option("klt-lens", klt_undistort ? lens.c_str() : "0");
     if (lens_status < 0) {

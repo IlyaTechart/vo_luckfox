@@ -67,6 +67,7 @@ add_executable(phase_buffer_probe phase_buffer_probe.cpp ../src/vo_phase/phase_m
 target_compile_definitions(phase_buffer_probe PRIVATE VO_PHASE_ORTHO)
 target_include_directories(phase_buffer_probe PRIVATE ../src/vo ../src/vo_phase ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(phase_buffer_probe ${OpenCV_LIBS})
+add_test(NAME phase_undistort COMMAND phase_buffer_probe --undistort-test)
 add_test(NAME phase_ortho COMMAND phase_buffer_probe --ortho-test)
 add_test(NAME phase_prepared COMMAND phase_buffer_probe --prepared-test)
 add_test(NAME phase_buffer_probe COMMAND phase_buffer_probe --self-test)

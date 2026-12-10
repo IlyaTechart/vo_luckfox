@@ -244,6 +244,20 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                 row[x] = uchar(a + (b-a)*(x-left+1)/(right-left+1));
         }
     }
+    cv::Mat valid;
+#ifdef VO_PHASE_ORTHO
+    if (!ortho && phase_rectify_lens.fx > 0) {
+        const cv::Point2d spacing(full.width/(size.width*focal),full.height/(size.height*focal));
+        if (state.rectify_map.size()!=size || state.rectify_spacing!=spacing) {
+            phase_rectify_map(size,spacing,state.rectify_map,state.rectify_valid);
+            state.rectify_spacing=spacing;
+        }
+        cv::Mat corrected;
+        cv::remap(small,corrected,state.rectify_map,cv::Mat(),cv::INTER_LINEAR);
+        small=corrected;
+        valid=state.rectify_valid;
+    }
+#endif
     cv::Matx33d r=imu_valid ? phase_rotation(roll,pitch,yaw,state.imu_axes) : cv::Matx33d::eye();
     result.ready=state.ready && state.previous_imu==imu_valid;
 #ifdef VO_PHASE_ORTHO
@@ -278,14 +292,21 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
             cv::Matx33d translation(1,0,-prediction.x,0,1,-prediction.y,0,0,1);
             cv::Matx33d W=S*translation*rotation*S.inv();
             cv::warpPerspective(small,aligned,cv::Mat(W),small.size(),cv::INTER_LINEAR,cv::BORDER_CONSTANT);
-            mask.create(small.size(),CV_8U);
-            mask.setTo(cv::Scalar(255));
-            cv::warpPerspective(mask,mask,cv::Mat(W),small.size(),cv::INTER_NEAREST,cv::BORDER_CONSTANT);
+            if (valid.empty()) {
+                mask=cv::Mat(small.size(),CV_8U,cv::Scalar(255));
+                cv::warpPerspective(mask,mask,cv::Mat(W),small.size(),cv::INTER_NEAREST);
+            } else {
+                // Обе экспозиции должны давать настоящую яркость во всей области FFT.
+                cv::warpPerspective(valid,mask,cv::Mat(W),small.size(),cv::INTER_LINEAR);
+                cv::compare(mask,255,mask,cv::CMP_EQ);
+                cv::bitwise_and(mask,valid,mask);
+            }
             cv::erode(mask,mask,cv::Mat());
             result.overlap=cv::countNonZero(mask)/(double)mask.total();
         } else {
             aligned=small;
-            result.overlap=1;
+            mask=valid;
+            result.overlap=mask.empty()?1:cv::countNonZero(mask)/double(mask.total());
         }
         cv::Rect roi=!mask.empty() ? phase_valid_rect(mask) : cv::Rect(0,0,small.cols,small.rows);
         result.roi=roi;

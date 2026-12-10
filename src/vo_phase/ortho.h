@@ -4,6 +4,13 @@
 
 /** @brief Профиль объектива бортовой ФК, устанавливается перед началом захвата. */
 extern KltLens phase_ortho_lens;
+extern KltLens phase_rectify_lens; ///< Профиль обычной ФК, задан до первой экспозиции.
+
+/** @brief Построить неизменную для сеанса карту плоского неискажённого изображения.
+ * @param size Размер рабочей яркости. @param spacing Шаг по X и Y в единицах фокуса.
+ * @param[out] map Координаты в исходной яркости. @param[out] mask Видимые пиксели.
+ */
+void phase_rectify_map(cv::Size size, cv::Point2d spacing, cv::Mat &map, cv::Mat &mask);
 
 /** @brief Формирует пару карт на общей горизонтальной сетке в осях курса опоры.
  * @param a,b Уменьшенные исходные кадры.

@@ -180,8 +180,53 @@ static int ortho_self_test()
     return 0;
 }
 
+/** @brief Проверить карту обычной ФК по calib3d и сдвиг искусственно искажённой текстуры.
+ * @return Ноль при совпадении геометрии и восстановлении движения без IMU.
+ */
+static int undistort_self_test()
+{
+    const cv::Size size(64,36), full(1920,1080);
+    const double scale = 30, focal = 1440;
+    klt_lens_parse("1450,1440,930,610,-.387,.120,-.0019,-.0017,0",phase_rectify_lens);
+    const cv::Matx33d camera(1450/scale,0,930.5/scale-.5,
+                             0,1440/scale,610.5/scale-.5,0,0,1);
+    const cv::Vec<double,5> distortion(-.387,.120,-.0019,-.0017,0);
+    const cv::Matx33d output(focal/scale,0,32,0,focal/scale,18,0,0,1);
+    cv::Mat expected_map, unused;
+    cv::initUndistortRectifyMap(camera,distortion,cv::Mat(),output,size,CV_32FC2,expected_map,unused);
+
+    // Обратное преобразование OpenCV независимо имитирует съёмку плоской текстуры объективом.
+    cv::Mat pixels(size,CV_32FC2), rays;
+    for (int y=0; y<size.height; ++y)
+        for (int x=0; x<size.width; ++x) pixels.at<cv::Vec2f>(y,x) = {float(x),float(y)};
+    cv::undistortPoints(pixels.reshape(2,1),rays,camera,distortion,cv::noArray(),output);
+    cv::Mat raw_map = rays.reshape(2,size.height) + cv::Scalar(64,36);
+    cv::Mat texture(108,192,CV_8U), raw, moved;
+    cv::RNG(177).fill(texture,cv::RNG::UNIFORM,0,255);
+    cv::GaussianBlur(texture,texture,{3,3},.7);
+    cv::remap(texture,raw,raw_map,cv::Mat(),cv::INTER_LINEAR);
+    cv::remap(texture,moved,raw_map-cv::Scalar(3,-2),cv::Mat(),cv::INTER_LINEAR);
+
+    MaskedPhaseState state;
+    MaskedPhaseResult result;
+    masked_phase_init(state,64,.2,.5,.2,0);
+    masked_phase_update(state,{},focal,0,0,0,0,result,0,{},{},raw,full);
+    const double map_error=cv::norm(expected_map,state.rectify_map,cv::NORM_INF,state.rectify_valid);
+    if (map_error>1e-4) return 1;
+    cv::Mat expected;
+    cv::remap(raw,expected,expected_map,cv::Mat(),cv::INTER_LINEAR);
+    if (cv::norm(expected,state.previous,cv::NORM_INF,state.rectify_valid)>1) return 2;
+    masked_phase_update(state,{},focal,0,0,0,0,result,1,{},{},moved,full);
+    if (!result.accepted || result.roi.empty() ||
+        cv::countNonZero(result.mask(result.roi))!=result.roi.area()) return 3;
+    const cv::Point2d measured=result.delta/scale;
+    printf("phase undistort 64x36: map error %.8f px, texture (3,-2) -> (%.3f,%.3f) px\n",
+           map_error,measured.x,measured.y);
+    return cv::norm(measured-cv::Point2d(3,-2))<.35 ? 0 : 4;
+}
+
 /** @brief Сверить вход ФК из очереди с обработкой полного кадра при том же прогнозе и пятне.
- * @return Ноль при совпадении изображений, решений и сдвигов для обеих геометрий.
+ * @return Ноль при совпадении изображений, решений и сдвигов для всех трёх режимов.
  */
 static int prepared_self_test()
 {
@@ -190,7 +235,9 @@ static int prepared_self_test()
     cv::GaussianBlur(texture,texture,{},2);
     const cv::Size full(640,360);
     const cv::Rect spot(423,235,23,17);
-    for (int ortho=0; ortho<=1; ++ortho) {
+    for (int mode=0; mode<3; ++mode) {
+        const bool ortho = mode==2;
+        if (mode) klt_lens_parse("1450,1440,930,610,-.387,.120,-.0019,-.0017,0",phase_rectify_lens);
         if (ortho) klt_lens_parse("1440,1440,959.5,539.5,0,0,0,0,0",phase_ortho_lens);
         MaskedPhaseState direct,queued;
         masked_phase_init(direct,64,.2,.5,.2,0);
@@ -220,6 +267,7 @@ int main(int argc,char **argv)
 {
     cv::setNumThreads(1);
     if(argc==2 && !strcmp(argv[1],"--prepared-test"))return prepared_self_test();
+    if(argc==2 && !strcmp(argv[1],"--undistort-test"))return undistort_self_test();
     if(argc==2 && !strcmp(argv[1],"--ortho-test"))return ortho_self_test();
     if(argc==2 && !strcmp(argv[1],"--self-test"))return self_test();
     if(argc!=3)return 1;

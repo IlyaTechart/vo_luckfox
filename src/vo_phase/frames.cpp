@@ -22,6 +22,8 @@ const char *engine_name() { return "phase"; }
 int engine_option(const std::string &key, const char *value)
 {
 #ifdef VO_PHASE_ORTHO
+    if (key=="phase-rectify-profile")
+        return klt_lens_parse(value,phase_rectify_lens) ? 1 : -1;
     if (key=="phase-ortho-profile")
         return klt_lens_parse(value,phase_ortho_lens) ? 1 : -1;
 #endif

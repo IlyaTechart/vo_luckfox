@@ -33,6 +33,10 @@ struct MaskedPhaseResult {
 /** @brief Состояние между кадрами. */
 struct MaskedPhaseState {
     cv::Mat previous;           ///< Предыдущая уменьшенная копия CV_8U.
+#ifdef VO_PHASE_ORTHO
+    cv::Mat rectify_map, rectify_valid; ///< Карта и маска неизменной оптики, общие с опорами.
+    cv::Point2d rectify_spacing; ///< Угловой шаг рабочей сетки по двум осям.
+#endif
     cv::Matx33d previous_r = cv::Matx33d::eye(); ///< Ориентация предыдущего кадра.
     double trace_roll = 0, trace_pitch = 0; ///< Углы опоры после фильтрации для журнала.
     double yaw = 0;             ///< Курс предыдущего кадра.
