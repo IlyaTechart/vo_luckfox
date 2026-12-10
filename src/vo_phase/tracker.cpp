@@ -120,13 +120,21 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
         return;
     }
     double dt=dispatch_time>=0 ? t-dispatch_time : 0;
-    if (dispatch_size!=full || dt<=0 || dt>DT_MAX) discard_reference();
+    bool keep_yaw_on_gap=false, epoch_changed=false;
+#ifndef VO_USE_CCORR
+    const auto &previous_imu=tilt_filter.previous;
+    epoch_changed=valid_imu && previous_imu.valid && imu->epoch!=previous_imu.epoch;
+    // Снимки до и после паузы принадлежат одному курсу контроллера.
+    // Опору изображения отбросим, но ориентация пути продолжает следовать IMU.
+    keep_yaw_on_gap=dt>DT_MAX && dispatch_size==full && valid_imu && previous_imu.valid && !epoch_changed;
+#endif
+    if (dispatch_size!=full || dt<=0 || dt>DT_MAX || epoch_changed) discard_reference();
     const ImuSample filtered=tilt_filter.update(valid_imu ? *imu : ImuSample{},t,tp_.tilt_filter_ms);
     imu=filtered.valid ? &filtered : nullptr;
     dispatch_time=t;
     dispatch_size=full;
     bool imu_changed=phase_state.ready && phase_state.previous_imu!=(int)valid_imu;
-    if ((!phase_state.ready || imu_changed) && valid_imu) phase_yaw_offset=st.psi-imu->yaw;
+    if ((!phase_state.ready || imu_changed) && valid_imu && !keep_yaw_on_gap) phase_yaw_offset=st.psi-imu->yaw;
     double yaw=valid_imu ? imu->yaw+phase_yaw_offset : st.psi;
     if (imu_changed) phase_history_clear();
     phase_frame++;

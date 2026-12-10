@@ -936,7 +936,7 @@ int main(int argc, char **argv)
             if ((mav_yaw || mav_tilt) && s.t_att>0 && (s.sync_valid || (now-s.t_att>=0 && now-s.t_att<0.2))) {
                 // Знаки крена/тангажа уже применены при приёме MAVLink.
                 double yaw=unwrap_yaw(s.yaw);
-                imu={1,mav_tilt?s.roll:0,mav_tilt?s.pitch:0,mav_yaw?mav_yaw_sign*yaw:0};
+                imu={1,mav_tilt?s.roll:0,mav_tilt?s.pitch:0,mav_yaw?mav_yaw_sign*yaw:0,s.sync_epoch};
             }
         }
         const double fc_height = metric_fc_height(t_frame,frame_mav.t_pos,

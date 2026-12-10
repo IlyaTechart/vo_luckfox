@@ -101,6 +101,30 @@ int main(void)
     check(s->ok && fabs(s->X-x+15)<2,"IMU heading origin kept continuous");
     x=s->X; tracker_update(base,-1,2,&imu);
     check(s->initialized && s->X==x,"time gap does not bridge missing frames");
+    imu.yaw += 7.76*M_PI/180;
+    tracker_update(base,-1,2.24036,&imu);
+    check(s->initialized && s->X==x && fabs(s->psi-7.76*M_PI/180)<1e-6,
+          "camera gap preserves IMU turn without a translation");
+    const double heading=s->psi;
+    ++imu.epoch;
+    imu.yaw=-2.3;
+    tracker_update(base,-1,2.49,&imu);
+    check(s->initialized && s->X==x && fabs(s->psi-heading)<1e-6,
+          "controller restart reanchors heading across camera gap");
+    ++imu.epoch;
+    imu.yaw=179*M_PI/180;
+    tracker_update(base,-1,2.53,&imu);
+    check(s->initialized && fabs(s->psi-heading)<1e-6,
+          "new controller epoch reanchors even at normal frame rate");
+    // На вход ФК поступает непрерывный yaw: -179 градусов после +179 соответствуют +181.
+    imu.yaw=181*M_PI/180;
+    tracker_update(base,-1,2.79,&imu);
+    check(fabs(s->psi-heading-2*M_PI/180)<1e-6,"short turn across the yaw wrap after a gap");
+    tracker_update(base,-1,2.83,nullptr);
+    const double without_imu=s->psi;
+    imu.yaw=0;
+    tracker_update(base,-1,3.15,&imu);
+    check(s->initialized && fabs(s->psi-without_imu)<1e-6,"gap after lost IMU reanchors heading");
     tracker_reset();
     imu={1,0,0,0}; tracker_update(base,-1,0,&imu);
     cv::Mat rotated;
