@@ -5,7 +5,9 @@
 """
 import argparse
 import csv
+import html
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -109,7 +111,14 @@ def main():
     for name in ('report', 'flight', 'out'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
-    source = json.JSONDecoder().raw_decode(args.report.read_text().split('const D = ', 1)[1])[0]
+    report = args.report.read_text(encoding='utf-8')
+    title_match = re.search(r'<title>(.*?) · Сравнение GPS и VO</title>', report, re.DOTALL)
+    if not title_match:
+        raise ValueError('Не найден заголовок исходного отчёта GPS и VO')
+    title = html.unescape(title_match[1])
+    if title.split(' · ', 1)[0] != args.flight.name:
+        raise ValueError('Исходный отчёт и каталог телеметрии принадлежат разным полётам')
+    source = json.JSONDecoder().raw_decode(report.split('const D = ', 1)[1])[0]
     att_t, att = read_attitude(args.flight)
     args.out.mkdir(parents=True, exist_ok=True)
     names = ['index.html', 'part2.html', 'part3.html']
@@ -124,7 +133,7 @@ def main():
         note = (f'Оба трека начинаются в (0, 0). Направление движения измерено от {stamp(start)} '
                 f'до {stamp(alignment["until"])} по видео (минимум 1 с и 5 м смещения у обоих). '
                 f'Весь VO повёрнут на {abs(alignment["angle"]):.2f}° {direction}. Масштаб равен 1.')
-        write_report(args.out/names[idx], args.flight.name + ' · ФК + EKF Bitcraze с IMU', note, data,
+        write_report(args.out/names[idx], title, note, data,
                      '<nav aria-label="Участки">' + '　'.join(links) + '</nav>')
         print(stamp(start), stamp(end), alignment, *(round(x, 2) for x in
               [data['gdist'][-1], data['vdist'][-1], data['rmse'], data['err1'][-1]]))
