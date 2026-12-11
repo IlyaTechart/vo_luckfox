@@ -36,6 +36,7 @@
 #define ID_HEARTBEAT    0
 #define ID_SYSTEM_TIME  2
 #define ID_GPS_RAW_INT  24
+#define ID_SCALED_IMU   26 ///< Основной IMU автопилота.
 #define ID_ATTITUDE     30
 #define ID_GLOBAL_POS   33
 #define ID_VFR_HUD      74
@@ -44,6 +45,9 @@
 #define CMD_SET_MESSAGE_INTERVAL 511    ///< MAV_CMD_SET_MESSAGE_INTERVAL: param1 — тип, param2 — период, мкс
 
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
+static FILE *imu_f; ///< Отдельный журнал акселерометра и гироскопа.
+static double imu_request; ///< Последний запрос SCALED_IMU.
+static bool want_imu; ///< Текущему трекеру нужен инерциальный поток.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -79,6 +83,7 @@ static int crc_extra(unsigned id)
     case ID_HEARTBEAT:    return 50;
     case ID_SYSTEM_TIME:  return 137;
     case ID_GPS_RAW_INT:  return 24;
+    case ID_SCALED_IMU:   return 170;
     case ID_ATTITUDE:     return 39;
     case ID_GLOBAL_POS:   return 104;
     case ID_VFR_HUD:      return 20;
@@ -132,6 +137,7 @@ static void flush_logs(bool final)
     bool sync_files = final || !getenv("VO_RECORD_GROUP_SYNC");
     if (log_f) { fflush(log_f); if (sync_files) fsync(fileno(log_f)); }
     if (gps_f) { fflush(gps_f); if (sync_files) fsync(fileno(gps_f)); }
+    if (imu_f) { fflush(imu_f); if (sync_files) fsync(fileno(imu_f)); }
     log_dirty=false;
 }
 
@@ -157,12 +163,26 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if (!ms.sysid && type != 6 && autopilot != 8) { ms.sysid = sysid; ms.compid = compid; }
         break;
     }
+    case ID_SCALED_IMU:
+        if (!want_imu) return;
+        ms.imu_ms = get<uint32_t>(p,0);
+        ms.t_imu = t;
+        for (int i=0; i<3; ++i) {
+            ms.acc[i] = get<int16_t>(p,4+2*i)*0.00980665f;
+            ms.gyro[i] = get<int16_t>(p,10+2*i)*0.001f;
+        }
+        if (imu_f) {
+            fprintf(imu_f,"%.9f,%u,%u,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g\n",t,ms.imu_ms,
+                    clock_sync.epoch,ms.acc[0],ms.acc[1],ms.acc[2],ms.gyro[0],ms.gyro[1],ms.gyro[2]);
+            log_dirty=true;
+        }
+        break;
     case ID_ATTITUDE:
         if (ms.t_att && get<uint32_t>(p,0) + 1000ULL < ms.att_boot_ms) {
             unsigned epoch=clock_sync.epoch+1;
             clock_sync=TimeSync{}; clock_sync.epoch=epoch;
 
-            ms.t_pos=ms.t_hud=ms.t_gps=0; // данные до перезагрузки не относятся к новому полёту
+            ms.t_imu=ms.t_pos=ms.t_hud=ms.t_gps=0; // данные до перезагрузки не относятся к новому полёту
         }
         ms.att_boot_ms = get<uint32_t>(p,0);
         ms.t_att = t;
@@ -223,7 +243,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if ((p[16] && p[16]!=MY_SYSID) || (p[17] && p[17]!=MY_COMPID)) break;
         unsigned before=clock_sync.epoch;
         int accepted=time_sync_reply(clock_sync,ts1,tc1,t);
-        if (before!=clock_sync.epoch) ms.t_att=ms.t_pos=ms.t_hud=ms.t_gps=0;
+        if (before!=clock_sync.epoch) ms.t_att=ms.t_imu=ms.t_pos=ms.t_hud=ms.t_gps=0;
         log_line(t, accepted?"SYNC":"SYNC_REJECT", ",,,,,,,,,,,,,,,", 0, "", tc1, ts1);
         }
         break;
@@ -338,6 +358,11 @@ int mav_poll(int timeout_ms)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
+        if (want_imu && s.sysid && t-imu_request>REQ_EVERY &&
+            (!imu_request || t-s.t_imu>.2)) {
+            request_interval(s.sysid,ID_SCALED_IMU,40000);
+            imu_request=t;
+        }
         if (s.sysid && t-t_timesync>=1.) { request_timesync(s); t_timesync=t; }
         if (s.sysid && t - t_req > REQ_EVERY && (s.t_att == 0 || t - s.t_att > ATT_STALE || s.n_att < 3)) {
             request_interval(s.sysid, ID_ATTITUDE, 20000);
@@ -372,6 +397,8 @@ static speed_t baud_const(int baud)
 
 int mav_open(const char *dev, int baud,unsigned epoch)
 {
+    want_imu=getenv("VO_PHASE_INERTIAL")!=nullptr;
+    imu_request=0;
     memset(&ms, 0, sizeof(ms));
     clock_sync=TimeSync{}; clock_sync.epoch=epoch; buf_n=0; t_req=t_timesync=log_sync=0;
     fd = strcmp(dev, "-") ? open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK) : 0;
@@ -418,6 +445,13 @@ void mav_set_log(FILE *f)
 void mav_on_sample(void (*callback)(const FcTelemetry &,double))
 {
     on_sample=callback;
+}
+
+void mav_set_imu_log(FILE *f)
+{
+    imu_f=f;
+    if (f && ftell(f)==0)
+        fputs("receive_s,boot_ms,epoch,ax_m_s2,ay_m_s2,az_m_s2,gx_rad_s,gy_rad_s,gz_rad_s\n",f);
 }
 
 void mav_set_gps_log(FILE *f)
@@ -483,6 +517,6 @@ void mav_close(void)
     flush_logs(true);
     if (fd > 0) close(fd);
     fd = -1;
-    gps_f = log_f = NULL;
+    imu_f = gps_f = log_f = NULL;
     on_sample=NULL;
 }

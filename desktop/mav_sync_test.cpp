@@ -51,6 +51,7 @@ int main()
     check(mkdtemp(directory)!=nullptr,"record directory");
     std::string uart=std::string(directory)+"/uart";
     check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
+    setenv("VO_PHASE_INERTIAL","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
@@ -60,6 +61,10 @@ int main()
             uint8_t hb[9]={}; hb[4]=1; hb[5]=3; send_packet(fd,0,50,hb,9);
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
+            uint8_t imu[22]={};
+            int16_t az=-1000, gx=500;
+            memcpy(imu,&boot,4); memcpy(imu+8,&az,2); memcpy(imu+10,&gx,2);
+            send_packet(fd,26,170,imu,sizeof(imu));
             uint8_t pos[28]={}; memcpy(pos,&boot,4); send_packet(fd,33,104,pos,28);
             uint8_t gps[30]={};
             uint64_t gps_time=1700000000000000ULL;
@@ -87,6 +92,10 @@ int main()
     check(state.sync_valid,"real UART sync");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
     check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll+.25)<1e-6,"source stamps");
+    FcImuSample samples[16];
+    int count=fc_imu_window(state.sync_epoch,state.imu_ms-75,state.imu_ms,samples,16);
+    check(count>=2 && fabs(samples[0].acc[2]+9.80665)<.0001 && samples[count-1].gyro[0]==.5f,"IMU units and history");
+    check(!fc_imu_window(state.sync_epoch,state.imu_ms,state.imu_ms+200,samples,16),"stale IMU");
     MavState matched={}; double capture=now()-.05;
     fc_frame(&matched,capture);
     check(matched.sync_valid && matched.att_alignment==2,"capture interpolation");
@@ -141,7 +150,8 @@ int main()
     }
     check(fixes>0,"GPS track");
     fclose(log);
+    unlink((std::string(directory)+"/imu.csv").c_str());
     unlink(gps_path.c_str()); unlink(log_path.c_str()); unlink(uart.c_str()); rmdir(directory);
-    puts("PASS: UART -> flight_controller -> FC01 -> frame; GPS, restart, exclusivity, log append");
+    puts("PASS: UART -> flight_controller -> FC02 -> frame; GPS, restart, exclusivity, log append");
     return 0;
 }

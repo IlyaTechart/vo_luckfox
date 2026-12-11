@@ -94,3 +94,6 @@ void mav_close(void);
  * @param who  кто пишет: "vo" или "mav_test"
  */
 void mav_write_live(const char *path, const char *who);
+
+/** @brief Подключить журнал инерциальных измерений. @param f CSV или NULL. */
+void mav_set_imu_log(FILE *f);
