@@ -35,6 +35,8 @@ details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}det
 <section><div class="bar"><h2>График по времени</h2><label id="timeControl" hidden>Время/дел <select id="timeScale"><option value="0">Весь полёт</option><option value="0.1">0,1 с/дел</option><option value="0.5">0,5 с/дел</option><option value="1">1 с/дел</option><option value="2">2 с/дел</option><option value="5">5 с/дел</option><option value="10">10 с/дел</option><option value="20">20 с/дел</option><option value="60">60 с/дел</option><option value="custom" disabled>Вручную</option></select></label><label id="tiltControl" hidden>Крен и тангаж <select id="tiltScale"><option value="5">±5°</option><option value="15">±15°</option><option value="30" selected>±30°</option><option value="0">Все значения</option></select></label><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
 <div class="chart" id="chart"></div><p class="sub">Щелчок по линии выбирает момент на карте.</p></section>
 <section id="changes" hidden><h2>Расхождение и изменения углов</h2><div class="chart" id="deltaChart"></div><p class="sub">Δ — изменение угла с предыдущей метки VO, в градусах за шаг. На первой метке приращение не определено.</p></section>
+<section id="tiltError" hidden><h2>Ошибка перемещения за шаг GPS в зависимости от крена и тангажа</h2>
+<div class="chart" id="tiltErrorChart"></div><p class="sub">Углы взяты на конец шага GPS со сглаженного графика контроллера. Щелчок по точке выбирает этот момент на карте.</p></section>
 <details><summary>Совмещение и масштаб</summary><p id="fullSummary">__SUMMARY__</p><p id="method">Карточки показывают весь общий интервал. На карте GPS и VO совмещены по началу и ориентации, масштаб VO сохранён. Кружок и ромб отмечают положения в выбранный момент. GPS между измерениями интерполируется.</p>
 <label><input type="checkbox" id="scaled"> <span id="alternate">Показать на карте VO с подобранным масштабом (серая линия)</span></label></details>
 </main><script>
@@ -317,11 +319,40 @@ function renderAttitude(changes){
       y0:0,y1:1,line:{color:'#516674',width:2,dash:'dot'}}]
   },config);
 }
+/** @brief Построить две серии ошибок по углам на конце каждого интервала GPS.
+ * @return Обещание построения диаграммы.
+ */
+async function renderTiltError(){
+  const steps=D.gpsSteps, plot=el('tiltErrorChart');
+  const ends=steps.video.slice(1);
+  const details=ends.map((end,i)=>[stamp(end),steps.dt[i]]);
+  // Используем те же сглаженные отсчёты, которые пользователь видит над графиком ошибки.
+  const traces=chart.data.slice(0,2).map((angle,series)=>{
+    const x=ends.map(end=>{
+      const j=lower(clocks,end);
+      if(clocks[j]===end)return angle.y[j];
+      if(!j || j===clocks.length || angle.y[j-1]==null || angle.y[j]==null)return null;
+      const dt=clocks[j]-clocks[j-1];
+      if(dt>0.25)return null;
+      const delta=(angle.y[j]-angle.y[j-1]+540)%360-180;
+      return (angle.y[j-1]+delta*(end-clocks[j-1])/dt+540)%360-180;
+    });
+    return {type:'scatter',mode:'markers',name:angle.name,x,y:steps.error,customdata:details,
+      marker:{color:angle.line.color,symbol:series?'diamond':'circle',size:5,opacity:0.55},
+      hovertemplate:'Видео %{customdata[0]} · шаг %{customdata[1]:.3f} с<br>%{fullData.name} %{x:.2f}°<br>Ошибка %{y:.3f} м<extra></extra>'};
+  });
+  el('tiltError').hidden=false;
+  await Plotly.react(plot,traces,{...base,dragmode:'zoom',showlegend:true,
+    legend:{orientation:'h'},xaxis:{...axis,title:'Угол, °'},
+    yaxis:{...axis,title:'Ошибка за шаг, м',rangemode:'tozero'}},config);
+  plot.on('plotly_click',ev=>selectMoment(lower(clocks,ends[ev.points[0].pointNumber])));
+}
 async function init(){
   updateText();
   if(D.attitude){
     const second=el('deltaChart');
     await Promise.all([renderMap(),renderAttitude(false),D.delta?renderAttitude(true):renderChart(second)]);
+    if(D.gpsSteps)await renderTiltError();
     if(!D.delta){
       el('timeScale').onchange=()=>Plotly.relayout(chart,{'xaxis.range':scopeRange()});
     }
