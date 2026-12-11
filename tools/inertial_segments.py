@@ -133,6 +133,26 @@ def full_attitude(flight, times):
     return list(zip(*attitude))
 
 
+def gps_step_error(source):
+    """@brief Сравнить горизонтальные перемещения за каждую полную пару отсчётов GPS.
+    @param source Исходный отчёт с координатами восток/север в метрах и временем.
+    @return Время видео на границах шагов, длительности, длины перемещений и нормы ошибок.
+    """
+    t = np.asarray(source['t'])
+    gt = np.asarray(source['gt'])
+    keep = (gt >= t[0]) & (gt <= t[-1])
+    gt = gt[keep]
+    if len(gt) < 2 or np.any(np.diff(gt) <= 0) or np.any(np.diff(t) <= 0):
+        raise ValueError('Для сравнения шагов нужны упорядоченные метки GPS и VO')
+
+    # Оба вектора берём на одних границах, в системе координат исходной карты.
+    gps = np.asarray(source['gx'])[keep] + 1j * np.asarray(source['gy'])[keep]
+    vo = np.interp(gt, t, np.asarray(source['rx']) + 1j * np.asarray(source['ry']))
+    dg, dv = np.diff(gps), np.diff(vo)
+    return dict(video=np.interp(gt, t, source['video']).tolist(), dt=np.diff(gt).tolist(),
+                gps=abs(dg).tolist(), vo=abs(dv).tolist(), error=abs(dv - dg).tolist())
+
+
 def main():
     """@brief Сохранить автономный отчёт для выбранных интервалов."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -153,6 +173,7 @@ def main():
     source = json.JSONDecoder().raw_decode(report.split('const D = ', 1)[1])[0]
     args.out.mkdir(parents=True, exist_ok=True)
     if args.whole:
+        source['gpsSteps'] = gps_step_error(source)
         source['attitude'] = full_attitude(args.flight, source['t'])
         write_report(args.out/'index.html', title,
                      'Весь общий интервал исходных треков GPS и VO. Углы корпуса взяты из MAVLink ATTITUDE по времени измерения.',

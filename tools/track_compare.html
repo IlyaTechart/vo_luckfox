@@ -88,6 +88,10 @@ if(D.attitude){
     el('changes').querySelector('h2').textContent='Расхождение GPS и VO';
     el('deltaChart').nextElementSibling.textContent='Расстояние между положениями GPS и VO в выбранный момент видео, м.';
     el('timeControl').hidden=false;
+    if(D.gpsSteps){
+      el('changes').querySelector('h2').textContent='Ошибка перемещения за шаг GPS';
+      el('deltaChart').nextElementSibling.textContent='Каждая точка стоит в конце интервала между соседними отсчётами GPS. Ошибка учитывает длину и направление перемещения.';
+    }
     el('tiltControl').hidden=false;
     el('tiltScale').onchange=()=>{
       const limit=Number(el('tiltScale').value);
@@ -202,6 +206,15 @@ function renderChart(target=chart){
     layout.xaxis=attitudeTimeAxis();
     layout.yaxis.title='Расхождение, м';
     layout.yaxis.fixedrange=true;
+    if(D.gpsSteps){
+      const steps=D.gpsSteps;
+      const times=steps.video.slice(1);
+      const trace=line(times,steps.error,purple,'Ошибка за шаг');
+      trace.customdata=times.map((end,i)=>[stamp(steps.video[i]),stamp(end),steps.dt[i],steps.gps[i],steps.vo[i]]);
+      trace.hovertemplate='%{customdata[0]}–%{customdata[1]} · %{customdata[2]:.3f} с<br>Перемещение GPS %{customdata[3]:.2f} м · VO %{customdata[4]:.2f} м<br>Ошибка вектора %{y:.2f} м<extra></extra>';
+      layout.yaxis.title='Ошибка за шаг, м';
+      return Plotly.react(target,[trace],layout,config);
+    }
   }
   return Plotly.react(target,traces,layout,config);
 }
@@ -312,7 +325,7 @@ async function init(){
     if(!D.delta){
       el('timeScale').onchange=()=>Plotly.relayout(chart,{'xaxis.range':scopeRange()});
     }
-    second.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
+    second.on('plotly_click',ev=>selectMoment(D.gpsSteps?lower(clocks,ev.points[0].x):ev.points[0].pointNumber));
     // Оба графика показывают одно окно времени и при увеличении отдельного участка мышью.
     for(const [plot,peer] of [[chart,second],[second,chart]]){
       plot.on('plotly_relayout',event=>{
