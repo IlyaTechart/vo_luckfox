@@ -196,8 +196,10 @@ function renderChart(target=chart){
   if(target!==chart){
     // Совмещаем временную сетку графика ошибки с графиком углов над ним.
     layout.margin={l:68,r:68,t:22,b:48};
+    layout.dragmode='zoom';
     layout.xaxis=attitudeTimeAxis();
     layout.yaxis.title='Расхождение, м';
+    layout.yaxis.fixedrange=true;
   }
   return Plotly.react(target,traces,layout,config);
 }
@@ -268,8 +270,9 @@ function renderAttitude(changes){
     yaxis:{...axis,title:D.deltaError?'Δрасхождения, м/шаг':'Расхождение, м',rangemode:'tozero'},
     yaxis2:{overlaying:'y',side:'right',title:changes?'Изменение, °':'Угол, °',showgrid:false},
     ...(!D.delta && {
-      yaxis:{...axis,title:'Крен / тангаж, °',range:[-30,30]},
-      yaxis2:{overlaying:'y',side:'right',title:'Курс, °',
+      dragmode:'zoom',
+      yaxis:{...axis,title:'Крен / тангаж, °',range:[-30,30],fixedrange:true},
+      yaxis2:{overlaying:'y',side:'right',title:'Курс, °',fixedrange:true,
         range:[0,360],dtick:90,color:colors[2],showgrid:false,automargin:true}
     }),
     shapes:[{type:'line',xref:'x',yref:'paper',x0:clocks[selected],x1:clocks[selected],
