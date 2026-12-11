@@ -34,6 +34,7 @@ details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}det
 </section>
 <section><div class="bar"><h2>График по времени</h2><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
 <div class="chart" id="chart"></div><p class="sub">Щелчок по линии выбирает момент на карте.</p></section>
+<section id="changes" hidden><h2>Расхождение и изменения углов</h2><div class="chart" id="deltaChart"></div><p class="sub">Δ — изменение угла с предыдущей метки VO, в градусах за шаг. На первой метке приращение не определено.</p></section>
 <details><summary>Совмещение и масштаб</summary><p id="fullSummary">__SUMMARY__</p><p id="method">Карточки показывают весь общий интервал. На карте GPS и VO совмещены по началу и ориентации, масштаб VO сохранён. Кружок и ромб отмечают положения в выбранный момент. GPS между измерениями интерполируется.</p>
 <label><input type="checkbox" id="scaled"> <span id="alternate">Показать на карте VO с подобранным масштабом (серая линия)</span></label></details>
 </main><script>
@@ -41,7 +42,7 @@ const D = __DATA__;
 const el = id => document.getElementById(id);
 __SEGMENT_JS__
 const query=new URLSearchParams(location.hash.slice(1));
-const part=query.has('start') ? selectSegment(D,Number(query.get('start')),query.get('height')==='fit') : null;
+const part=!D.attitude && query.has('start') ? selectSegment(D,Number(query.get('start')),query.get('height')==='fit') : null;
 const last = D.t.length-1;
 const clocks = D.video || D.t;
 const clockName = D.video ? 'Видео' : 'Запись';
@@ -64,7 +65,7 @@ const map=el('map'),chart=el('chart'),cursor=el('cursor');
 // Ссылка на момент в секундах плеера, например #video=456&window=30.
 const jump=Number(query.get('video'));
 let selected=D.video && query.has('video') && Number.isFinite(jump) ? Math.min(last,lower(clocks,jump)) : last;
-if(part && !query.has('video'))selected=0;
+if((part || D.attitude) && !query.has('video'))selected=0;
 if(D.focusWindow)el('window').add(new Option('Участок '+D.focusWindow+' секунд',String(D.focusWindow)));
 if(Array.from(el('window').options).some(o=>o.value===query.get('window')))el('window').value=query.get('window');
 cursor.min=0;cursor.max=last;cursor.value=selected;
@@ -75,7 +76,18 @@ function segmentUrl(start, fit) {
   url.hash=start===null ? '' : new URLSearchParams({start:String(start),...(fit?{height:'fit'}:{})});
   return url.href;
 }
-el('segmentControls').hidden=!D.video;
+el('segmentControls').hidden=!D.video || !!D.attitude;
+if(D.attitude){
+  el('coverage').textContent='Видео '+stamp(clocks[0])+' – '+stamp(clocks[last]);
+  el('chart').previousElementSibling.querySelector('h2').textContent='Расхождение и углы контроллера';
+  el('metric').hidden=true;
+  chart.nextElementSibling.textContent='Курс — направление носа по ATT контроллера. Угол показан непрерывно при переходе через север. Щелчок по графику выбирает время.';
+  el('changes').hidden=false;
+  el('scaled').closest('label').hidden=true;
+  el('method').hidden=true;
+  el('fitResult').textContent=el('fullSummary').textContent;
+  el('fullSummary').closest('details').hidden=true;
+}
 el('anchor').onclick=()=>{if(selected<last)location.href=segmentUrl(clocks[selected],part?.applied || false);};
 window.addEventListener('hashchange',()=>location.reload());
 if(part){
@@ -134,7 +146,9 @@ function selectMoment(i){
   selected=Math.min(last,Math.max(0,i));cursor.value=selected;updateText();
   if(+el('window').value)renderMap();
   else {const m=moment();Plotly.restyle(map,{x:[m.x],y:[m.y],hovertemplate:m.hovertemplate},[2]);}
-  Plotly.relayout(chart,{'shapes[0].x0':clocks[selected],'shapes[0].x1':clocks[selected]});
+  const marker={'shapes[0].x0':clocks[selected],'shapes[0].x1':clocks[selected]};
+  Plotly.relayout(chart,marker);
+  if(D.attitude)Plotly.relayout(el('deltaChart'),marker);
 }
 function renderChart(){
   const key=el('metric').value;
@@ -158,8 +172,49 @@ function renderChart(){
   if(key==='alt')layout.yaxis2={overlaying:'y',side:'right',range:[-.3,2.3],tickvals:[0,1,2],ticktext:['LOST','PRED','OK'],showgrid:false,automargin:true};
   return Plotly.react(chart,traces,layout,config);
 }
+/** @brief Показать позиционную ошибку и три угла по одному времени видео.
+ * @param changes Включить приращения между соседними метками VO.
+ * @return Обещание построения графика.
+ */
+function renderAttitude(changes){
+  const series=changes?D.delta:D.attitude;
+  const names=['Крен','Тангаж','Курс корпуса'];
+  const colors=['#00766f','#ac5000','#244c97'];
+  const labels=clocks.map(stamp);
+  const traces=[D.err1,...series].map((y,j)=>({
+    x:clocks,y,customdata:labels,type:'scatter',mode:'lines',
+    name:j?(changes?'Δ ':'')+names[j-1]:'Расхождение GPS и VO',
+    yaxis:j?'y2':'y',line:{color:j?colors[j-1]:purple,width:j?1.5:2.6},
+    hovertemplate:'%{customdata} · %{y:.2f} '+(j?'°':'м')+'<extra>%{fullData.name}</extra>'
+  }));
+  const ticks=[];
+  for(let t=Math.ceil(clocks[0]/10)*10;t<=clocks[last];t+=10)ticks.push(t);
+  return Plotly.react(changes?el('deltaChart'):chart,traces,{
+    ...base,margin:{l:68,r:68,t:45,b:48},hovermode:'x unified',showlegend:true,
+    legend:{orientation:'h',y:1.17},xaxis:{...axis,range:[clocks[0],clocks[last]],
+      title:'Видео, мин:с',tickvals:ticks,ticktext:ticks.map(t=>stamp(t).split(',')[0])},
+    yaxis:{...axis,title:'Расхождение, м',rangemode:'tozero'},
+    yaxis2:{overlaying:'y',side:'right',title:changes?'Изменение, °':'Угол, °',showgrid:false},
+    shapes:[{type:'line',xref:'x',yref:'paper',x0:clocks[selected],x1:clocks[selected],
+      y0:0,y1:1,line:{color:'#516674',width:2,dash:'dot'}}]
+  },config);
+}
 async function init(){
-  updateText();await Promise.all([renderMap(),renderChart()]);
+  updateText();
+  if(D.attitude){
+    await Promise.all([renderMap(),renderAttitude(false),renderAttitude(true)]);
+    const second=el('deltaChart');
+    second.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
+    // Оба графика показывают одно окно времени и при увеличении отдельного участка мышью.
+    for(const [plot,peer] of [[chart,second],[second,chart]]){
+      plot.on('plotly_relayout',event=>{
+        if(!Object.keys(event).some(k=>k.startsWith('xaxis.range') || k==='xaxis.autorange'))return;
+        const range=plot._fullLayout.xaxis.range;
+        if(peer._fullLayout.xaxis.range.some((v,i)=>Math.abs(range[i]-v)>1e-8))
+          Plotly.relayout(peer,{'xaxis.range':range.slice()});
+      });
+    }
+  }else await Promise.all([renderMap(),renderChart()]);
   let request=0;
   cursor.oninput=()=>{cancelAnimationFrame(request);request=requestAnimationFrame(()=>selectMoment(+cursor.value));};
   el('window').onchange=renderMap;el('scaled').onchange=renderMap;el('metric').onchange=renderChart;
