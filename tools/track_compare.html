@@ -82,7 +82,10 @@ if(D.attitude){
   el('chart').previousElementSibling.querySelector('h2').textContent='Расхождение и углы контроллера';
   el('metric').hidden=true;
   chart.nextElementSibling.textContent='Курс — направление носа по ATT контроллера. Угол показан непрерывно при переходе через север. Щелчок по графику выбирает время.';
-  el('changes').hidden=false;
+  el('changes').hidden=!D.delta;
+  if(!D.delta){
+    chart.nextElementSibling.textContent='Слева — расстояние GPS–VO в метрах. Справа — крен и тангаж со знаком и курс корпуса от 0 до 360°. Щелчок по графику выбирает время.';
+  }
   el('scaled').closest('label').hidden=true;
   el('method').hidden=true;
   el('fitResult').textContent=el('fullSummary').textContent;
@@ -160,7 +163,7 @@ function selectMoment(i){
   else {const m=moment();Plotly.restyle(map,{x:[m.x],y:[m.y],hovertemplate:m.hovertemplate},[2]);}
   const marker={'shapes[0].x0':clocks[selected],'shapes[0].x1':clocks[selected]};
   Plotly.relayout(chart,marker);
-  if(D.attitude)Plotly.relayout(el('deltaChart'),marker);
+  if(D.delta)Plotly.relayout(el('deltaChart'),marker);
 }
 function renderChart(){
   const key=el('metric').value;
@@ -200,8 +203,19 @@ function renderAttitude(changes){
     yaxis:j?'y2':'y',line:{color:j?colors[j-1]:purple,width:j?1.5:2.6},
     hovertemplate:'%{customdata} · '+(!j && D.deltaError?'%{y:+.3f} м/шаг':'%{y:.2f} '+(j?'°':'м'))+'<extra>%{fullData.name}</extra>'
   }));
-  const ticks=[];
-  for(let t=Math.ceil(clocks[0]/10)*10;t<=clocks[last];t+=10)ticks.push(t);
+  if(!D.delta){
+    // В точке перехода через север обе реальные метки сохраняются, линия между ними разрывается.
+    const yaw=traces[3], x=[], y=[], hover=[];
+    for(let i=0;i<clocks.length;i++){
+      if(i && yaw.y[i]!=null && yaw.y[i-1]!=null && Math.abs(yaw.y[i]-yaw.y[i-1])>180){
+        x.push((clocks[i-1]+clocks[i])/2);y.push(null);hover.push('');
+      }
+      x.push(clocks[i]);y.push(yaw.y[i]);hover.push(labels[i]);
+    }
+    Object.assign(yaw,{x,y,customdata:hover});
+  }
+  const ticks=[],step=clocks[last]-clocks[0]>300?60:10;
+  for(let t=Math.ceil(clocks[0]/step)*step;t<=clocks[last];t+=step)ticks.push(t);
   return Plotly.react(changes?el('deltaChart'):chart,traces,{
     ...base,margin:{l:68,r:68,t:45,b:48},hovermode:'x unified',showlegend:true,
     legend:{orientation:'h',y:1.17},xaxis:{...axis,range:[clocks[0],clocks[last]],
@@ -214,7 +228,7 @@ function renderAttitude(changes){
 }
 async function init(){
   updateText();
-  if(D.attitude){
+  if(D.delta){
     await Promise.all([renderMap(),renderAttitude(false),renderAttitude(true)]);
     const second=el('deltaChart');
     second.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
@@ -227,14 +241,14 @@ async function init(){
           Plotly.relayout(peer,{'xaxis.range':range.slice()});
       });
     }
-  }else await Promise.all([renderMap(),renderChart()]);
+  }else await Promise.all([renderMap(),D.attitude?renderAttitude(false):renderChart()]);
   let request=0;
   cursor.oninput=()=>{cancelAnimationFrame(request);request=requestAnimationFrame(()=>selectMoment(+cursor.value));};
   el('window').onchange=renderMap;el('scaled').onchange=renderMap;el('metric').onchange=renderChart;
   el('fit').onclick=()=>Plotly.relayout(map,{'xaxis.autorange':true,'yaxis.autorange':true});
   const errors=D.deltaError || D.err1;
   el('worst').onclick=()=>selectMoment(errors.reduce((best,v,i)=>v!==null && v>errors[best]?i:best,D.deltaError?1:0));
-  chart.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
+  chart.on('plotly_click',ev=>selectMoment(lower(clocks,ev.points[0].x)));
   map.on('plotly_click',ev=>{
     const point=ev.points[0], [i,j]=mapBounds();
     if(point.data.meta==='origin'){selectMoment(0);return;}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """@file inertial_segments.py
-@brief Построить три синхронных участка полёта 003 по готовому отчёту и журналу ATT.
-Запуск: tools/webui/.venv/bin/python tools/inertial_segments.py исходный.html каталог_полёта каталог_вывода
+@brief Построить карту GPS–VO и графики углов для трёх участков или всего полёта 003.
+Запуск: tools/webui/.venv/bin/python tools/inertial_segments.py [--whole | --delta-error] исходный.html каталог_полёта каталог_вывода
 """
 import argparse
 import csv
@@ -14,6 +14,7 @@ import numpy as np
 from pymavlink import DFReader
 
 from track_compare import write_report
+from webui.flight_timing import interpolate, measurement_time
 
 SEGMENTS = [(208.0, 262.3), (262.3, 321.5), (321.5, 374.5)]  ##< интервалы времени видео
 
@@ -105,10 +106,39 @@ def segment(source, att_t, att, start, end):
                 alignment=dict(until=float(grid[i]), angle=float(np.degrees(angle))))
 
 
+def full_attitude(flight, times):
+    """@brief Привязать углы MAVLink к общей шкале бортового отчёта.
+    @param flight Каталог записи. @param times Время от начала записи.
+    @return Крен, тангаж и компасный курс в градусах, None при разрыве телеметрии.
+    """
+    with (flight / 'frames.csv').open() as src:
+        origin = float(next(csv.DictReader(src))['t'])
+    samples = []
+    with (flight / 'mav.csv').open() as src:
+        for row in csv.DictReader(src):
+            if row['msg'] == 'ATT':
+                t = measurement_time(row)
+                if t is not None:
+                    angles = [float(row[k]) for k in ('roll_deg', 'pitch_deg', 'yaw_deg')]
+                    samples.append((t, int(row['sync_epoch']), angles))
+    samples.sort()
+    attitude = []
+    for t in times:
+        angles = interpolate(samples, origin + t, .25, angular=True)
+        if angles is None:
+            attitude.append([None] * 3)
+        else:
+            roll, pitch, yaw = angles
+            attitude.append([round(roll, 3), round(pitch, 3), round(yaw, 3) % 360])
+    return list(zip(*attitude))
+
+
 def main():
-    """@brief Сохранить по автономной странице для каждого участка."""
+    """@brief Сохранить автономный отчёт для выбранных интервалов."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--delta-error', action='store_true',
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--whole', action='store_true', help='Весь исходный трек с углами и позиционной ошибкой')
+    modes.add_argument('--delta-error', action='store_true',
                         help='Показать изменение расстояния GPS–VO за шаг на обоих графиках')
     for name in ('report', 'flight', 'out'):
         parser.add_argument(name, type=Path)
@@ -121,8 +151,14 @@ def main():
     if title.split(' · ', 1)[0] != args.flight.name:
         raise ValueError('Исходный отчёт и каталог телеметрии принадлежат разным полётам')
     source = json.JSONDecoder().raw_decode(report.split('const D = ', 1)[1])[0]
-    att_t, att = read_attitude(args.flight)
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.whole:
+        source['attitude'] = full_attitude(args.flight, source['t'])
+        write_report(args.out/'index.html', title,
+                     'Весь общий интервал исходных треков GPS и VO. Углы корпуса взяты из MAVLink ATTITUDE по времени измерения.',
+                     source)
+        return
+    att_t, att = read_attitude(args.flight)
     names = ['index.html', 'part2.html', 'part3.html']
     for idx, (start, end) in enumerate(SEGMENTS):
         data = segment(source, att_t, att, start, end)
