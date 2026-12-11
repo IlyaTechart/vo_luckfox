@@ -1,0 +1,472 @@
+From 96cc7bcb926bd54d8e2ef0fc5f61a7678a7f5d83 Mon Sep 17 00:00:00 2001
+From: IlyaTechart <wasddsaw72@gmail.com>
+Date: Fri, 11 Dec 2026 14:29:13 +0100
+Subject: [PATCH] =?UTF-8?q?=D0=9F=D1=80=D0=BE=D0=B2=D0=B5=D1=80=D0=B8?=
+ =?UTF-8?q?=D1=82=D1=8C=20=D0=BE=D1=80=D1=82=D0=BE-=D0=A4=D0=9A=20Luckfox?=
+ =?UTF-8?q?=20=D1=81=20=D0=BC=D0=BE=D0=B4=D0=B5=D0=BB=D1=8C=D1=8E=20=D0=BF?=
+ =?UTF-8?q?=D0=BE=D1=82=D0=BE=D0=BA=D0=B0=20Bitcraze=20=D0=BD=D0=B0=20?=
+ =?UTF-8?q?=D0=9F=D0=9A?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ examples/luckfox_vo/README.md     |  18 ++++
+ examples/luckfox_vo/build_flow.sh |  15 ++++
+ examples/luckfox_vo/flow.c        |  69 +++++++++++++++
+ examples/luckfox_vo/metadata.py   |  55 ++++++++++++
+ examples/luckfox_vo/replay.cpp    |  90 ++++++++++++++++++++
+ examples/luckfox_vo/report.py     | 135 ++++++++++++++++++++++++++++++
+ examples/luckfox_vo/run.sh        |  19 +++++
+ 7 files changed, 401 insertions(+)
+ create mode 100644 examples/luckfox_vo/README.md
+ create mode 100644 examples/luckfox_vo/build_flow.sh
+ create mode 100644 examples/luckfox_vo/flow.c
+ create mode 100644 examples/luckfox_vo/metadata.py
+ create mode 100644 examples/luckfox_vo/replay.cpp
+ create mode 100644 examples/luckfox_vo/report.py
+ create mode 100644 examples/luckfox_vo/run.sh
+
+diff --git a/examples/luckfox_vo/README.md b/examples/luckfox_vo/README.md
+new file mode 100644
+index 0000000..f7b9df9
+--- /dev/null
++++ b/examples/luckfox_vo/README.md
+@@ -0,0 +1,18 @@
++# Повтор орто-ФК Luckfox с обновлением скорости Crazyflie
++
++Стенд на ПК использует исходники орто-ФК из рабочего дерева vo_luckfox. Для полёта 003 от 10 декабря использована ревизия vo_luckfox 4a25a47 и Crazyflie 7adfec60 с подмодулем vendor/CMSIS. В корне vo_luckfox выполнить
++
++```sh
++src=experiments/crazyflie-firmware/examples/luckfox_vo
++flight=video/flights/2026-12-10_17-16-13__003_0101_1200
++out=experiments/cf_flight_1210
++bash "$src/run.sh" . "$flight" "$out"
++bash "$src/build_flow.sh" "$out"
++tools/webui/.venv/bin/python "$src/report.py" . "$flight" "$out"
++```
++
++Стенду нужны FFmpeg, системный OpenCV 4, компиляторы C/C++, Python 3.10+ и окружение отчётов vo_luckfox. Порядок экспозиций задают video_index.csv и полные строки frames.csv. Высоту штатный метрический трекер восстанавливает по range.csv и резервной высоте контроллера. Ориентацию графика и время берём из track_compare.html. GPS используется в отчёте.
++
++Измерение для mm_flow.c — разность двух последовательных накопленных пиксельных позиций штатной орто-ФК в фиксированных горизонтальных осях. Так учитываются опоры, охватывающие несколько кадров. Для каждого допустимого измерения report.py проверяет обе компоненты по метрическому шагу ФК. Поворот между экспозициями уже учтён при построении виртуального изображения, высоту фильтр получает извне. Единицы виртуального сенсора пересчитаны по фокусу IMX290. Прогноз скорости постоянный, стандартное отклонение ускорения 3 м/с², измерения 3 пикселя исходного кадра. При потере измерения путь остаётся на месте и неопределённость скорости сбрасывается. Инерциальный прогноз штатной прошивки требует отдельной записи ускорений и угловых скоростей.
++
++index.html показывает фильтр, baseline.html — исходную ФК на тех же кадрах. Для статуса комбинированного трека OK означает, что фильтр применил измерение. Остальные интервалы включают ожидание высоты, потерю и смену опоры. Стандартный счётчик длины исходной ФК может добавлять средний шаг при потере без изменения координат.
+diff --git a/examples/luckfox_vo/build_flow.sh b/examples/luckfox_vo/build_flow.sh
+new file mode 100644
+index 0000000..020c571
+--- /dev/null
++++ b/examples/luckfox_vo/build_flow.sh
+@@ -0,0 +1,15 @@
++#!/usr/bin/env bash
++# Собрать штатные функции Bitcraze и CMSIS для ПК. Аргумент — каталог результата.
++set -euo pipefail
++src=$(realpath "$(dirname "$0")")
++out=$(realpath "$1")
++cd "$src/../.."
++mkdir -p "$out/include"
++touch "$out/include/autoconf.h"
++dsp=vendor/CMSIS/CMSIS/DSP
++inc=(-I"$out/include" -Isrc/modules/interface -Isrc/modules/interface/kalman_core -Isrc/modules/interface/controller
++     -Isrc/modules/interface/outlierfilter -Isrc/utils/interface/lighthouse -Isrc/hal/interface -Isrc/utils/interface -Isrc/config
++     -Isrc/drivers/interface -Isrc/platform/interface -I"$dsp/Include" -Ivendor/CMSIS/CMSIS/Core/Include)
++cc -O2 -std=gnu11 -DUNIT_TEST_MODE -ffunction-sections -fdata-sections -Wl,--gc-sections "${inc[@]}" \
++  "$src/flow.c" src/modules/src/kalman_core/{mm_flow,kalman_core}.c \
++  "$dsp"/Source/MatrixFunctions/{arm_mat_mult_f32,arm_mat_trans_f32}.c -lm -o "$out/flow"
+diff --git a/examples/luckfox_vo/flow.c b/examples/luckfox_vo/flow.c
+new file mode 100644
+index 0000000..c2d9886
+--- /dev/null
++++ b/examples/luckfox_vo/flow.c
+@@ -0,0 +1,69 @@
++/** @file flow.c
++ * @brief Обработка горизонтальных приращений орто-ФК моделью mm_flow на ПК.
++ * stdin: номер, время, допустимость, dx, dy, H, фокус и шум в пикселях.
++ */
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include "mm_flow.h"
++
++/** @brief Завершить стенд при ошибке в ядре фильтра.
++ * @param exp Условие. @param file Файл. @param line Строка.
++ */
++void assertFail(char *exp, char *file, int line)
++{
++    fprintf(stderr, "%s:%d: %s\n", file, line, exp);
++    abort();
++}
++
++/** @brief Начать независимую последовательность в неподвижных горизонтальных осях.
++ * @param k Состояние модели Bitcraze.
++ */
++static void reset(kalmanCoreData_t *k)
++{
++    memset(k, 0, sizeof(*k));
++    k->Pm = (arm_matrix_instance_f32){KC_STATE_DIM, KC_STATE_DIM, &k->P[0][0]};
++    k->R[0][0] = k->R[1][1] = k->R[2][2] = 1;
++    k->P[KC_STATE_PX][KC_STATE_PX] = k->P[KC_STATE_PY][KC_STATE_PY] = 25;
++}
++
++/** @brief Рассчитать скорость и интегрировать её на обработанных интервалах.
++ * @return Ноль при успешном завершении.
++ */
++int main(void)
++{
++    kalmanCoreData_t k;
++    reset(&k);
++    Axis3f gyro = {0}; // Ортосетка уже горизонтальна и приведена к общим осям.
++    int frame, valid;
++    double t, dx, dy, height, focal, sigma, prev = -1, x = 0, y = 0, dist = 0;
++    puts("frame,t,x,y,dist,vx,vy,updated");
++    while (scanf("%d%lf%d%lf%lf%lf%lf%lf",&frame,&t,&valid,&dx,&dy,&height,&focal,&sigma) == 8) {
++        if (!isfinite(t) || (prev >= 0 && t <= prev)) return 2;
++        const double dt = t-prev;
++        if (valid && prev >= 0 && dt <= 0.2 && height >= 0.1) {
++            if (!(focal > 0 && sigma > 0 && isfinite(dx+dy+height))) return 3;
++            // Конвертируем виртуальный горизонтальный IMX290 в единицы входа mm_flow.c.
++            const double units = (35.0/0.71674)/(0.10*focal);
++            flowMeasurement_t m = {.dpixelx=dx*units,.dpixely=dy*units,.dt=dt,
++                                    .stdDevX=sigma*units,.stdDevY=sigma*units};
++            // Прогноз постоянной скорости. Разброс ускорения 3 м/с² принят для эксперимента.
++            const float dv = 3.0*dt;
++            k.P[KC_STATE_PX][KC_STATE_PX] += dv*dv;
++            k.P[KC_STATE_PY][KC_STATE_PY] += dv*dv;
++            k.S[KC_STATE_Z] = height;
++            k.P[KC_STATE_Z][KC_STATE_Z] = 0; // Внешняя высота шага уже измерена.
++            kalmanCoreUpdateWithFlow(&k, &m, &gyro);
++            const double sx = dt*k.S[KC_STATE_PX], sy = dt*k.S[KC_STATE_PY];
++            x += sx; y += sy; dist += hypot(sx,sy);
++        } else {
++            valid = 0;
++            reset(&k); // Через новую опору или отсутствие высоты путь не достраиваем.
++        }
++        printf("%d,%.9f,%.9f,%.9f,%.9f,%.6f,%.6f,%d\n",frame,t,x,y,dist,
++               k.S[KC_STATE_PX],k.S[KC_STATE_PY],valid);
++        prev = t;
++    }
++    return feof(stdin) && !ferror(stdin) && fflush(stdout)==0 ? 0 : 4;
++}
+diff --git a/examples/luckfox_vo/metadata.py b/examples/luckfox_vo/metadata.py
+new file mode 100644
+index 0000000..a839a1b
+--- /dev/null
++++ b/examples/luckfox_vo/metadata.py
+@@ -0,0 +1,55 @@
++"""@file metadata.py
++@brief Подготовка расписания RV1106 и дальномера из полётной записи для run.sh.
++"""
++import csv
++import math
++import sys
++from pathlib import Path
++
++
++def rows(path):
++    """@brief Прочитать таблицу, пропустив строки с метаданными."""
++    with path.open() as f:
++        yield from csv.DictReader(line for line in f if not line.startswith('#'))
++
++
++def prepare(flight, out):
++    """@brief Связать экспозиции с бортовыми измерениями по идентификатору и точному времени."""
++    frames = {r['frame']: r for r in rows(flight/'frames.csv') if None not in r.values()}
++    heights = {r['frame']: r['frame_fc_m'] for r in rows(flight/'track.csv')}
++    cfg = dict(line.split('#')[0].split() for line in (flight/'vo.cfg').read_text().splitlines()
++               if line.split('#')[0].strip())
++    offset = float(cfg['-track-h0'])
++    seen = set()
++    with (out/'meta.txt').open('w') as f:
++        for i, index in enumerate(rows(flight/'video_index.csv')):
++            fid = index['frame']
++            t = int(index['capture_ns'])*1e-9
++            if i != int(index['video_index']) or fid in seen:
++                raise ValueError('Нарушен индекс экспозиций')
++            seen.add(fid)
++            r = frames.get(fid)
++            if r is None:
++                print(i, 0, fid, t, 0, 'nan nan nan nan', 0, 0, file=f)
++                continue
++            if r['capture_ns'] != index['capture_ns']:
++                raise ValueError('Расходятся времена экспозиции')
++            angles = [float(r[k] or 'nan') for k in ('roll_deg','pitch_deg','yaw_deg')]
++            sync = r['sync_valid'] == '1'
++            age = float(r['mav_age_ms'] or 'nan') - float(r['ms_vo'])
++            valid = all(map(math.isfinite,angles)) and (sync or 0 <= age < 200)
++            height = heights.get(fid)
++            if height is None:
++                rel = float(r['alt_rel_m'] or 'nan')
++                height = max(.1, rel+offset) if sync and math.isfinite(rel) else math.nan
++            print(i, 1, fid, f'{t:.9f}', int(valid), *angles, height, r['sync_epoch'],
++                  t if sync else r['att_receive_t'], file=f)
++    print('Видео:',len(seen),'Пересечение:',len(seen & frames.keys()),'Только VO:',len(frames.keys()-seen))
++    with (out/'laser.txt').open('w') as f:
++        for r in rows(flight/'range.csv'):
++            if r['result'] in ('ok','no_value') and r['ipc_sent'] == '1':
++                print(f"{int(r['mono_ns'])*1e-9:.9f}",r['mm'],r['session'],r['seq'],file=f)
++
++
++if __name__ == '__main__':
++    prepare(Path(sys.argv[1]), Path(sys.argv[2]))
+diff --git a/examples/luckfox_vo/replay.cpp b/examples/luckfox_vo/replay.cpp
+new file mode 100644
+index 0000000..6365580
+--- /dev/null
++++ b/examples/luckfox_vo/replay.cpp
+@@ -0,0 +1,90 @@
++/** @file replay.cpp
++ * @brief Повтор орто-ФК IMX290 на ПК. Читает полные Y-кадры из stdin и журнал экспозиций из файла. Запуск через run.sh.
++ */
++#include "tracker.h"
++#include "phase_masked.h"
++#include "ortho.h"
++#include "laser_spot.h"
++#include "capture_id.h"
++#include "metric_track.h"
++#include <algorithm>
++#include <cstdio>
++#include <fstream>
++#include <sstream>
++
++/** @brief Сохранить окончательное метрическое решение. @param r Шаг трекера. */
++static void emit(const MetricResult &r)
++{
++    printf("%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s\n",
++           r.frame,r.t,r.x,r.y,r.dist,r.mode,r.h,r.reason);
++}
++
++/** @brief Запустить ФК с собственными опорами на выбранных экспозициях.
++ * @param argc Число аргументов. @param argv Конфигурация полёта, метаданные, дальномер, выход измерений.
++ * @return Ноль при полном совпадении числа кадров и меток.
++ */
++int main(int argc, char **argv)
++{
++    if (argc != 5) return 1;
++    FILE *obs = fopen(argv[4],"w");
++    if (!obs) return 2;
++    fputs("frame,t,texture_dx,texture_dy,reference_yaw,net_x,net_y,initialized,span,focal\n",obs);
++    std::ifstream cfg(argv[1]), laser(argv[3]);
++    FILE *meta = fopen(argv[2],"r");
++    if (!cfg || !meta || !laser) return 2;
++    cv::setNumThreads(1);
++    double hfov = NAN;
++    bool ortho = false;
++    for (std::string line, key, value; std::getline(cfg,line);) {
++        std::istringstream tokens(line.substr(0,line.find('#')));
++        if (!(tokens >> key >> value)) continue;
++        if (tracker_option(key.c_str(),value.c_str()) < 0) return 3;
++        if (key == "-phase-ortho") ortho = value == "1";
++        if (key == "-klt-lens-imx290" && !klt_lens_parse(value.c_str(),phase_ortho_lens)) return 3;
++        if (key == "-cam-hfov-imx290") hfov = std::stod(value);
++    }
++    if (!ortho || phase_ortho_lens.fx <= 0 || !(hfov > 0 && hfov < 180)) return 3;
++    const double focal = 960 / tan(hfov*CV_PI/360);
++    tracker_params()->imu_axes = ImuAxes::BodyFRD;
++    tracker_reset();
++    tracker_set_focal(focal);
++    MetricTrack metric(focal,false,true);
++    M01Reading reading{};
++    M01History history{};
++    auto read_laser = [&]() { return bool(laser >> reading.t >> reading.mm >> reading.session >> reading.seq); };
++    bool has_laser = read_laser();
++    if (!has_laser) return 4;
++    cv::Mat gray(1080,1920,CV_8UC1), small;
++    const auto size = phase_source_size(gray.size(),tracker_params()->phase_width);
++    int ordinal, id, valid, epoch, count = 0, channel = 0;
++    double t, roll, pitch, yaw, height, tilt_t, continuous_yaw = NAN;
++    puts("frame,t,x,y,dist,mode,h,reason");
++    while (fscanf(meta,"%d%d%d%lf%d%lf%lf%lf%lf%d%lf",&ordinal,&channel,&id,&t,&valid,
++                  &roll,&pitch,&yaw,&height,&epoch,&tilt_t) == 11) {
++        if (ordinal != count++) return 5;
++        if (fread(gray.data,1,gray.total(),stdin) != gray.total()) return 6;
++        if (!channel) continue; // Эта экспозиция записана кодером, но борт её не обрабатывал.
++        while (has_laser && reading.t <= t) {
++            if (history.count && history.samples[history.count-1].session != reading.session) history.count = 0;
++            if (history.count == M01_HISTORY_SIZE) {
++                std::move(history.samples+1,history.samples+history.count,history.samples);
++                --history.count;
++            }
++            history.samples[history.count++] = reading;
++            has_laser = read_laser();
++        }
++        const double rad = CV_PI/180;
++        if (valid) continuous_yaw = std::isfinite(continuous_yaw)
++            ? continuous_yaw + std::remainder(yaw-continuous_yaw,360.) : yaw;
++        ImuSample imu{valid,roll*rad,pitch*rad,continuous_yaw*rad};
++        trace_set_capture(id);
++        cv::resize(gray,small,size,0,0,cv::INTER_AREA);
++        phase_update_prepared(small,gray.size(),t,valid ? &imu : nullptr,m01_spot(gray));
++        const auto &s = *tracker_state();
++        fprintf(obs,"%d,%.9f,%.7g,%.7g,%.9g,%.12g,%.12g,%d,%d,%.10g\n",id,t,s.phase.dx,s.phase.dy,s.phase.reference_yaw,s.X,-s.Y,s.initialized,s.ref_age,focal);
++        metric.update({id,s.mode,t,s.X,s.Y,height,(unsigned)epoch,s.mode != TM_LOST && !s.no_height,
++                       !!s.initialized,tilt_t,metric_beam_down(roll*rad,pitch*rad)},history,emit);
++    }
++    metric.finish(emit);
++    return !fclose(obs) && count && feof(meta) && fgetc(stdin)==EOF && !ferror(stdin) && fflush(stdout)==0 ? 0 : 7;
++}
+diff --git a/examples/luckfox_vo/report.py b/examples/luckfox_vo/report.py
+new file mode 100644
+index 0000000..e87fd91
+--- /dev/null
++++ b/examples/luckfox_vo/report.py
+@@ -0,0 +1,135 @@
++"""@file report.py
++@brief Построить отчёты сравнения двух шагов с одними GPS, ориентацией и интервалом бортового отчёта.
++"""
++import subprocess
++import io
++import csv
++import json
++import sys
++from pathlib import Path
++import numpy as np
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(Path(sys.argv[1]).resolve() / 'tools'))
++from track_compare import read_flight, write_report
++
++
++def board_rotation(board, tr, origin):
++    """@brief Восстановить ориентацию по двум представлениям одного бортового трека и сверить каждый отсчёт."""
++    idx = np.searchsorted(tr['t'], origin + board['t'][0] - .00051)
++    sl = slice(idx, idx+len(board['t']))
++    assert np.max(abs(tr['t'][sl]-origin-board['t'])) < .00051
++    z = tr['x'][sl] + 1j*tr['y'][sl]
++    z -= z[0]
++    ref = np.array(board['rx']) + 1j*np.array(board['ry'])
++    rot = np.exp(1j*np.angle(np.vdot(z,ref)))
++    assert max(abs(z*rot-ref)) < .001
++    return rot
++
++
++def build(flight, board, origin, rot, rows, dest, label, link):
++    """@brief Сохранить измеренные точки VO и совместить метки начала и конца с исходным отчётом."""
++    t = np.array([float(r['t'])-origin for r in rows])
++    a,b = board['t'][0],board['t'][-1]
++    assert t[0] <= a < b <= t[-1] and np.all(np.diff(t)>0)
++    times = np.r_[a,t[(t>a)&(t<b)],b]
++    def series(key):
++        """@brief Интерполировать числовую колонку шага на границы интервала."""
++        return np.interp(times,t,[float(r[key]) for r in rows])
++    def rounded(values):
++        """@brief Округлить данные только для представления в HTML."""
++        return np.round(values,6).tolist()
++    z = series('x') + 1j*series('y')
++    z = (z-z[0])*rot
++    # На краях общий GPS задан позицией из исходного отчёта, внутри — его же исходными GPS-точками.
++    gt = np.asarray(board['gt'])
++    keep = (gt>a)&(gt<b)
++    gt = np.r_[a,gt[keep],b]
++    ge = np.r_[board['px'][0],np.asarray(board['gx'])[keep],board['px'][-1]]
++    gn = np.r_[board['py'][0],np.asarray(board['gy'])[keep],board['py'][-1]]
++    gps = np.interp(times,gt,ge) + 1j*np.interp(times,gt,gn)
++    vdist = series('dist')-series('dist')[0]
++    gdist = np.interp(times,board['t'],board['gdist'])
++    knots = np.union1d(times,gt)
++    e = np.interp(knots,times,z)-np.interp(knots,gt,ge+1j*gn)
++    integral = np.sum(np.diff(knots)*(abs(e[:-1])**2+abs(e[1:])**2+(e[:-1].conj()*e[1:]).real)/3)
++    rms = np.sqrt(integral/(b-a))
++    scale = np.vdot(z,gps).real/np.vdot(z,z).real
++    modes = ('OK','PRED','LOST')
++    idx = np.searchsorted(t,times,side='right')-1
++    d = dict(board,t=rounded(times),video=rounded(np.interp(times,board['t'],board['video'])),
++             rx=rounded(z.real),ry=rounded(z.imag),sx=rounded(scale*z.real),sy=rounded(scale*z.imag),
++             px=rounded(gps.real),py=rounded(gps.imag),gdist=rounded(gdist),vdist=rounded(vdist),
++             diff=rounded(vdist-gdist),err1=rounded(abs(z-gps)),err2=rounded(abs(scale*z-gps)),rmse=float(rms),
++             h=[float(rows[i]['h']) if np.isfinite(float(rows[i]['h'])) else None for i in idx],
++             mode=[modes[int(rows[i]['mode'])] for i in idx])
++    title = f'{flight.name} · {label}'
++    note = (f'Поворот осей {np.angle(rot,deg=True):.3f}° взят из бортового отчёта. '
++            'Путь рассчитан по высоте JC02 с резервом по контроллеру. Масштаб графика VO равен единице.')
++    write_report(dest,title,note,d,link)
++    print(f'{label}: GPS {gdist[-1]:.1f}, VO {vdist[-1]:.1f}, RMSE {rms:.1f}, '
++          f'в конце {abs(z[-1]-gps[-1]):.1f} м.')
++
++
++def synthetic(flow):
++    """@brief Проверить знак, скорость, масштаб на двух высотах и разрыв между экспозициями."""
++    for height in (10, 30):
++        lines = []
++        for i in range(102):
++            t = i*.04 + (.2 if i >= 70 else 0)
++            lines.append(f'{i} {t} 1 {2*.04*1400/height} {-1*.04*1400/height} {height} 1400 3')
++        text = subprocess.check_output([flow], input='\n'.join(lines)+'\n', text=True)
++        r = list(csv.DictReader(io.StringIO(text)))
++        assert len(r) == 102 and r[70]['updated'] == '0' and r[70]['x'] == r[69]['x']
++        assert abs(float(r[-1]['vx'])-2) < .01 and abs(float(r[-1]['vy'])+1) < .01
++        assert abs(float(r[-1]['x'])-8) < .08 and abs(float(r[-1]['y'])+4) < .04
++
++
++def filter_track(out):
++    """@brief Передать измеренные пиксельные шаги и высоту программе Bitcraze. GPS здесь не читается."""
++    with (out/'observations.csv').open() as f:
++        obs = list(csv.DictReader(f))
++    with (out/'metric.csv').open() as f:
++        metric = list(csv.DictReader(f))
++    data = []
++    reasons = {'laser_confirmed','laser_rejected','laser_unavailable','end_of_stream'}
++    prev = 0j
++    prev_pos = 0j
++    for r, m in zip(obs,metric,strict=True):
++        assert (r['frame'],r['t']) == (m['frame'],m['t'])
++        net = complex(float(r['net_x']),float(r['net_y']))
++        pix = net-prev
++        height = float(m['h'])
++        valid = m['reason'] in reasons and m['mode']=='0' and height >= .1
++        pos = complex(float(m['x']),float(m['y']))
++        focal = float(r['focal'])
++        if valid and abs(pix*height/focal-(pos-prev_pos)) > .0001:
++            raise ValueError('Расходятся знак или масштаб шага на кадре '+r['frame'])
++        data.append(f"{r['frame']} {r['t']} {int(valid)} {pix.real} {pix.imag} {height} {focal} 3")
++        prev, prev_pos = net, pos
++    with (out/'flow_track.csv').open('w') as f:
++        subprocess.run([out/'flow'], input='\n'.join(data)+'\n',text=True,stdout=f,check=True)
++    with (out/'flow_track.csv').open() as f:
++        filtered = list(csv.DictReader(f))
++    for row,m in zip(filtered,metric,strict=True):
++        assert row['frame']==m['frame']
++        row.update(h=m['h'],mode=0 if row['updated']=='1' else 2)
++    print('Обновлений по потоку:',sum(int(r['updated']) for r in filtered),'из',len(filtered))
++    return metric,filtered
++
++
++def main(root, flight, out):
++    """@brief Проверить фильтр и построить две страницы с общей системой координат исходного отчёта."""
++    synthetic(out/'flow')
++    metric,filtered = filter_track(out)
++    original = json.JSONDecoder().raw_decode((flight/'track_compare.html').read_text().split('const D = ',1)[1])[0]
++    tr,origin,_ = read_flight(flight)
++    rot = board_rotation(original,tr,origin)
++    build(flight,original,origin,rot,filtered,out/'index.html','ПК · орто-ФК + модель потока Crazyflie',
++          '<p><a href="baseline.html">Контрольный прогон той же ФК</a></p>')
++    build(flight,original,origin,rot,metric,out/'baseline.html','ПК · орто-ФК без фильтра',
++          '<p><a href="index.html">Орто-ФК + модель потока Crazyflie</a></p>')
++
++
++if __name__ == '__main__':
++    main(*(Path(p).resolve() for p in sys.argv[1:]))
+diff --git a/examples/luckfox_vo/run.sh b/examples/luckfox_vo/run.sh
+new file mode 100644
+index 0000000..20f8d53
+--- /dev/null
++++ b/examples/luckfox_vo/run.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++# Повтор ФК. Аргументы: корень vo_luckfox, каталог полёта и каталог результатов.
++set -euo pipefail
++src=$(realpath "$(dirname "$0")")
++root=$(realpath "$1")
++flight=$(realpath "$2")
++mkdir -p "$3"
++out=$(realpath "$3")
++cd "$root"
++python3 "$src/metadata.py" "$flight" "$out"
++cc -O2 -c src/hw/m01_scale.c -o "$out/scale.o"
++g++ -O2 -std=c++17 -ffunction-sections -fdata-sections -Wl,--gc-sections \
++  -DVO_PHASE_TRACE -DVO_PHASE_ORTHO -Isrc/vo_phase -Isrc/vo -Isrc/hw -Isrc/debug \
++  "$src/replay.cpp" src/vo_phase/{tracker,phase_masked,ortho,phase_trace}.cpp \
++  src/vo_klt/lens.cpp src/vo/metric_track.cpp "$out/scale.o" \
++  $(pkg-config --cflags --libs opencv4) -pthread -o "$out/replay"
++ffmpeg -v error -threads 4 -i "$flight/video.mp4" -vf extractplanes=y -fps_mode passthrough \
++  -pix_fmt gray -threads 1 -f rawvideo pipe:1 | \
++  "$out/replay" "$flight/vo.cfg" "$out/meta.txt" "$out/laser.txt" "$out/observations.csv" > "$out/metric.csv"
