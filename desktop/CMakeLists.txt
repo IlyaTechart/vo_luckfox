@@ -122,3 +122,9 @@ target_compile_definitions(record_io_test PRIVATE VO_RECORD_IO)
 target_link_libraries(record_io_test PRIVATE pthread)
 add_test(NAME record_io COMMAND record_io_test)
 set_tests_properties(record_io PROPERTIES TIMEOUT 20)
+
+add_executable(phase_inertial_test phase_inertial_test.cpp
+    ${SRC}/vo_phase/inertial_core.c ${SRC}/vo_phase/inertial_track.cpp
+    ${SRC}/flight_controller/fc_history.cpp ../third_party/bitcraze_ekf/kalman_core.c)
+target_link_libraries(phase_inertial_test pthread m)
+add_test(NAME phase_inertial COMMAND phase_inertial_test)

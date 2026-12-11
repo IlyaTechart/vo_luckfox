@@ -7,6 +7,14 @@
 #include <cmath>
 #include <deque>
 
+/** @brief Ориентация для фильтра в локальной системе метрического трека. */
+struct MetricPose {
+    uint32_t ms=0, att_ms=0; ///< Экспозиция и последнее измерение углов по часам ФК, мс.
+    unsigned epoch=0; ///< Эпоха синхронизации.
+    float angles[3]={}; ///< Углы Эйлера вокруг X,Y,Z в радианах, корпус FLU.
+    bool valid=false; ///< Есть синхронная поза.
+};
+
 /** @brief Вход одного кадра. fc_m уже привязана к экспозиции и включает высоту установки. */
 struct MetricFrame {
     int id, mode;
@@ -14,6 +22,7 @@ struct MetricFrame {
     unsigned fc_epoch;
     bool tracked, initialized;
     double tilt_t = NAN, down = NAN; ///< Время углов ФК на плате, с, и вертикальная компонента единичного луча.
+    MetricPose pose{}; ///< Поза на момент экспозиции.
 };
 
 /** @brief Итог решения для одного кадра и накопленный путь после этого решения. */
@@ -26,6 +35,8 @@ struct MetricResult {
     double recent_laser_m = NAN, frame_fc_m = NAN; ///< Доступные высоты на экспозиции.
     const char *src = "missing", *reason = "initial";
     uint64_t laser_session = 0, laser_seq = 0;
+    MetricPose pose{}; ///< Поза именно этого отложенного решения.
+    bool measured=false; ///< Есть измеренный оптический шаг.
 };
 
 /** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */

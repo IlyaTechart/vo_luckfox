@@ -151,6 +151,8 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         }
         if (phase_distance) update_phase_distance(s.frame, measured_distance);
         if (predict_loss) update_prediction(s);
+        total.pose=s.frame.pose;
+        total.measured=std::isfinite(measured_distance);
         if (writer) writer(total);
         pending.pop_front();
     }

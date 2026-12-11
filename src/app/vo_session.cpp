@@ -25,7 +25,7 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
     }
     if (*directory) {
         const char *outputs[] = {"video.h265", "video.h264", "video_index.csv", "frames.csv", "track.csv",
-                                 "points.bin", "range.csv", "mav.csv", "gps_track.csv"};
+                                 "points.bin", "range.csv", "mav.csv", "gps_track.csv", "imu.csv"};
         for (const char *name : outputs) {
             std::string output = std::string(directory) + "/" + name;
             struct stat st;
@@ -36,7 +36,7 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
             }
         }
     }
-    // fd 3 занят FC01 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
+    // fd 3 занят FC02 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
     lock_fd = fcntl(fd, F_DUPFD_CLOEXEC, 4);
     close(fd);
     if (lock_fd < 0) { perror("duplicate session lock"); return false; }
