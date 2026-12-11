@@ -1725,3 +1725,7 @@ tools/webui/.venv/bin/python tools/inertial_segments.py experiments/cf_flight_12
 flight=video/flights/2026-12-10_17-16-13__003_0101_1200
 tools/webui/.venv/bin/python tools/inertial_segments.py "$flight/board_replay_compare.html" "$flight" experiments/cf_flight_1210/rv1106/segments
 ```
+
+### 11.12.2026 — Изменение расхождения GPS и RV1106 за шаг
+
+Три участка аппаратного повтора полёта 003 построены с `--delta-error` в `experiments/cf_flight_1210/rv1106/delta-segments/`. На обоих графиках отображается разность соседних расстояний GPS–VO в метрах за шаг. Первая метка каждого участка имеет пустое приращение. Максимальный рост по участкам в порядке времени составил +6,583 м за 240 мс, +0,518 м за 160 мс и +2,078 м за 160 мс. Значения сверены по координатам карты, проверены общий ползунок и переход к максимальному росту.

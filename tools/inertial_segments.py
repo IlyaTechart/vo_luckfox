@@ -108,6 +108,8 @@ def segment(source, att_t, att, start, end):
 def main():
     """@brief Сохранить по автономной странице для каждого участка."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--delta-error', action='store_true',
+                        help='Показать изменение расстояния GPS–VO за шаг на обоих графиках')
     for name in ('report', 'flight', 'out'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -124,6 +126,8 @@ def main():
     names = ['index.html', 'part2.html', 'part3.html']
     for idx, (start, end) in enumerate(SEGMENTS):
         data = segment(source, att_t, att, start, end)
+        if args.delta_error:
+            data['deltaError'] = [None, *np.diff(data['err1']).round(6).tolist()]
         alignment = data['alignment']
         links = []
         for j, (a,b) in enumerate(SEGMENTS):

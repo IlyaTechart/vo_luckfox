@@ -87,6 +87,12 @@ if(D.attitude){
   el('method').hidden=true;
   el('fitResult').textContent=el('fullSummary').textContent;
   el('fullSummary').closest('details').hidden=true;
+  if(D.deltaError){
+    chart.previousElementSibling.querySelector('h2').textContent='Δрасхождения и углы контроллера';
+    el('changes').querySelector('h2').textContent='Δрасхождения и изменения углов';
+    chart.nextElementSibling.prepend('Δрасхождения — изменение расстояния GPS–VO с предыдущей метки. Плюс означает расхождение, минус — сближение. ');
+    el('worst').textContent='К максимальному росту за шаг';
+  }
 }
 el('anchor').onclick=()=>{if(selected<last)location.href=segmentUrl(clocks[selected],part?.applied || false);};
 window.addEventListener('hashchange',()=>location.reload());
@@ -139,6 +145,12 @@ function updateText(){
   el('anchor').disabled=selected===last;
   el('clock').textContent=clockName+' '+stamp(clocks[selected]);
   el('gap').textContent='Расхождение '+fmt(D.err1[selected])+' м';
+  if(D.deltaError){
+    const delta=D.deltaError[selected];
+    el('gap').textContent+=delta===null?' · Δ —':' · Δ '+delta.toLocaleString('ru-RU',{
+      signDisplay:'exceptZero',minimumFractionDigits:3,maximumFractionDigits:3
+    })+' м за '+Math.round(1000*(clocks[selected]-clocks[selected-1]))+' мс';
+  }
   el('state').textContent='VO '+D.mode[selected];
   cursor.setAttribute('aria-valuetext',stamp(clocks[selected]));
 }
@@ -181,11 +193,12 @@ function renderAttitude(changes){
   const names=['Крен','Тангаж','Курс корпуса'];
   const colors=['#00766f','#ac5000','#244c97'];
   const labels=clocks.map(stamp);
-  const traces=[D.err1,...series].map((y,j)=>({
+  const errorLabel=D.deltaError?'Δрасхождения':'Расхождение GPS и VO';
+  const traces=[D.deltaError || D.err1,...series].map((y,j)=>({
     x:clocks,y,customdata:labels,type:'scatter',mode:'lines',
-    name:j?(changes?'Δ ':'')+names[j-1]:'Расхождение GPS и VO',
+    name:j?(changes?'Δ ':'')+names[j-1]:errorLabel,
     yaxis:j?'y2':'y',line:{color:j?colors[j-1]:purple,width:j?1.5:2.6},
-    hovertemplate:'%{customdata} · %{y:.2f} '+(j?'°':'м')+'<extra>%{fullData.name}</extra>'
+    hovertemplate:'%{customdata} · '+(!j && D.deltaError?'%{y:+.3f} м/шаг':'%{y:.2f} '+(j?'°':'м'))+'<extra>%{fullData.name}</extra>'
   }));
   const ticks=[];
   for(let t=Math.ceil(clocks[0]/10)*10;t<=clocks[last];t+=10)ticks.push(t);
@@ -193,7 +206,7 @@ function renderAttitude(changes){
     ...base,margin:{l:68,r:68,t:45,b:48},hovermode:'x unified',showlegend:true,
     legend:{orientation:'h',y:1.17},xaxis:{...axis,range:[clocks[0],clocks[last]],
       title:'Видео, мин:с',tickvals:ticks,ticktext:ticks.map(t=>stamp(t).split(',')[0])},
-    yaxis:{...axis,title:'Расхождение, м',rangemode:'tozero'},
+    yaxis:{...axis,title:D.deltaError?'Δрасхождения, м/шаг':'Расхождение, м',rangemode:'tozero'},
     yaxis2:{overlaying:'y',side:'right',title:changes?'Изменение, °':'Угол, °',showgrid:false},
     shapes:[{type:'line',xref:'x',yref:'paper',x0:clocks[selected],x1:clocks[selected],
       y0:0,y1:1,line:{color:'#516674',width:2,dash:'dot'}}]
@@ -219,7 +232,8 @@ async function init(){
   cursor.oninput=()=>{cancelAnimationFrame(request);request=requestAnimationFrame(()=>selectMoment(+cursor.value));};
   el('window').onchange=renderMap;el('scaled').onchange=renderMap;el('metric').onchange=renderChart;
   el('fit').onclick=()=>Plotly.relayout(map,{'xaxis.autorange':true,'yaxis.autorange':true});
-  el('worst').onclick=()=>selectMoment(D.err1.reduce((best,v,i)=>v>D.err1[best]?i:best,0));
+  const errors=D.deltaError || D.err1;
+  el('worst').onclick=()=>selectMoment(errors.reduce((best,v,i)=>v!==null && v>errors[best]?i:best,D.deltaError?1:0));
   chart.on('plotly_click',ev=>selectMoment(ev.points[0].pointNumber));
   map.on('plotly_click',ev=>{
     const point=ev.points[0], [i,j]=mapBounds();
