@@ -35,8 +35,9 @@ details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}det
 <section><div class="bar"><h2>График по времени</h2><label id="timeControl" hidden>Время/дел <select id="timeScale"><option value="0">Весь полёт</option><option value="0.1">0,1 с/дел</option><option value="0.5">0,5 с/дел</option><option value="1">1 с/дел</option><option value="2">2 с/дел</option><option value="5">5 с/дел</option><option value="10">10 с/дел</option><option value="20">20 с/дел</option><option value="60">60 с/дел</option><option value="custom" disabled>Вручную</option></select></label><label id="tiltControl" hidden>Крен и тангаж <select id="tiltScale"><option value="5">±5°</option><option value="15">±15°</option><option value="30" selected>±30°</option><option value="0">Все значения</option></select></label><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
 <div class="chart" id="chart"></div><p class="sub">Щелчок по линии выбирает момент на карте.</p></section>
 <section id="changes" hidden><h2>Расхождение и изменения углов</h2><div class="chart" id="deltaChart"></div><p class="sub">Δ — изменение угла с предыдущей метки VO, в градусах за шаг. На первой метке приращение не определено.</p></section>
-<section id="tiltError" hidden><h2>Ошибка перемещения за шаг GPS в зависимости от крена и тангажа</h2>
-<div class="chart" id="tiltErrorChart"></div><p class="sub">Углы взяты на конец шага GPS со сглаженного графика контроллера. Щелчок по точке выбирает этот момент на карте.</p></section>
+<section id="tiltError" hidden><div class="bar"><h2>Ошибка перемещения за шаг GPS в зависимости от крена и тангажа</h2>
+<label><input type="checkbox" id="showSteps"> Показать отдельные шаги</label></div>
+<div class="chart" id="tiltErrorChart"></div><p class="sub">Линии показывают медиану ошибки по интервалам угла шириной 2° с пятью и более шагами GPS. Угол взят на конец шага.</p></section>
 <details><summary>Совмещение и масштаб</summary><p id="fullSummary">__SUMMARY__</p><p id="method">Карточки показывают весь общий интервал. На карте GPS и VO совмещены по началу и ориентации, масштаб VO сохранён. Кружок и ромб отмечают положения в выбранный момент. GPS между измерениями интерполируется.</p>
 <label><input type="checkbox" id="scaled"> <span id="alternate">Показать на карте VO с подобранным масштабом (серая линия)</span></label></details>
 </main><script>
@@ -319,6 +320,34 @@ function renderAttitude(changes){
       y0:0,y1:1,line:{color:'#516674',width:2,dash:'dot'}}]
   },config);
 }
+/** @brief Найти медиану ошибки в интервалах угла шириной два градуса.
+ * @param points Точки одной серии: угол со знаком и ошибка шага GPS.
+ * @return Линия зависимости с числом измерений для подсказки.
+ */
+function tiltErrorCurve(points){
+  const bins=new Map();
+  points.x.forEach((angle,i)=>{
+    if(!Number.isFinite(angle) || !Number.isFinite(points.y[i]))return;
+    const center=2*Math.floor((angle+1)/2);
+    if(!bins.has(center))bins.set(center,[]);
+    bins.get(center).push(points.y[i]);
+  });
+  const x=[],y=[],counts=[];
+  for(const center of [...bins.keys()].sort((a,b)=>a-b)){
+    const errors=bins.get(center);
+    if(errors.length<5)continue;
+    if(x.length && center-x[x.length-1]>2){
+      x.push(null);y.push(null);counts.push(null);
+    }
+    errors.sort((a,b)=>a-b);
+    const mid=Math.floor(errors.length/2);
+    x.push(center);y.push((errors[mid]+errors[Math.floor((errors.length-1)/2)])/2);
+    counts.push(errors.length);
+  }
+  return {type:'scatter',mode:'lines+markers',name:points.name,x,y,customdata:counts,
+    line:{color:points.marker.color,width:3},marker:{size:5,symbol:points.marker.symbol},
+    hovertemplate:'%{fullData.name} %{x}° ±1°<br>Медиана ошибки %{y:.3f} м<br>Шагов GPS: %{customdata}<extra></extra>'};
+}
 /** @brief Построить две серии ошибок по углам на конце каждого интервала GPS.
  * @return Обещание построения диаграммы.
  */
@@ -338,14 +367,19 @@ async function renderTiltError(){
       return (angle.y[j-1]+delta*(end-clocks[j-1])/dt+540)%360-180;
     });
     return {type:'scatter',mode:'markers',name:angle.name,x,y:steps.error,customdata:details,
-      marker:{color:angle.line.color,symbol:series?'diamond':'circle',size:5,opacity:0.55},
+      marker:{color:angle.line.color,symbol:series?'diamond':'circle',size:4,opacity:0.22},
+      visible:false,showlegend:false,
       hovertemplate:'Видео %{customdata[0]} · шаг %{customdata[1]:.3f} с<br>%{fullData.name} %{x:.2f}°<br>Ошибка %{y:.3f} м<extra></extra>'};
   });
   el('tiltError').hidden=false;
-  await Plotly.react(plot,traces,{...base,dragmode:'zoom',showlegend:true,
+  await Plotly.react(plot,[...traces,...traces.map(tiltErrorCurve)],{...base,dragmode:'zoom',showlegend:true,
     legend:{orientation:'h'},xaxis:{...axis,title:'Угол, °'},
     yaxis:{...axis,title:'Ошибка за шаг, м',rangemode:'tozero'}},config);
-  plot.on('plotly_click',ev=>selectMoment(lower(clocks,ends[ev.points[0].pointNumber])));
+  el('showSteps').onchange=ev=>Plotly.restyle(plot,{visible:ev.target.checked},[0,1]);
+  plot.on('plotly_click',ev=>{
+    const point=ev.points[0];
+    if(point.curveNumber<2)selectMoment(lower(clocks,ends[point.pointNumber]));
+  });
 }
 async function init(){
   updateText();
