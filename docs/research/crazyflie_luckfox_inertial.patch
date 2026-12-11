@@ -1,0 +1,355 @@
+From c5ce14153bb732b7c460be4f77237ab51b9582e2 Mon Sep 17 00:00:00 2001
+From: IlyaTechart <wasddsaw72@gmail.com>
+Date: Fri, 11 Dec 2026 14:48:44 +0100
+Subject: [PATCH] =?UTF-8?q?=D0=9F=D0=BE=D0=B2=D1=82=D0=BE=D1=80=D0=B8?=
+ =?UTF-8?q?=D1=82=D1=8C=20=D0=BE=D1=80=D1=82=D0=BE-=D0=A4=D0=9A=20=D1=81?=
+ =?UTF-8?q?=20=D0=B8=D0=BD=D0=B5=D1=80=D1=86=D0=B8=D0=B0=D0=BB=D1=8C=D0=BD?=
+ =?UTF-8?q?=D1=8B=D0=BC=20=D0=BF=D1=80=D0=BE=D0=B3=D0=BD=D0=BE=D0=B7=D0=BE?=
+ =?UTF-8?q?=D0=BC=20=D0=BF=D0=BE=20=D0=B6=D1=83=D1=80=D0=BD=D0=B0=D0=BB?=
+ =?UTF-8?q?=D1=83=20=D0=BA=D0=BE=D0=BD=D1=82=D1=80=D0=BE=D0=BB=D0=BB=D0=B5?=
+ =?UTF-8?q?=D1=80=D0=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ examples/luckfox_vo/README.md     |  12 +++
+ examples/luckfox_vo/build_flow.sh |  11 +-
+ examples/luckfox_vo/inertial.c    | 112 ++++++++++++++++++++
+ examples/luckfox_vo/inertial.py   | 168 ++++++++++++++++++++++++++++++
+ 4 files changed, 301 insertions(+), 2 deletions(-)
+ create mode 100644 examples/luckfox_vo/inertial.c
+ create mode 100644 examples/luckfox_vo/inertial.py
+
+diff --git a/examples/luckfox_vo/README.md b/examples/luckfox_vo/README.md
+index f7b9df9..64d756f 100644
+--- a/examples/luckfox_vo/README.md
++++ b/examples/luckfox_vo/README.md
+@@ -16,3 +16,15 @@ tools/webui/.venv/bin/python "$src/report.py" . "$flight" "$out"
+ Измерение для mm_flow.c — разность двух последовательных накопленных пиксельных позиций штатной орто-ФК в фиксированных горизонтальных осях. Так учитываются опоры, охватывающие несколько кадров. Для каждого допустимого измерения report.py проверяет обе компоненты по метрическому шагу ФК. Поворот между экспозициями уже учтён при построении виртуального изображения, высоту фильтр получает извне. Единицы виртуального сенсора пересчитаны по фокусу IMX290. Прогноз скорости постоянный, стандартное отклонение ускорения 3 м/с², измерения 3 пикселя исходного кадра. При потере измерения путь остаётся на месте и неопределённость скорости сбрасывается. Инерциальный прогноз штатной прошивки требует отдельной записи ускорений и угловых скоростей.
+ 
+ index.html показывает фильтр, baseline.html — исходную ФК на тех же кадрах. Для статуса комбинированного трека OK означает, что фильтр применил измерение. Остальные интервалы включают ожидание высоты, потерю и смену опоры. Стандартный счётчик длины исходной ФК может добавлять средний шаг при потере без изменения координат.
++
++## Инерциальный повтор
++
++После предыдущих команд и выгрузки журнала № 56 с синхронизированной таблицей IMU выполнить из корня vo_luckfox
++
++```sh
++tools/webui/.venv/bin/python "$src/inertial.py" . "$flight" "$out"
++```
++
++Прогноз EKF Bitcraze использует трёхосную кинематику, усреднение последовательных измерений IMU, ускорения в м/с² и угловые скорости в рад/с. Начальная скорость нулевая. Оси FRD контроллера переводятся в FLU фильтра. Для локальных осей «вправо, вперёд» угол поворота корпуса вокруг вертикали равен 90° минус изменение абсолютного курса относительно начала координат ФК. Начальная ориентация осей восстанавливается по последней доступной паре опорного и текущего кадров перед началом IMU. Накопленную ошибку ориентации корректирует последняя полученная запись ATT контроллера с весом 0,035 рад. Относительная высота для вертикального состояния имеет вес 0,5 м. Горизонтальная скорость измеряется двумя ортокомпонентами ФК с шумом в три полноразмерных пикселя. Судить о независимости самой оценки ATT от навигационных датчиков контроллера этот эксперимент не позволяет.
++
++Каждая экспозиция обрабатывается на ближайшем последующем такте IMU, задержка проверяется при запуске. Используется прежняя маска допустимости измерений и ограничение интервала между экспозициями до 0,2 с. В основном прогоне скорость по оптике доступна при H ≥ 0,1 м. В отдельном прогоне проверяется чувствительность к этому порогу с принятыми шагами при H > 0. Правило вертикальной коррекции одинаково в обоих случаях. Режим PRED означает такт без коррекции оптической скорости. Путь фильтра вычисляется по изменениям оценённой горизонтальной позиции, включая коррекции. Время отчётов ограничено реальным покрытием IMU. Страницы и численные ряды лежат в inertial/ внутри каталога результата.
+diff --git a/examples/luckfox_vo/build_flow.sh b/examples/luckfox_vo/build_flow.sh
+index 020c571..12b3596 100644
+--- a/examples/luckfox_vo/build_flow.sh
++++ b/examples/luckfox_vo/build_flow.sh
+@@ -10,6 +10,13 @@ dsp=vendor/CMSIS/CMSIS/DSP
+ inc=(-I"$out/include" -Isrc/modules/interface -Isrc/modules/interface/kalman_core -Isrc/modules/interface/controller
+      -Isrc/modules/interface/outlierfilter -Isrc/utils/interface/lighthouse -Isrc/hal/interface -Isrc/utils/interface -Isrc/config
+      -Isrc/drivers/interface -Isrc/platform/interface -I"$dsp/Include" -Ivendor/CMSIS/CMSIS/Core/Include)
++target=${2:-flow}
++extra=()
++case "$target" in
++  flow) ;;
++  inertial) extra=("$dsp"/Source/FastMathFunctions/{arm_cos_f32,arm_sin_f32}.c "$dsp"/Source/CommonTables/arm_common_tables.c) ;;
++  *) exit 2 ;;
++esac
+ cc -O2 -std=gnu11 -DUNIT_TEST_MODE -ffunction-sections -fdata-sections -Wl,--gc-sections "${inc[@]}" \
+-  "$src/flow.c" src/modules/src/kalman_core/{mm_flow,kalman_core}.c \
+-  "$dsp"/Source/MatrixFunctions/{arm_mat_mult_f32,arm_mat_trans_f32}.c -lm -o "$out/flow"
++  "$src/$target.c" "${extra[@]}" src/modules/src/kalman_core/{mm_flow,kalman_core}.c \
++  "$dsp"/Source/MatrixFunctions/{arm_mat_mult_f32,arm_mat_trans_f32}.c -lm -o "$out/$target"
+diff --git a/examples/luckfox_vo/inertial.c b/examples/luckfox_vo/inertial.c
+new file mode 100644
+index 0000000..d2666e5
+--- /dev/null
++++ b/examples/luckfox_vo/inertial.c
+@@ -0,0 +1,112 @@
++/** @file inertial.c
++ * @brief Стенд EKF Bitcraze. Команды I/H/F/O подаёт inertial.py, вывод — локальные метры.
++ */
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "kalman_core.h"
++#include "math3d.h"
++
++/** @brief Остановить прогон при ошибке библиотеки. @param e Условие. @param f Файл. @param n Строка. */
++void assertFail(char *e, char *f, int n) { fprintf(stderr,"%s:%d %s\n",f,n,e); abort(); }
++
++/** @brief Обновить один непосредственно наблюдаемый компонент.
++ * @param k Фильтр. @param i Индекс. @param value Измерение. @param sigma СКО.
++ */
++static void observe(kalmanCoreData_t *k, int i, float value, float sigma)
++{
++    float h[KC_STATE_DIM] = {0};
++    arm_matrix_instance_f32 H = {1, KC_STATE_DIM, h};
++    h[i] = 1;
++    kalmanCoreScalarUpdate(k,&H,value-k->S[i],sigma);
++}
++
++/** @brief Связать скорость по ортокарте с тремя компонентами скорости корпуса и ошибкой ориентации.
++ * @param k Фильтр. @param axis Горизонтальная ось. @param speed Измерение в м/с. @param sigma СКО в м/с.
++ */
++static void velocity(kalmanCoreData_t *k, int axis, float speed, float sigma)
++{
++    float h[KC_STATE_DIM] = {0};
++    arm_matrix_instance_f32 H = {1, KC_STATE_DIM, h};
++    float pred = 0;
++    const float *v = k->S + KC_STATE_PX, *r = k->R[axis];
++    for (int i=0;i<3;i++) {
++        h[KC_STATE_PX+i] = r[i];
++        h[KC_STATE_D0+i] = v[(i+1)%3]*r[(i+2)%3]-v[(i+2)%3]*r[(i+1)%3];
++        pred += r[i]*v[i];
++    }
++    kalmanCoreScalarUpdate(k,&H,speed-pred,sigma);
++    kalmanCoreFinalize(k);
++}
++
++/** @brief Выполнить прогноз при каждом отсчёте, затем принять доступные измерения.
++ * @return Ноль для корректной последовательности.
++ */
++int main(void)
++{
++    kalmanCoreData_t k;
++    kalmanCoreParams_t p;
++    kalmanCoreDefaultParams(&p);
++    p.attitudeReversion=0;
++    p.procNoiseAcc_xy=p.procNoiseAcc_z=3;
++    p.stdDevInitialPosition_xy=.1f;
++    p.stdDevInitialVelocity=.5f;
++    double t=0, last=-1, length=0, x=0, y=0;
++    float height=0;
++    Axis3f prev_a={0}, prev_g={0};
++    int updates=0;
++    char op;
++    puts("video_s,x,y,dist,h,mode,flow_count");
++    while (scanf(" %c",&op)==1) {
++        if (op=='I') {
++            Axis3f a,g;
++            float roll,pitch,yaw;
++            int aid;
++            if (scanf("%lf%f%f%f%f%f%f%f%f%f%d",&t,&g.x,&g.y,&g.z,&a.x,&a.y,&a.z,&roll,&pitch,&yaw,&aid)!=11) return 2;
++            const uint32_t ms=(uint32_t)llround(t*1000);
++            const struct quat target=rpy2quat(mkvec(roll,pitch,yaw));
++            if (last<0) {
++                kalmanCoreInit(&k,&p,ms);
++                k.q[0]=target.w; k.q[1]=target.x; k.q[2]=target.y; k.q[3]=target.z;
++                k.isUpdated=true;
++                kalmanCoreFinalize(&k);
++            } else {
++                if (!(t>last && t-last<.1)) return 3;
++                Axis3f acc,gyro;
++                for (int i=0;i<3;i++) {
++                    acc.axis[i]=.5f*(prev_a.axis[i]+a.axis[i]);
++                    gyro.axis[i]=.5f*(prev_g.axis[i]+g.axis[i]);
++                }
++                // Полная кинематика по трём осям, без модели тяги квадрокоптера.
++                kalmanCorePredict(&k,&p,&acc,&gyro,ms,false);
++                kalmanCoreAddProcessNoise(&k,&p,ms);
++                kalmanCoreFinalize(&k);
++                if (aid) {
++                    struct quat q=mkquat(k.q[1],k.q[2],k.q[3],k.q[0]);
++                    struct quat err=qqmul(qinv(q),target);
++                    float d[]={err.x,err.y,err.z};
++                    for (int i=0;i<3;i++) observe(&k,KC_STATE_D0+i,2*d[i]/err.w,.035f);
++                    kalmanCoreFinalize(&k);
++                }
++            }
++            last=t; prev_a=a; prev_g=g; updates=0;
++        } else if (last<0) return 4;
++        else if (op=='H') {
++            if (scanf("%f",&height)!=1) return 5;
++            observe(&k,KC_STATE_Z,height,.5f);
++            kalmanCoreFinalize(&k);
++        } else if (op=='F') {
++            float vx,vy,sigma;
++            if (scanf("%f%f%f%f",&vx,&vy,&sigma,&height)!=4 || !(sigma>0)) return 6;
++            velocity(&k,0,vx,sigma);
++            velocity(&k,1,vy,sigma);
++            updates++;
++        } else if (op=='O') {
++            length+=hypot(k.S[KC_STATE_X]-x,k.S[KC_STATE_Y]-y);
++            x=k.S[KC_STATE_X]; y=k.S[KC_STATE_Y];
++            if (!isfinite(length)) return 7;
++            printf("%.9f,%.8f,%.8f,%.8f,%.5f,%d,%d\n",t,x,y,length,height,!updates,updates);
++        } else return 8;
++    }
++    return ferror(stdin) || fflush(stdout);
++}
+diff --git a/examples/luckfox_vo/inertial.py b/examples/luckfox_vo/inertial.py
+new file mode 100644
+index 0000000..f3ab4ac
+--- /dev/null
++++ b/examples/luckfox_vo/inertial.py
+@@ -0,0 +1,168 @@
++"""@file inertial.py
++@brief Повтор с журналом IMU. Аргументы: корень vo_luckfox, каталог полёта, результат run.sh.
++"""
++import bisect
++import csv
++import io
++import json
++import math
++from pathlib import Path
++import subprocess
++import sys
++
++import numpy as np
++from pymavlink import DFReader
++from report import board_rotation, build, read_flight
++
++
++def rows(path):
++    """@brief Прочитать таблицу с заголовком. @param path Путь. @return Список строк."""
++    with path.open() as f:
++        return list(csv.DictReader(f))
++
++
++def test(exe):
++    """@brief Проверить покой под наклоном и направление ускорения без оптики. @param exe Стенд."""
++    for pitch, yaw, ax, expected in [(0.3,0,0,0j),(0,0,1,0.5+0j),(0,np.pi/2,1,.5j)]:
++        inp = ''.join(f'I {1+i*.04} 0 0 0 {ax-9.81*np.sin(pitch)} 0 {9.81*np.cos(pitch)} 0 {pitch} {yaw} 0\nO\n' for i in range(26))
++        records = list(csv.DictReader(io.StringIO(subprocess.check_output([exe],input=inp,text=True))))
++        z = complex(float(records[-1]['x']),float(records[-1]['y']))
++        assert abs(z-expected)<.003, (z,expected)
++
++    # Развернуть корпус гироскопом на четверть оборота, затем ускорить вдоль его X.
++    seq=[]
++    for i in range(53):
++        wz=np.pi/2 if i<=25 else 0
++        ax=1 if i>=27 else 0
++        seq.append(f'I {1+i*.04} 0 0 {wz} {ax} 0 9.81 0 0 0 0\nO\n')
++    run=subprocess.check_output([exe],input=''.join(seq),text=True)
++    end=list(csv.DictReader(io.StringIO(run)))[-1]
++    assert abs(float(end['x']))<.035 and .49<float(end['y'])<.58
++
++
++def attitude_log(path):
++    """@brief Прочитать реальные углы контроллера на его часах. @param path DataFlash. @return Время и углы."""
++    log = DFReader.DFReader_binary(str(path))
++    att = []
++    while (m := log.recv_match(type='ATT')) is not None:
++        att.append((m.TimeUS,m.Roll,m.Pitch,m.Yaw))
++    assert np.all(np.diff([r[0] for r in att])>0)
++    return att
++
++
++def events(flight, out, imu, metric, low_flow=False):
++    """@brief Подготовить прогноз IMU и коррекции по углам, высоте и ФК. GPS здесь не читается."""
++    att = attitude_log(next((flight/'flight_controller').glob('*.BIN')))
++    at = [a[0] for a in att]
++    meta = np.loadtxt(out/'meta.txt')
++    orientation = {int(m[2]):m[7] for m in meta if m[1] and m[4]}
++    base = meta[0,3]
++    obs = rows(out/'observations.csv')
++    assert len(obs)==len(metric)
++    accepted = {'laser_confirmed','laser_rejected','laser_unavailable','end_of_stream'}
++    cam = []
++    yaw0 = None
++    t0 = float(imu[0]['video_s'])
++    for i,(r,m) in enumerate(zip(obs,metric,strict=True)):
++        assert (r['frame'],r['t'])==(m['frame'],m['t'])
++        if not i:
++            continue
++        prev = obs[i-1]
++        ts = float(r['t'])-base
++        if ts <= t0 and r['initialized']=='0' and r['span']=='1' and int(prev['frame']) in orientation:
++            yaw0 = math.radians(orientation[int(prev['frame'])])-float(r['reference_yaw'])
++        if float(prev['t'])-base<t0:
++            continue
++        dt=float(r['t'])-float(prev['t'])
++        h=float(m['h'])
++        if not math.isfinite(h) or h<=0:
++            continue
++        commands = [f'H {h}'] if h>=.1 else []
++        if (low_flow or h>=.1) and 0<dt<=.2 and m['mode']=='0' and m['reason'] in accepted:
++            k=h/(dt*float(r['focal']))
++            v=[(float(r[n])-float(prev[n]))*k for n in ('net_x','net_y')]
++            commands.append(f'F {v[0]} {v[1]} {3*k} {h}')
++        if commands:
++            cam.append((ts,commands))
++    assert yaw0 is not None
++    last_att=-1
++    j=0
++    lines=[]
++    count=0
++    for r in imu:
++        t=float(r['video_s'])
++        us=int(r['fc_time_us'])
++        idx=bisect.bisect_right(at,us)-1
++        assert idx>=0 and us-at[idx]<200000
++        _,roll,pitch,yaw=att[idx]
++        angles=[math.radians(roll),-math.radians(pitch),math.pi/2-math.radians(yaw)+yaw0]
++        g=[float(r['gyro_'+a+'_rad_s'])*s for a,s in zip('xyz',(1,-1,-1))]
++        a=[float(r['acc_'+a+'_m_s2'])*s for a,s in zip('xyz',(1,-1,-1))]
++        assert r['gyro_healthy']==r['acc_healthy']=='1'
++        lines.append(' '.join(map(str,['I',t,*g,*a,*angles,int(idx!=last_att)])))
++        last_att=idx
++        while j<len(cam) and cam[j][0]<=t:
++            assert t-cam[j][0]<.041
++            lines.extend(cam[j][1])
++            count+=sum(cmd.startswith('F ') for cmd in cam[j][1])
++            j+=1
++        lines.append('O')
++    print(f'IMU {len(imu)}, оптика {count}, начальный азимут осей {math.degrees(yaw0)%360:.3f}°')
++    return '\n'.join(lines)+'\n', count,base
++
++
++def clipped(board,a,b):
++    """@brief Перенести начало GPS и пути GPS в начало интервала IMU. @return Данные отчёта."""
++    t=np.asarray(board['t'])
++    query=np.r_[a,t[(t>a)&(t<b)],b]
++    gt=np.asarray(board['gt'])
++    mask=(gt>a)&(gt<b)
++    result=dict(board,t=query.tolist(),video=np.interp(query,t,board['video']).tolist(),
++                gt=np.r_[a,gt[mask],b].tolist())
++    for key,pos in [('gx','px'),('gy','py')]:
++        p=np.interp(query,gt,board[key])
++        result[pos]=(p-p[0]).tolist()
++        result[key]=(np.interp(result['gt'],gt,board[key])-p[0]).tolist()
++    indices=np.searchsorted(gt,result['gt']).clip(0,len(gt)-1)
++    result['gps_info']=[board['gps_info'][i] for i in indices]
++    gd=np.interp(query,t,board['gdist'])
++    result['gdist']=(gd-gd[0]).tolist()
++    return result
++
++
++def main(root,flight,out):
++    """@brief Запустить проверку и собрать отчёты с едиными границами, стартом и поворотом."""
++    dest=out/'inertial'
++    dest.mkdir(exist_ok=True)
++    exe=dest/'inertial'
++    subprocess.run(['bash',Path(__file__).with_name('build_flow.sh'),dest,'inertial'],check=True)
++    test(exe)
++    imu=rows(flight/'flight_controller'/'imu.csv')
++    metric=rows(out/'metric.csv')
++    tracks=[]
++    for low_flow in [False,True]:
++        inp,count,base=events(flight,out,imu,metric,low_flow)
++        track=dest/('low_height_track.csv' if low_flow else 'inertial_track.csv')
++        with track.open('w') as f:
++            subprocess.run([exe],input=inp,text=True,stdout=f,check=True)
++        result=rows(track)
++        assert len(result)==len(imu) and sum(int(r['flow_count']) for r in result)==count
++        for r in result:
++            r['t']=float(r['video_s'])+base
++        tracks.append(result)
++    inertial,low=tracks
++    board=json.JSONDecoder().raw_decode((flight/'track_compare.html').read_text().split('const D = ',1)[1])[0]
++    tr,origin,_=read_flight(flight)
++    rot=board_rotation(board,tr,origin)
++    board=clipped(board,inertial[0]['t']-origin,inertial[-1]['t']-origin)
++    flow=rows(out/'flow_track.csv')
++    for r,m in zip(flow,metric,strict=True):
++        assert r['frame']==m['frame']
++        r.update(h=m['h'],mode=0 if r['updated']=='1' else 2)
++    links='<p><a href="index.html">ФК + инерциальный фильтр</a> · <a href="baseline.html">ФК</a> · <a href="flow.html">ФК + прежний фильтр потока</a> · <a href="low_height.html">Проверка порога высоты</a></p>'
++    for data,name,label in [(inertial,'index','ФК + EKF Bitcraze с IMU'),(low,'low_height','EKF с оптическими шагами при H > 0'),(metric,'baseline','ФК'),(flow,'flow','ФК + фильтр потока без IMU')]:
++        build(flight,board,origin,rot,data,dest/(name+'.html'),'ПК · '+label,links)
++
++
++if __name__=='__main__':
++    main(*(Path(x).resolve() for x in sys.argv[1:]))
