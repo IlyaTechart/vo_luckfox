@@ -32,7 +32,7 @@ details{margin:14px 0 0;color:#516574;font-size:.9rem}summary{cursor:pointer}det
 <div class="cursor"><div class="bar"><div class="status"><b id="clock"></b><span id="gap"></span><span id="state"></span></div><button type="button" id="worst">К максимуму расхождения</button></div>
 <div class="scrub"><input id="cursor" type="range" aria-label="Момент сравнения"></div></div>
 </section>
-<section><div class="bar"><h2>График по времени</h2><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
+<section><div class="bar"><h2>График по времени</h2><label id="tiltControl" hidden>Крен и тангаж <select id="tiltScale"><option value="5">±5°</option><option value="15">±15°</option><option value="30" selected>±30°</option><option value="0">Все значения</option></select></label><select id="metric" aria-label="Показатель"><option value="error">Расхождение положения</option><option value="length">Пройденный путь</option><option value="delta">Разница длин VO − GPS</option><option value="alt">Высота и режим VO</option><option value="scale">Расхождение с подбором масштаба</option></select></div>
 <div class="chart" id="chart"></div><p class="sub">Щелчок по линии выбирает момент на карте.</p></section>
 <section id="changes" hidden><h2>Расхождение и изменения углов</h2><div class="chart" id="deltaChart"></div><p class="sub">Δ — изменение угла с предыдущей метки VO, в градусах за шаг. На первой метке приращение не определено.</p></section>
 <details><summary>Совмещение и масштаб</summary><p id="fullSummary">__SUMMARY__</p><p id="method">Карточки показывают весь общий интервал. На карте GPS и VO совмещены по началу и ориентации, масштаб VO сохранён. Кружок и ромб отмечают положения в выбранный момент. GPS между измерениями интерполируется.</p>
@@ -84,7 +84,12 @@ if(D.attitude){
   chart.nextElementSibling.textContent='Курс — направление носа по ATT контроллера. Угол показан непрерывно при переходе через север. Щелчок по графику выбирает время.';
   el('changes').hidden=!D.delta;
   if(!D.delta){
-    chart.nextElementSibling.textContent='Слева — расстояние GPS–VO в метрах. Справа — крен и тангаж со знаком и курс корпуса от 0 до 360°. Щелчок по графику выбирает время.';
+    el('tiltControl').hidden=false;
+    el('tiltScale').onchange=()=>{
+      const limit=Number(el('tiltScale').value);
+      Plotly.relayout(chart,limit?{'yaxis2.range':[-limit,limit]}:{'yaxis2.autorange':true});
+    };
+    chart.nextElementSibling.textContent='Выберите «Все значения», чтобы увидеть пики крена и тангажа за пределами выбранной шкалы. Щелчок по графику выбирает момент на карте.';
   }
   el('scaled').closest('label').hidden=true;
   el('method').hidden=true;
@@ -212,7 +217,7 @@ function renderAttitude(changes){
       }
       x.push(clocks[i]);y.push(yaw.y[i]);hover.push(labels[i]);
     }
-    Object.assign(yaw,{x,y,customdata:hover});
+    Object.assign(yaw,{x,y,customdata:hover,yaxis:'y3'});
   }
   const ticks=[],step=clocks[last]-clocks[0]>300?60:10;
   for(let t=Math.ceil(clocks[0]/step)*step;t<=clocks[last];t+=step)ticks.push(t);
@@ -222,6 +227,11 @@ function renderAttitude(changes){
       title:'Видео, мин:с',tickvals:ticks,ticktext:ticks.map(t=>stamp(t).split(',')[0])},
     yaxis:{...axis,title:D.deltaError?'Δрасхождения, м/шаг':'Расхождение, м',rangemode:'tozero'},
     yaxis2:{overlaying:'y',side:'right',title:changes?'Изменение, °':'Угол, °',showgrid:false},
+    ...(!D.delta && {
+      yaxis2:{overlaying:'y',side:'right',title:'Крен / тангаж, °',range:[-30,30],showgrid:false,automargin:true},
+      yaxis3:{overlaying:'y',side:'right',anchor:'free',autoshift:true,title:'Курс, °',
+        range:[0,360],dtick:90,color:colors[2],showgrid:false,automargin:true}
+    }),
     shapes:[{type:'line',xref:'x',yref:'paper',x0:clocks[selected],x1:clocks[selected],
       y0:0,y1:1,line:{color:'#516674',width:2,dash:'dot'}}]
   },config);

@@ -1738,3 +1738,5 @@ tools/webui/.venv/bin/python tools/inertial_segments.py "$flight/board_replay_co
 flight=video/flights/2026-12-10_17-16-13__003_0101_1200
 tools/webui/.venv/bin/python tools/inertial_segments.py --whole "$flight/board_replay_compare.html" "$flight" experiments/cf_flight_1210/rv1106/full-attitude
 ```
+
+В полном отчёте выделена отдельная шкала крена и тангажа. Исходный диапазон ±30°, доступны ±15°, ±5° и все значения. На данных полёта в браузере проверены четыре диапазона и синхронизация курсора с картой.
