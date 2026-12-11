@@ -47,7 +47,7 @@
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
 static FILE *imu_f; ///< Отдельный журнал акселерометра и гироскопа.
 static double imu_request; ///< Последний запрос SCALED_IMU.
-static bool want_imu; ///< Текущему трекеру нужен инерциальный поток.
+static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -397,7 +397,7 @@ static speed_t baud_const(int baud)
 
 int mav_open(const char *dev, int baud,unsigned epoch)
 {
-    want_imu=getenv("VO_PHASE_INERTIAL")!=nullptr;
+    want_imu=getenv("VO_RECORD_IMU")!=nullptr;
     imu_request=0;
     memset(&ms, 0, sizeof(ms));
     clock_sync=TimeSync{}; clock_sync.epoch=epoch; buf_n=0; t_req=t_timesync=log_sync=0;

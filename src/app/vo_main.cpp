@@ -69,7 +69,6 @@
 #include "ccorr_trace.h"
 #elif defined(VO_PHASE_TRACE)
 #include "phase_trace.h"
-#include "inertial_track.h"
 #include "phase_masked.h"
 #endif
 #include "rga_prep.h"
@@ -107,11 +106,6 @@ static int          mav_pitch_sign = 1; ///< знак тангажа контр�
 
 static std::string camera_model = "imx462"; ///< Профиль CSI, выбираемый при загрузке платы.
 static bool phase_undistort = false; ///< Коррекция малой яркости в обычной ФК.
-static bool phase_inertial=false; ///< Включить инерциальный метрический трек для орто-ФК.
-static MetricResult published_track; ///< Последний опубликованный результат для CSV и отладочного кадра.
-#ifdef VO_PHASE_TRACE
-static double inertial_focal; ///< Масштаб ошибки скорости из пикселей в м/с.
-#endif
 static bool phase_ortho = false; ///< Ортокарта на горизонтальную землю для IMX290.
 static bool klt_undistort = true; ///< Применять калибровку точек, если задан профиль.
 static std::string lens_imx290 = "0", lens_imx462 = "0"; ///< Профили KLT из vo.cfg.
@@ -123,23 +117,16 @@ static FILE        *track_csv = NULL;   ///< трекер в метрах (track
 static double now_sec(void);            // время, с (определена ниже)
 
 /** @brief Пишет окончательное решение по кадру; время строки — время экспозиции.
- * @param[in] raw Шаг, его масштаб и накопленная траектория.
+ * @param[in] r Шаг, его масштаб и накопленная траектория.
  */
-static void write_metric(const MetricResult &raw)
+static void write_metric(const MetricResult &r)
 {
     static const char *modes[] = {"OK","PRED","LOST"};
-    const char *fusion="optical";
-#ifdef VO_PHASE_TRACE
-    if (phase_inertial) fusion=phase_inertial_step(raw,inertial_focal,published_track);
-    else
-#endif
-        published_track=raw;
-    const auto &r=published_track;
     if (track_csv)
         fprintf(track_csv,"%.4f,%s,%.3f,%.3f,%.3f,%.3f,%s,%d,%.3f,%.3f,%s,%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f,%.3f,%s,%.3f,%.3f,%.3f\n",
                 r.t,modes[r.mode],r.x,r.y,r.dist,r.h,r.src,r.frame,r.laser_m,r.fc_m,r.reason,
                 r.laser_session,r.laser_seq,r.recent_laser_m,r.frame_fc_m,r.laser_vertical_m,r.laser_zero_m,
-                fusion,raw.x,raw.y,raw.dist);
+                "optical",r.x,r.y,r.dist);
 }
 
 /**
@@ -600,8 +587,9 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
                 return -1;
             }
             if (k == "phase-ortho") phase_ortho = v[0]=='1';
-            else if (k == "phase-inertial") phase_inertial = v[0]=='1';
-            else phase_undistort = v[0]=='1';
+            else if (k == "phase-inertial") {
+                if (v[0] == '1') fprintf(stderr, "vo: ignoring obsolete -phase-inertial 1; using optical track\n");
+            } else phase_undistort = v[0]=='1';
             continue;
         }
         if (k == "klt-undistort") {
@@ -718,17 +706,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "vo: KLT lens correction %s\n", klt_undistort && lens != "0" ? "on" : "off");
     tracker_set_focal(focal);
     MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0, strcmp(engine_name(), "phase") == 0);
-    const MetricResult &tk = published_track;
-    phase_inertial=phase_inertial && phase_ortho && !strcmp(engine_name(),"phase");
-    if (phase_inertial && (mav_roll_sign!=1 || mav_pitch_sign!=1 || mav_yaw_sign!=1)) {
-        fprintf(stderr,"vo: phase-inertial disabled for nonstandard FRD axis signs\n");
-        phase_inertial=false;
-    }
-#ifdef VO_PHASE_TRACE
-    inertial_focal=focal;
-#endif
-    if (phase_inertial) setenv("VO_PHASE_INERTIAL","1",1);
-    else unsetenv("VO_PHASE_INERTIAL");
+    const MetricResult &tk = metric.result();
+    // При записи орто-ФК сохраняем сырые отсчёты для разбора полёта на ПК.
+    if (!rec_dir.empty() && phase_ortho && !strcmp(engine_name(),"phase"))
+        setenv("VO_RECORD_IMU","1",1);
+    else
+        unsetenv("VO_RECORD_IMU");
     tracker_params()->imu_axes=ImuAxes::BodyFRD;
     FILE *status_log = stdout;
     FILE *rec_video = NULL;
@@ -980,17 +963,8 @@ int main(int argc, char **argv)
         const bool has_tilt = frame_mav.t_att > 0;
         const double tilt_t = frame_mav.sync_valid ? t_frame : frame_mav.t_att;
         const double down = has_tilt ? metric_beam_down(frame_mav.roll,frame_mav.pitch) : NAN;
-        MetricPose pose{};
-        if (phase_inertial && imu.valid && frame_mav.sync_valid && has_tilt &&
-            std::isfinite(imu.roll) && std::isfinite(imu.pitch) && std::isfinite(state->psi)) {
-            pose.ms=(uint32_t)llround((t_frame+frame_mav.sync_offset)*1000);
-            pose.att_ms=frame_mav.att_boot_ms;
-            pose.epoch=frame_mav.sync_epoch;
-            pose.angles[0]=imu.roll; pose.angles[1]=-imu.pitch; pose.angles[2]=M_PI/2-state->psi;
-            pose.valid=true;
-        }
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
-                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,pose},laser,write_metric);
+                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down},laser,write_metric);
         // 4. Отладочное видео (не ждёт кодер).
         if (stream) {
             send_debug_frame(idx, stride, out_w, use_cpu, frame, fps, ms);

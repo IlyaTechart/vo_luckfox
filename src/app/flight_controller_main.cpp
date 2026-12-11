@@ -76,7 +76,7 @@ int main(int argc,char **argv)
     if (mav_open(argv[1],atoi(argv[2]),strtoul(argv[6],nullptr,10))) return 1;
     FILE *log=open_log(argv[5],"mav.csv");
     FILE *gps=open_log(argv[5],"gps_track.csv");
-    FILE *imu=getenv("VO_PHASE_INERTIAL") ? open_log(argv[5],"imu.csv") : nullptr;
+    FILE *imu=getenv("VO_RECORD_IMU") ? open_log(argv[5],"imu.csv") : nullptr;
     mav_set_imu_log(imu);
     mav_set_log(log);
     mav_set_gps_log(gps);

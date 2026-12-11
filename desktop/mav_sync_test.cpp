@@ -51,7 +51,7 @@ int main()
     check(mkdtemp(directory)!=nullptr,"record directory");
     std::string uart=std::string(directory)+"/uart";
     check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
-    setenv("VO_PHASE_INERTIAL","1",1);
+    setenv("VO_RECORD_IMU","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
