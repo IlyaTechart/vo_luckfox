@@ -230,6 +230,17 @@ static int undistort_self_test()
  */
 static int prepared_self_test()
 {
+    // Проверяем и шаг строки DMA, и границы округления сумм 15×15.
+    cv::Mat storage(1080,1952,CV_8UC1), expected, actual;
+    cv::Mat input=storage(cv::Rect(1,0,1920,1080));
+    cv::RNG(17).fill(input,cv::RNG::UNIFORM,0,256);
+    input(cv::Rect(0,0,15,15)).setTo(255);
+    input(cv::Rect(15,0,15,15)).setTo(0);
+    for (const cv::Size size : {cv::Size(128,72),cv::Size(256,144)}) {
+        cv::resize(input,expected,size,0,0,cv::INTER_AREA);
+        phase_resize_area(input,actual,size);
+        if (cv::norm(expected,actual,cv::NORM_INF)!=0) return 5;
+    }
     cv::Mat texture(360,720,CV_8UC1);
     cv::RNG(42).fill(texture,cv::RNG::UNIFORM,0,255);
     cv::GaussianBlur(texture,texture,{},2);

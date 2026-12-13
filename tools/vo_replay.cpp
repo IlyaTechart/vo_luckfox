@@ -325,7 +325,7 @@ int main(int argc, char **argv)
         const double t0 = monotonic_ms();
         const cv::Rect spot = m01_spot(gray);
         if (ortho) {
-            cv::resize(gray, small, ortho_src_size, 0, 0, cv::INTER_AREA);
+            phase_resize_area(gray, small, ortho_src_size);
         } else {
             // Двухступенчатое приближение RGA 1920x1080 -> 320x180 -> 64x36 (см. docs/flight_replay.md).
             if (regular_size.width == 64 && regular_size.height == 36) {

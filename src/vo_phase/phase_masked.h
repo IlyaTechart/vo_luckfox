@@ -66,6 +66,14 @@ void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const I
  * @param full Размер исходника. @param width Ширина сетки ФК. @return Размер яркости для одной экспозиции. */
 cv::Size phase_source_size(cv::Size full, int width);
 
+/** @brief Уменьшает яркость с усреднением площади для входа фазовой корреляции.
+ * @param[in] gray Исходный кадр CV_8UC1, допускается шаг строки с выравниванием.
+ * @param[out] small Малая копия в отдельном буфере.
+ * @param[in] size Размер входа до орто-проекции.
+ */
+void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size);
+
+
 /** @brief Обработать кадр и сравнить его с предыдущим.
  * @param[in,out] state состояние @param gray серый кадр @param focal фокус в пикселях кадра
  * @param imu_valid 1 — углы доступны @param roll крен, рад @param pitch тангаж, рад @param yaw курс, рад

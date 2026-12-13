@@ -498,7 +498,7 @@ static void *prepare_phase(void *arg)
         cv::Mat gray(full, CV_8UC1, pixels);
         imx290_ae_update(gray.data, full.width, full.height, gray.step, item.time);
         item.spot = m01_spot(gray);
-        if (!use_rga) cv::resize(gray, item.small, size, 0, 0, cv::INTER_AREA);
+        if (!use_rga) phase_resize_area(gray, item.small, size);
         if (RK_MPI_MMZ_FlushCacheEnd(prep_input,0,full.area(),RK_MMZ_SYNC_READONLY)) {
             prepare_failed = true;
             break;

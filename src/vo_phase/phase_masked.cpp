@@ -4,6 +4,9 @@
  * Вычисления одинаковы на ПК и Luckfox; аппаратные блоки Rockchip не требуются.
  */
 #include <math.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <opencv2/imgproc.hpp>
@@ -18,6 +21,41 @@
 #ifdef VO_USE_CCORR
 #include "ccorr.h"
 #endif
+
+void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size)
+{
+    if (gray.type()!=CV_8UC1 || gray.size()!=cv::Size(1920,1080) || size!=cv::Size(128,72)) {
+        cv::resize(gray,small,size,0,0,cv::INTER_AREA);
+        return;
+    }
+
+    // Для орто-ФК 64×36 каждая ячейка входа покрывает ровно 15×15 пикселей.
+    // Читаем полосу построчно. Сумма столбца не превышает 3825.
+    small.create(size,CV_8UC1);
+    alignas(16) uint16_t cols[1920];
+    for (int y=0; y<size.height; ++y) {
+        std::fill_n(cols,1920,0);
+        for (int k=0; k<15; ++k) {
+            const uchar *row=gray.ptr<uchar>(15*y+k);
+#ifdef __ARM_NEON
+            for (int x=0; x<1920; x+=16) {
+                const uint8x16_t v=vld1q_u8(row+x);
+                vst1q_u16(cols+x,vaddw_u8(vld1q_u16(cols+x),vget_low_u8(v)));
+                vst1q_u16(cols+x+8,vaddw_u8(vld1q_u16(cols+x+8),vget_high_u8(v)));
+            }
+#else
+            for (int x=0; x<1920; ++x) cols[x]+=row[x];
+#endif
+        }
+        uchar *dst=small.ptr<uchar>(y);
+        for (int x=0; x<size.width; ++x) {
+            unsigned sum=0;
+            for (int k=0; k<15; ++k) sum+=cols[15*x+k];
+            // Делитель нечётный, поэтому ровно половины между уровнями не бывает.
+            dst[x]=(uchar)((sum+112)/225);
+        }
+    }
+}
 
 /** @brief Матрица ориентации камеры в порядке курс → тангаж → крен.
  * @param roll крен @param pitch тангаж @param yaw курс @param[in] axes Система наклонов. @return поворот 3×3. */
@@ -228,7 +266,7 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         small = spot.empty() ? scaled : scaled.clone();
     } else {
         CV_Assert(gray.size() == full);
-        cv::resize(gray,small,source_size,0,0,cv::INTER_AREA);
+        phase_resize_area(gray,small,source_size);
     }
     if (!spot.empty()) {
         // INTER_AREA смешивает все исходные пиксели блока. Округляем границы наружу.
