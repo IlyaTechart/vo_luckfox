@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>__TITLE__</title>
+<script>__PLOTLY__</script>
+<style>
+body { font-family: system-ui, sans-serif; margin: 16px; background: #fafafa; color: #222; }
+h1 { font-size: 20px; margin: 0 0 6px; }
+.note { color: #555; font-size: 13px; margin: 4px 0 10px; max-width: 1200px; }
+table { border-collapse: collapse; font-size: 13px; margin-bottom: 10px; }
+th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: right; }
+th { background: #eee; }
+td.l { text-align: left; }
+tr.sel { background: #fff3c4; }
+tr.row { cursor: pointer; }
+tr.row:hover { background: #f0f6ff; }
+.pass { color: #0a7a2a; font-weight: bold; }
+.fail { color: #b00020; font-weight: bold; }
+.tabs button { font-size: 14px; padding: 5px 12px; margin-right: 4px; cursor: pointer; }
+.tabs button.on { background: #2b6cb0; color: #fff; border: 1px solid #2b6cb0; }
+.grid { display: grid; grid-template-columns: 560px 1fr; gap: 12px; margin-top: 8px; }
+#map { width: 560px; height: 560px; background: #fff; }
+.charts > div { height: 180px; background: #fff; margin-bottom: 8px; }
+.sl { margin: 8px 0; display: flex; align-items: center; gap: 10px; }
+#slider { width: 560px; }
+#readout { font-family: monospace; font-size: 13px; white-space: pre; background: #fff; border: 1px solid #ddd; padding: 6px 10px; }
+.rt { font-size: 13px; background: #fff; border: 1px solid #ddd; padding: 8px 12px; margin-top: 10px; max-width: 1200px; }
+</style>
+</head>
+<body>
+<h1>__TITLE__</h1>
+<div class="note" id="where"></div>
+<div class="note">Правило сравнения: на каждом участке оба трека начинаются в одной точке, курс VO повёрнут один раз
+по начальному направлению (первая точка через ≥ 1 с, где оба трека отошли ≥ 5 м). Масштаб VO не подгоняется (= 1).
+PASS — RMSE ≤ 3 % и ошибка в конце ≤ 3 % от пути GPS на участке. Строка таблицы или кнопка выбирает участок;
+ползунок двигает отметки на обоих треках и курсор на графиках одновременно; клик по графику переносит ползунок.</div>
+<table id="tbl"></table>
+<div class="tabs" id="tabs"></div>
+<div class="sl"><input type="range" id="slider" min="0" max="100" value="0" step="1"><span id="tlabel"></span></div>
+<div class="grid">
+  <div><div id="map"></div><div id="readout"></div></div>
+  <div class="charts"><div id="cerr"></div><div id="cdist"></div><div id="ch"></div></div>
+</div>
+<div class="rt" id="rt"></div>
+<script>
+const D = __DATA__;
+const fmtT = s => { const ds = Math.round(s * 10); const m = Math.floor(ds / 600); const r = ds - m * 600;
+  return m + ':' + String(Math.floor(r / 10)).padStart(2, '0') + ',' + (r % 10); };
+const f1 = x => x.toFixed(1), f2 = x => x.toFixed(2);
+document.getElementById('where').textContent =
+  'Полёт ' + D.flight + ' · прогон ' + D.run + ' · где считал трекер: ' + D.where;
+
+// Таблица метрик.
+const tbl = document.getElementById('tbl');
+tbl.innerHTML = '<tr><th>Участок</th><th>Время видео</th><th>Путь GPS, м</th><th>Путь VO, м</th><th>Δ длины</th>' +
+  '<th>Курс совмещения</th><th>OK кадров</th><th>RMSE, м</th><th>RMSE, %</th><th>В конце, м</th><th>В конце, %</th>' +
+  '<th>Макс., м</th><th>≤ 3 %</th></tr>' +
+  D.table.map(m => `<tr class="row" data-k="${m.key}"><td class="l"><b>${m.key}</b></td><td>${m.span_label}</td>` +
+    `<td>${f1(m.gps_m)}</td><td>${f1(m.vo_m)}</td><td>${(m.len_err_pct>=0?'+':'') + f2(m.len_err_pct)}%</td>` +
+    `<td>${(m.align_deg>=0?'+':'') + f2(m.align_deg)}°</td><td>${f1(m.ok_pct)}%</td><td>${f1(m.rmse_m)}</td>` +
+    `<td><b>${f2(m.rmse_pct)}%</b></td><td>${f1(m.end_err_m)}</td><td><b>${f2(m.end_err_pct)}%</b></td>` +
+    `<td>${f1(m.max_err_m)}</td><td class="${m.pass_3pct?'pass':'fail'}">${m.pass_3pct?'PASS':'FAIL'}</td></tr>`).join('');
+
+// Модель реального времени.
+const rt = D.rt;
+document.getElementById('rt').innerHTML = rt ?
+  `<b>Время обработки на плате (активная часть, ${rt.frames} кадров, период камеры ${f1(rt.period_ms)} мс):</b> ` +
+  `среднее ${f2(rt.ms_mean)} мс, p95 ${f2(rt.ms_p95)} мс, максимум ${f2(rt.ms_max)} мс, дольше 40 мс — ${rt.over40} кадров, ` +
+  `загрузка ядра трекером ${f1(rt.load_pct)} %.<br><b>Модель живой камеры</b> (кадр приходит в момент экспозиции, ` +
+  `очередь 6 кадров, время обработки — замер платы): потеряно бы <b>${rt.dropped}</b> кадров, задержка ` +
+  `«экспозиция → результат» средняя ${f1(rt.lat_mean)} мс, p95 ${f1(rt.lat_p95)} мс, максимум ${f1(rt.lat_max)} мс. ` +
+  `Приём по USB, запись H.265 и журналы в замер не входят.` :
+  'Время обработки в этом прогоне не измерялось (прогон на ПК).';
+
+const keys = D.table.map(m => m.key);
+const tabs = document.getElementById('tabs');
+tabs.innerHTML = keys.map(k => `<button data-k="${k}">${k}</button>`).join('');
+let V = null, cur = 0, key = null, pending = false;
+
+function cursorShape(x) { return [{type: 'line', xref: 'x', yref: 'paper', x0: x, x1: x, y0: 0, y1: 1,
+  line: {color: '#333', width: 1, dash: 'dot'}}]; }
+
+function show(k) {
+  key = k; V = D.views[k];
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+  document.querySelectorAll('#tbl tr.row').forEach(r => r.classList.toggle('sel', r.dataset.k === k));
+  const m = D.table.find(x => x.key === k);
+  const lay = {margin: {l: 50, r: 10, t: 30, b: 40}, showlegend: true, legend: {x: 0, y: 1},
+    title: {text: `${k}: GPS ${f1(m.gps_m)} м, VO ${f1(m.vo_m)} м, RMSE ${f2(m.rmse_pct)} %, в конце ${f2(m.end_err_pct)} %`, font: {size: 13}},
+    xaxis: {title: 'восток, м', scaleanchor: 'y'}, yaxis: {title: 'север, м'}};
+  Plotly.newPlot('map', [
+    {x: V.gx, y: V.gy, mode: 'lines', name: 'GPS', line: {color: '#1a9641', width: 2}},
+    {x: V.vx, y: V.vy, mode: 'lines', name: 'VO (ФК)', line: {color: '#d7191c', width: 2}},
+    {x: [0], y: [0], mode: 'markers', name: 'старт', marker: {color: '#000', size: 9, symbol: 'x'}},
+    {x: [V.gx[0]], y: [V.gy[0]], mode: 'markers', name: 'GPS сейчас', marker: {color: '#1a9641', size: 12, line: {color: '#000', width: 1}}},
+    {x: [V.vx[0]], y: [V.vy[0]], mode: 'markers', name: 'VO сейчас', marker: {color: '#d7191c', size: 12, line: {color: '#000', width: 1}}},
+    {x: [V.gx[0], V.vx[0]], y: [V.gy[0], V.vy[0]], mode: 'lines', name: 'расхождение', line: {color: '#555', width: 1, dash: 'dot'}},
+  ], lay, {responsive: false});
+  const lost = V.v.map((t, i) => V.lost[i] ? V.err[i] : null);
+  const base = {margin: {l: 50, r: 10, t: 24, b: 30}, xaxis: {title: ''}, showlegend: true, legend: {x: 0, y: 1, orientation: 'h'}};
+  Plotly.newPlot('cerr', [{x: V.v, y: V.err, mode: 'lines', name: 'расхождение VO–GPS, м', line: {color: '#7b3294'}},
+    {x: V.v, y: lost, mode: 'markers', name: 'LOST', marker: {color: '#f00', size: 4}}],
+    Object.assign({}, base, {title: {text: 'Расстояние между точками VO и GPS, м', font: {size: 12}}, shapes: cursorShape(V.v[0])}));
+  Plotly.newPlot('cdist', [{x: V.v, y: V.gd, mode: 'lines', name: 'путь GPS, м', line: {color: '#1a9641'}},
+    {x: V.v, y: V.vd, mode: 'lines', name: 'путь VO, м', line: {color: '#d7191c'}}],
+    Object.assign({}, base, {title: {text: 'Пройденный путь от начала участка, м', font: {size: 12}}, shapes: cursorShape(V.v[0])}));
+  Plotly.newPlot('ch', [{x: V.v, y: V.h, mode: 'lines', name: 'высота для масштаба VO, м', line: {color: '#2b83ba'}}],
+    Object.assign({}, base, {title: {text: 'Высота, по которой VO переводит пиксели в метры, м', font: {size: 12}}, shapes: cursorShape(V.v[0])}));
+  ['cerr', 'cdist', 'ch'].forEach(id => document.getElementById(id).on('plotly_click', ev => {
+    const x = ev.points[0].x; let i = 0; while (i < V.v.length - 1 && V.v[i] < x) i++; setIndex(i); }));
+  const sl = document.getElementById('slider');
+  sl.max = V.v.length - 1; sl.value = 0; cur = 0; update();
+}
+
+function setIndex(i) { cur = i; document.getElementById('slider').value = i; schedule(); }
+function schedule() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; update(); }); } }
+
+function update() {
+  const i = cur;
+  Plotly.restyle('map', {x: [[V.gx[i]], [V.vx[i]], [V.gx[i], V.vx[i]]], y: [[V.gy[i]], [V.vy[i]], [V.gy[i], V.vy[i]]]}, [3, 4, 5]);
+  ['cerr', 'cdist', 'ch'].forEach(id => Plotly.relayout(id, {shapes: cursorShape(V.v[i])}));
+  document.getElementById('tlabel').textContent = 'видео ' + fmtT(V.v[i]);
+  document.getElementById('readout').textContent =
+    `Время видео ${fmtT(V.v[i])}  (${f1(V.v[i] - V.v[0])} с от начала ${key})\n` +
+    `GPS: восток ${f1(V.gx[i])} м, север ${f1(V.gy[i])} м, путь ${f1(V.gd[i])} м\n` +
+    `VO:  восток ${f1(V.vx[i])} м, север ${f1(V.vy[i])} м, путь ${f1(V.vd[i])} м\n` +
+    `Расхождение ${f1(V.err[i])} м (${f2(100 * V.err[i] / Math.max(1, V.gd[i]))} % от пройденного), ` +
+    `высота ${V.h[i] === null ? '—' : f1(V.h[i]) + ' м'}${V.lost[i] ? ', LOST' : ''}`;
+}
+
+document.getElementById('slider').addEventListener('input', e => { cur = +e.target.value; schedule(); });
+tabs.addEventListener('click', e => { if (e.target.dataset.k) show(e.target.dataset.k); });
+tbl.addEventListener('click', e => { const r = e.target.closest('tr.row'); if (r) show(r.dataset.k); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') setIndex(Math.min(V.v.length - 1, cur + 10));
+  if (e.key === 'ArrowLeft') setIndex(Math.max(0, cur - 10));
+});
+show('FULL');
+</script>
+</body>
+</html>
