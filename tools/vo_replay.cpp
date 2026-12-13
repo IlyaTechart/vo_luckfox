@@ -3,7 +3,8 @@
  * @brief Единый покадровый повтор бортового VO (орто-ФК / обычная ФК) для ПК и платы RV1106.
  *
  * Читает настройки из vo.cfg (плюс необязательные переопределения -ключ значение из командной строки),
- * расписание экспозиций и телеметрию контроллера из meta.txt, поток дальномера из laser.txt
+ * расписание экспозиций и телеметрию контроллера из meta.txt, поток дальномера из laser.txt,
+ * при наличии --gyro gyro.txt — время экспозиций и отсчёты IMU0
  * и сырые кадры яркости Y 1920x1080 из stdin либо по TCP (--listen ПОРТ на плате).
  * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
  *
@@ -19,6 +20,7 @@
 #include "laser_spot.h"
 #include "capture_id.h"
 #include "metric_track.h"
+#include "phase_heading.h"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +40,7 @@
 
 /// Текущие оптические показатели кадра для совместной записи с выходом MetricTrack.
 struct FrameOptical {
+    double rotation = 0; ///< Поправка шага по гироскопу, рад.
     double px_x = 0;   ///< Накопленная координата X трекера в пикселях.
     double px_y = 0;   ///< Накопленная координата Y трекера в пикселях.
     double psi = 0;    ///< Внутренний курс трекера, рад.
@@ -149,9 +152,9 @@ static void emit_csv(const MetricResult &r)
         opt = g_opt_queue.front().second;
         g_opt_queue.pop_front();
     }
-    printf("%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f\n",
+    printf("%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s\n",
            r.frame, r.t, r.x, r.y, r.dist, r.mode, r.h, r.reason,
-           opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms);
+           opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms, opt.rotation, r.src);
 }
 
 /**
@@ -168,6 +171,7 @@ int main(int argc, char **argv)
     }
 
     int listen_port = 0;
+    const char *gyro_path = nullptr;
     int start_ord = 0;
     int end_ord = 2000000000;
     std::vector<std::pair<std::string, std::string>> overrides;
@@ -175,6 +179,8 @@ int main(int argc, char **argv)
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             listen_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--gyro") == 0 && i + 1 < argc) {
+            gyro_path = argv[++i];
         } else if (strcmp(argv[i], "--range") == 0 && i + 2 < argc) {
             start_ord = atoi(argv[++i]);
             end_ord = atoi(argv[++i]);
@@ -189,6 +195,9 @@ int main(int argc, char **argv)
     }
 
     std::ifstream cfg(argv[1]), laser(argv[3]);
+    FILE *gyro = gyro_path ? fopen(gyro_path, "r") : nullptr;
+    if (gyro_path && !gyro) { perror(gyro_path); return 2; }
+    PhaseHeading heading{};
     FILE *meta = fopen(argv[2], "r");
     if (!cfg || !meta || !laser || start_ord < 0 || end_ord < start_ord) {
         fprintf(stderr, "vo_replay: failed to open input files or invalid range\n");
@@ -272,7 +281,7 @@ int main(int argc, char **argv)
     double t = 0, roll = 0, pitch = 0, yaw = 0, height = 0, tilt_t = 0;
     double continuous_yaw = NAN;
 
-    puts("frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms");
+    puts("frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms,rotation_rad,src");
 
     while (fscanf(meta, "%d%d%lf%d%lf%lf%lf%lf%d%lf",
                   &ordinal, &id, &t, &valid, &roll, &pitch, &yaw, &height, &epoch, &tilt_t) == 10) {
@@ -301,6 +310,17 @@ int main(int argc, char **argv)
                 : yaw;
         }
 
+        PhaseGyro samples[32];
+        int n = 0, index = -1;
+        double exposure = t;
+        if (gyro) {
+            if (fscanf(gyro, "%d%lf%d", &index, &exposure, &n) != 3 ||
+                index != ordinal || n < 0 || n > 32) return 5;
+            for (int i=0; i<n; ++i) {
+                PhaseGyro &v = samples[i];
+                if (fscanf(gyro, "%lf%lf%lf", &v.t, &v.y, &v.z) != 3 || v.t > exposure) return 5;
+            }
+        }
         if (ordinal < start_ord) {
             // Прогреваем MetricTrack с начала записи (без чтения кадров), чтобы зафиксировать тот же стартовый ноль JC02.
             metric.update({id, TM_LOST, t, 0.0, 0.0, height, (unsigned)epoch,
@@ -323,6 +343,8 @@ int main(int argc, char **argv)
         trace_set_capture(id);
 
         const double t0 = monotonic_ms();
+        const double rotation = gyro && ortho ? phase_heading_update(heading, exposure,
+            epoch, roll*rad, pitch*rad, valid ? yaw*rad : NAN, samples, n) : 0;
         const cv::Rect spot = m01_spot(gray);
         if (ortho) {
             phase_resize_area(gray, small, ortho_src_size);
@@ -339,15 +361,16 @@ int main(int argc, char **argv)
         const double elapsed_ms = monotonic_ms() - t0;
 
         const auto &s = *tracker_state();
-        g_opt_queue.push_back({id, {s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
+        g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
 
         metric.update({id, s.mode, t, s.X, s.Y, height, (unsigned)epoch,
                        s.mode != TM_LOST && !s.no_height, !!s.initialized,
-                       tilt_t, metric_beam_down(roll * rad, pitch * rad)},
+                       tilt_t, metric_beam_down(roll * rad, pitch * rad), {}, rotation},
                       history, emit_csv);
         processed++;
     }
 
+    if (gyro) fclose(gyro);
     metric.finish(emit_csv);
 
     unsigned char extra = 0;

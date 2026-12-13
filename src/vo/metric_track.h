@@ -23,6 +23,7 @@ struct MetricFrame {
     bool tracked, initialized;
     double tilt_t = NAN, down = NAN; ///< Время углов ФК на плате, с, и вертикальная компонента единичного луча.
     MetricPose pose{}; ///< Поза на момент экспозиции.
+    double rotation = 0; ///< Поправка направления шага ФК в осях трека, рад.
 };
 
 /** @brief Итог решения для одного кадра и накопленный путь после этого решения. */
@@ -84,6 +85,7 @@ private:
     MetricFrame previous{};
     bool have_previous = false;
     std::deque<Step> pending;
+    double height_bias = NAN; ///< Последняя подтверждённая разность высот JC02 и ФК, м.
     MetricResult total;
 };
 

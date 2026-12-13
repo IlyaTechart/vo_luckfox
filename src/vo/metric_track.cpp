@@ -67,7 +67,15 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
              (!previous.tracked && !(predict_phase && previous.initialized))) skip = "new_reference";
     else if (!(focal > 0) || !std::isfinite(focal)) skip = "invalid_focal";
     double fc = have_previous && previous.fc_epoch == frame.fc_epoch ? (previous.fc_m + frame.fc_m) * 0.5 : NAN;
-    pending.push_back({frame,have_previous ? previous.t : frame.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip,
+    double dx = frame.px-previous.px, dy = previous.py-frame.py;
+    if (predict_phase && std::isfinite(frame.rotation) && frame.rotation != 0) {
+        // Поворачиваем только новый шаг. История скорости уже хранится в исправленных осях.
+        const double c = std::cos(frame.rotation), s = std::sin(frame.rotation);
+        const double x = dx*c - dy*s;
+        dy = dx*s + dy*c;
+        dx = x;
+    }
+    pending.push_back({frame,have_previous ? previous.t : frame.t,dx,dy,fc,m01_recent_scale(&laser,frame.t),skip,
                        have_previous && previous.fc_epoch == frame.fc_epoch});
     const auto vertical = project(laser, frame);
     previous = frame;
@@ -83,6 +91,7 @@ void MetricTrack::finish(Writer writer)
     last_ok_t = NAN;
     tilts.clear();
     total.laser_zero_m = NAN;
+    height_bias = NAN;
 }
 
 /** @brief Завершает шаги ровно один раз. Для интерполяции необходим ответ до начала шага.
@@ -117,6 +126,7 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         total.reason = s.skip;
         const auto *sample = right ? right : left;
         const bool first = s.frame.t == start_t;
+        if (!s.same_epoch || (sample && total.laser_session != sample->session)) height_bias = NAN;
         total.laser_session = sample ? sample->session : 0;
         total.laser_seq = sample ? sample->seq : 0;
         double measured_distance = NAN;
@@ -145,6 +155,15 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
             }
             if (!s.skip)
                 total.reason = closing ? "end_of_stream" : right && left ? "laser_rejected" : "laser_unavailable";
+        }
+        // При отказе JC02 используем изменение высоты ФК от последнего совместного замера.
+        if (predict_phase && !s.skip && s.frame.mode == TM_OK && std::isfinite(s.fc_m)) {
+            if (std::isfinite(total.laser_vertical_m) && std::isfinite(total.laser_zero_m))
+                height_bias = total.h-s.fc_m;
+            else if (!closing && left && right && total.h > 0.1 && std::isfinite(height_bias)) {
+                total.h = std::max(0.1, s.fc_m+height_bias);
+                total.src = "fc_corrected";
+            }
         }
         if (!s.skip && std::isfinite(total.h)) {
             const double k = total.h / focal;

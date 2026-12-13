@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 #include "metric_track.h"
+#include "phase_heading.h"
 #include "vo_session.h"
 #include <atomic>
 #include <mutex>
@@ -707,8 +708,10 @@ int main(int argc, char **argv)
     tracker_set_focal(focal);
     MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0, strcmp(engine_name(), "phase") == 0);
     const MetricResult &tk = metric.result();
-    // При записи орто-ФК сохраняем сырые отсчёты для разбора полёта на ПК.
-    if (!rec_dir.empty() && phase_ortho && !strcmp(engine_name(),"phase"))
+    // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
+    PhaseHeading heading{};
+    const bool use_gyro = phase_ortho && mav_yaw && mav_tilt && !strcmp(engine_name(),"phase");
+    if (use_gyro)
         setenv("VO_RECORD_IMU","1",1);
     else
         unsetenv("VO_RECORD_IMU");
@@ -739,7 +742,7 @@ int main(int argc, char **argv)
             return 1;
         }
         fprintf(rec_csv, "frame,t,rec,mode,x,y,psi_deg,points,tracked,inliers,cells,refs,ref_why,noise,feig,fdw,ms_prep,ms_vo,"
-                         "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms,algorithm,phase_response,phase_overlap,phase_crop,phase_psr,phase_ms,initialized,no_height,capture_ns,fc_boot_s,sync_valid,sync_offset_s,sync_rtt_s,sync_epoch,att_boot_ms,pos_boot_ms,att_receive_t,pos_receive_t,att_alignment,pos_alignment,att_used_boot_s,pos_used_boot_s,phase_min_response,result_age_ms\n");
+                         "roll_deg,pitch_deg,yaw_deg,alt_rel_m,mav_age_ms,algorithm,phase_response,phase_overlap,phase_crop,phase_psr,phase_ms,initialized,no_height,capture_ns,fc_boot_s,sync_valid,sync_offset_s,sync_rtt_s,sync_epoch,att_boot_ms,pos_boot_ms,att_receive_t,pos_receive_t,att_alignment,pos_alignment,att_used_boot_s,pos_used_boot_s,phase_min_response,result_age_ms,gyro_rotation_rad\n");
         // Трекер в метрах — отдельный маленький файл: по нему веб-интерфейс строит маршрут.
         track_csv = record_open((rec_dir + "/track.csv").c_str(), "w");
         if (track_csv) {
@@ -956,6 +959,26 @@ int main(int argc, char **argv)
         else
 #endif
             engine_update(gray,t_frame,imu.valid?&imu:NULL,m01_spot(gray));
+        double rotation = 0;
+        if (use_gyro) {
+            // Часы измерения SCALED_IMU и экспозиция должны относиться к одной эпохе ФК.
+            const double boot = t_frame + frame_mav.sync_offset;
+            const bool aligned = imu.valid && frame_mav.sync_valid && boot > 0.1 && boot < 4294967.;
+            FcImuSample raw[32];
+            PhaseGyro samples[32];
+            int n = 0;
+            if (aligned) {
+                const uint32_t end = (uint32_t)(boot*1000.);
+                // Перекрытие учитывает запоздавшие пакеты. Повторные метки отфильтрует интегратор.
+                const double from = std::isfinite(heading.t) ? std::fmin(heading.t,boot-0.08) : boot-0.08;
+                const uint32_t begin = (uint32_t)(1000.*std::fmax(0.,std::fmax(boot-0.2,from)));
+                n = fc_imu_window(frame_mav.sync_epoch,begin,end,raw,32);
+                for (int j=0; j<n; ++j)
+                    samples[j] = {raw[j].ms*0.001, raw[j].gyro[1], raw[j].gyro[2]};
+            }
+            rotation = mav_yaw_sign * phase_heading_update(heading,boot,frame_mav.sync_epoch,
+                frame_mav.roll,frame_mav.pitch,aligned ? frame_mav.yaw : NAN,samples,n);
+        }
         const double result_age_ms = (now_sec() - t_frame)*1000;
         t_vo += now_sec() - t1;
         const TrackerState *state = tracker_state();
@@ -964,7 +987,7 @@ int main(int argc, char **argv)
         const double tilt_t = frame_mav.sync_valid ? t_frame : frame_mav.t_att;
         const double down = has_tilt ? metric_beam_down(frame_mav.roll,frame_mav.pitch) : NAN;
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
-                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down},laser,write_metric);
+                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,{},rotation},laser,write_metric);
         // 4. Отладочное видео (не ждёт кодер).
         if (stream) {
             send_debug_frame(idx, stride, out_w, use_cpu, frame, fps, ms);
@@ -984,7 +1007,7 @@ int main(int argc, char **argv)
                              s.yaw * 57.29578f, s.t_pos > 0 ? cv::format("%.2f", s.alt_rel).c_str() : "",
                              (now_sec() - s.t_att) * 1000);
             }
-            fprintf(rec_csv, "%d,%.4f,%d,%s,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,%s,%.2f,%.3g,%d,%.1f,%.1f,%s,%s,%.4f,%.4f,%.4f,%.2f,%.3f,%d,%d,%llu,%.9f,%d,%.9f,%.6f,%u,%u,%u,%.9f,%.9f,%d,%d,%.9f,%.9f,%.6f,%.3f\n",
+            fprintf(rec_csv, "%d,%.4f,%d,%s,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,%s,%.2f,%.3g,%d,%.1f,%.1f,%s,%s,%.4f,%.4f,%.4f,%.2f,%.3f,%d,%d,%llu,%.9f,%d,%.9f,%.6f,%u,%u,%u,%.9f,%.9f,%d,%d,%.9f,%.9f,%.6f,%.3f,%.9f\n",
                     frame, t_frame, recorded, mn[tr->mode], tr->X, tr->Y, tr->psi * 180 / 3.14159265,
                     tr->points, tr->tracked, tr->m.inliers, tr->cells, tr->refs,
                     (tr->ref_age == 0 || tr->refs != prev_refs) && tr->ref_why ? tr->ref_why : "-", tr->noise, tr->feig, tr->fdw,
@@ -994,7 +1017,7 @@ int main(int argc, char **argv)
                     frame_mav.sync_valid?t_frame+frame_mav.sync_offset:NAN,frame_mav.sync_valid,
                     frame_mav.sync_offset,frame_mav.sync_rtt,frame_mav.sync_epoch,
                     frame_mav.att_boot_ms,frame_mav.pos_boot_ms,frame_mav.t_att,frame_mav.t_pos,
-                    frame_mav.att_alignment,frame_mav.pos_alignment,frame_mav.att_used_boot_s,frame_mav.pos_used_boot_s,tr->phase_min_response,result_age_ms);
+                    frame_mav.att_alignment,frame_mav.pos_alignment,frame_mav.att_used_boot_s,frame_mav.pos_used_boot_s,tr->phase_min_response,result_age_ms,rotation);
             // Снимок трекера для отладочного видео (ПК нарисует его поверх сырого видео тем же кодом, что в вебе).
             SnapExtra ex;
             ex.fps = (float)fps;

@@ -2,6 +2,7 @@
  * @brief Проверка выбора масштаба, запоздалых ответов и завершения очереди.
  */
 #include "../src/vo/metric_track.h"
+#include "../src/vo/phase_heading.h"
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -12,6 +13,52 @@ static std::vector<MetricResult> rows; ///< Записи приложения в
 static void save(const MetricResult &r) { rows.push_back(r); }
 /** @brief Проверка действует и в Release. @param[in] condition Ожидаемое условие. */
 #define check(condition) do { if (!(condition)) { std::fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
+
+/** @brief Проверяет проекцию гироскопа, переход ±π, перекрытие окон и паузы. */
+static void test_phase_heading()
+{
+    const double pi = std::acos(-1.);
+    PhaseHeading heading{};
+    for (int i=0; i<5; ++i) {
+        const double t = 1 + .04*i;
+        const double yaw = std::remainder(pi-.01+.02*i,2*pi);
+        // При таком наклоне GyrY даёт 1 рад/с, тогда как ATT меняется на 0,5 рад/с.
+        PhaseGyro samples[] = {{t-.05,1,0},{t-.01,1,0},{t+.01,0,500}};
+        const double a = phase_heading_update(heading,t,1,pi/6,pi/3,yaw,samples,3);
+        check(std::abs(a - (i>0 ? -.016*(i-1) : 0)) < 1e-9);
+    }
+    const double last = heading.rotation;
+    check(phase_heading_update(heading,1.5,1,0,0,1,nullptr,0)==last);
+    PhaseGyro fresh[] = {{1.52,0,0},{1.56,0,0}};
+    check(std::abs(phase_heading_update(heading,1.56,1,0,0,2,fresh,2)-last)<1e-9);
+    check(phase_heading_update(heading,1.6,2,0,0,2,nullptr,0)==0);
+}
+
+/** @brief Проверяет знак поворота, сохранение длины шага и резервную высоту ФК. */
+static void test_phase_metric()
+{
+    MetricTrack turn(2, false, true);
+    M01History h{};
+    turn.update({0,TM_OK,1,0,0,2,1,true,false},h,nullptr);
+    turn.update({1,TM_OK,1.04,1,0,2,1,true,false,1.04,1,{},std::acos(0.)},h,nullptr);
+    check(std::abs(turn.result().x)<1e-9 && std::abs(turn.result().y-1)<1e-9);
+    check(std::abs(turn.result().dist-1)<1e-9);
+
+    MetricTrack height(100, false, true);
+    auto step = [&](int id, int mm, double fc, unsigned epoch) {
+        const double t = 1+.04*id;
+        h.samples[h.count++] = {t,mm,1,(uint64_t)id+1};
+        height.update({id,TM_OK,t,100.*id,0,fc,epoch,true,false,t,1},h,nullptr);
+        return height.result();
+    };
+    step(0,1000,2,1);
+    check(step(1,1000,2,1).h==0);
+    auto fallback = step(2,-1,4,1);
+    check(fallback.h==1 && !strcmp(fallback.src,"fc_corrected"));
+    step(3,-1,4,2);
+    auto reset = step(4,-1,4,2);
+    check(reset.h==4 && !strcmp(reset.src,"fc_relative"));
+}
 
 /** @brief Проверяет вектор через смену опоры, время прогноза и запрет повторного счёта. */
 static void test_phase_gap()
@@ -135,6 +182,8 @@ static void test_late_laser()
 /** @brief Прогоняет управляемый поток экспозиций и ответов датчиков. @return 0 при успехе. */
 int main()
 {
+    test_phase_heading();
+    test_phase_metric();
     test_phase_gap();
     test_zncc_prediction();
     test_laser_tilt();

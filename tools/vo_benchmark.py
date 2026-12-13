@@ -175,7 +175,39 @@ def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5):
     return start_ord, end_ord
 
 
-def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides):
+def prepare_gyro(flight, out_dir, times):
+    """@brief Сохранить сырые отсчёты IMU0 до каждой экспозиции без расчёта курса.
+    @param flight Каталог исходной записи.
+    @param out_dir Каталог отдельного прогона.
+    @param times Время экспозиций на шкале видео, с.
+    @return Путь к потоку гироскопа либо None для старых полётов.
+    """
+    source = flight / 'flight_controller/imu.csv'
+    if not source.exists():
+        return None
+    with source.open(encoding='utf-8-sig') as stream:
+        fields = next(csv.reader(stream), [])
+    columns = ['video_s', 'imu_instance', 'gyro_y_rad_s', 'gyro_z_rad_s', 'gyro_healthy']
+    if not all(col in fields for col in columns):
+        raise ValueError(f'Неизвестный формат IMU0 в {source}')
+    samples = np.loadtxt(source, delimiter=',', skiprows=1, ndmin=2,
+                         usecols=[fields.index(col) for col in columns])
+    samples = samples[(samples[:, 1] == 0) & (samples[:, 4] == 1)][:, [0, 2, 3]]
+    if (not len(samples) or not np.isfinite(samples).all() or
+            np.any(np.diff(samples[:, 0]) <= 0) or np.any(np.diff(times) < 0)):
+        raise ValueError('Нужны упорядоченные метки времени видео и IMU0')
+    path = out_dir / 'gyro.txt'
+    begin = 0
+    with path.open('w', encoding='ascii') as stream:
+        for i, end in enumerate(np.searchsorted(samples[:, 0], times, side='right')):
+            # После долгой паузы на плате всё равно начинается новая привязка.
+            begin = max(begin, end - 32)
+            print(i, float(times[i]), end-begin, *samples[begin:end].ravel(), file=stream)
+            begin = end
+    return path
+
+
+def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=None):
     """@brief Выполнить повтор на ПК через ffmpeg -> desktop/build/vo_replay.
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -183,6 +215,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides):
     @param start_ord Первый индекс экспозиции.
     @param end_ord Последний индекс экспозиции (включительно).
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
+    @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @return Длительность прогона на стене, с.
     """
     binary = ROOT / 'desktop/build/vo_replay'
@@ -204,6 +237,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides):
         str(binary), str(flight / 'vo.cfg'),
         str(cache_dir / 'meta.txt'), str(cache_dir / 'laser.txt'),
         '--range', str(start_ord), str(end_ord),
+        *(['--gyro', str(gyro)] if gyro else []),
         *overrides,
     ]
     t0 = time.monotonic()
@@ -220,7 +254,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides):
     return time.monotonic() - t0
 
 
-def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000):
+def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000, gyro=None):
     """@brief Выполнить аппаратный повтор на подключённой плате RV1106 по USB (TCP 9000).
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -229,6 +263,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     @param end_ord Последний индекс экспозиции (включительно).
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
     @param port TCP-порт передачи сырых кадров Y на плату.
+    @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @return Кортеж (длительность с, SSH-хост платы, IP платы).
     """
     ctl = ROOT / 'scripts/board_ctl.sh'
@@ -253,12 +288,14 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     subprocess.run([
         'scp', *ssh_opts,
         str(flight / 'vo.cfg'), str(cache_dir / 'meta.txt'), str(cache_dir / 'laser.txt'),
+        *([str(gyro)] if gyro else []),
         f'{host}:/userdata/bench/',
     ], check=True)
 
     remote_args = ' '.join(shlex.quote(x) for x in [
         '/userdata/bench/vo_replay',
         '/userdata/bench/vo.cfg', '/userdata/bench/meta.txt', '/userdata/bench/laser.txt',
+        *(['--gyro', '/userdata/bench/gyro.txt'] if gyro else []),
         '--listen', str(port),
         '--range', str(start_ord), str(end_ord),
         *overrides,
@@ -468,12 +505,13 @@ def main():
         raise RuntimeError('Запрещена запись внутрь папки полёта')
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    gyro = prepare_gyro(flight, out_dir, info['capture_video_s'])
     board_host, board_ip = None, None
     if args.where == 'pc':
-        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides)
+        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=gyro)
     else:
         wall_sec, board_host, board_ip = run_board_replay(
-            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port
+            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port, gyro=gyro
         )
 
     with (out_dir / 'metric.csv').open(encoding='utf-8') as f:
