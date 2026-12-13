@@ -61,10 +61,14 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
     if (!have_previous) start_t = frame.t;
     const char *skip = nullptr;
     if (!frame.tracked) skip = "tracking_lost";
-    else if (!have_previous || !previous.tracked || frame.initialized) skip = "new_reference";
+    // После INIT ФК уже измеряет пару от новой опоры. После обычного LOST
+    // мост может захватывать ранее спрогнозированное движение.
+    else if (!have_previous || frame.initialized ||
+             (!previous.tracked && !(predict_phase && previous.initialized))) skip = "new_reference";
     else if (!(focal > 0) || !std::isfinite(focal)) skip = "invalid_focal";
     double fc = have_previous && previous.fc_epoch == frame.fc_epoch ? (previous.fc_m + frame.fc_m) * 0.5 : NAN;
-    pending.push_back({frame,have_previous ? previous.t : frame.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip});
+    pending.push_back({frame,have_previous ? previous.t : frame.t,frame.px-previous.px,previous.py-frame.py,fc,m01_recent_scale(&laser,frame.t),skip,
+                       have_previous && previous.fc_epoch == frame.fc_epoch});
     const auto vertical = project(laser, frame);
     previous = frame;
     have_previous = true;
@@ -76,7 +80,7 @@ void MetricTrack::finish(Writer writer)
     resolve(M01History{},M01History{},0,true,writer);
     have_previous = false;
     measured.clear();
-    recent_steps.clear();
+    last_ok_t = NAN;
     tilts.clear();
     total.laser_zero_m = NAN;
 }
@@ -149,8 +153,7 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
             measured_distance = std::hypot(s.dx,s.dy)*k;
             total.dist += measured_distance;
         }
-        if (phase_distance) update_phase_distance(s.frame, measured_distance);
-        if (predict_loss) update_prediction(s);
+        if (predict_phase || predict_loss) update_prediction(s);
         total.pose=s.frame.pose;
         total.measured=std::isfinite(measured_distance);
         if (writer) writer(total);
@@ -164,19 +167,27 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
 void MetricTrack::update_prediction(const Step &step)
 {
     const double dt = step.frame.t - step.begin;
-    if (step.frame.initialized || !(dt > 0 && dt <= 0.2)) {
+    // ФК может сменить опору после 200 мс. За пределами десяти периодов
+    // камеры (25 Гц) экстраполяция на манёвре уже ненадёжна.
+    constexpr double max_gap = 0.4; ///< Предельный горизонт прогноза ФК, с.
+    if (predict_phase && (!step.same_epoch || step.frame.t - last_ok_t > max_gap ||
+                          (step.frame.initialized && dt <= 0.2)))
+        measured.clear();
+    if (!(dt > 0) || (!predict_phase && (step.frame.initialized || dt > 0.2))) {
         measured.clear();
         return;
     }
     if (!step.skip && step.frame.mode == TM_OK && std::isfinite(total.h)) {
         const double scale = total.h / focal;
         const double dx = step.dx * scale, dy = step.dy * scale;
-        if (measured.size() == 5) measured.pop_front();
+        last_ok_t = step.frame.t;
+        if (measured.size() == (predict_phase ? 10u : 5u)) measured.pop_front();
         measured.push_back({dx, dy, std::hypot(dx, dy), dt});
         return;
     }
     const bool recovery = step.frame.mode == TM_OK && step.skip && step.frame.tracked;
-    if ((step.frame.mode == TM_LOST || recovery) && !measured.empty()) {
+    if ((step.frame.mode == TM_LOST || recovery) && !measured.empty() &&
+        (!predict_phase || measured.size() >= 2)) {
         MeasuredStep sum{};
         for (const auto &sample : measured) {
             sum.dx += sample.dx;
@@ -192,26 +203,4 @@ void MetricTrack::update_prediction(const Step &step)
         total.reason = "mean_ok_speed";
     }
     if (step.frame.mode != TM_LOST) measured.clear();
-}
-
-void MetricTrack::update_phase_distance(const MetricFrame &frame, double distance)
-{
-    if (frame.initialized) recent_steps.clear();
-    if (!frame.initialized && frame.mode == TM_LOST) {
-        double sum = 0;
-        int count = 0;
-        for (double value : recent_steps) {
-            if (std::isfinite(value)) {
-                sum += value;
-                ++count;
-            }
-        }
-        if (count) {
-            total.dist += sum / count;
-            total.reason = "mean_ok_distance";
-        }
-    }
-    // Прогноз не становится новым измерением и уходит из окна вместе с кадром.
-    recent_steps.push_back(frame.mode == TM_OK ? distance : NAN);
-    if (recent_steps.size() > 10) recent_steps.pop_front();
 }

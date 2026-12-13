@@ -44,9 +44,9 @@ class MetricTrack {
 public:
     /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера.
      * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения.
-     * @param[in] phase Оценивать длину пути ФК на LOST по десяти предшествующим кадрам. */
+     * @param[in] phase Продлевать путь ФК по скорости до короткого разрыва. */
     MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false)
-        : focal(focal_px), predict_loss(predict_zncc), phase_distance(phase) {}
+        : focal(focal_px), predict_loss(predict_zncc), predict_phase(phase) {}
     using Writer = void (*)(const MetricResult &);
     /** @brief Добавляет кадр, завершает готовые шаги в порядке экспозиции.
      * @param[in] frame Новый кадр. @param[in] laser История на момент экспозиции.
@@ -64,22 +64,22 @@ private:
         MetricFrame frame;
         double begin, dx, dy, fc_m, recent_laser_m;
         const char *skip;
+        bool same_epoch; ///< Обе экспозиции относятся к одной эпохе синхронизации.
     };
     struct Tilt { double t, down; };
     std::deque<Tilt> tilts; ///< Углы в шкале CLOCK_MONOTONIC для привязки ответов дальномера.
     M01History project(const M01History &laser, const MetricFrame &frame);
     void resolve(const M01History &laser, const M01History &vertical, double now, bool closing, Writer writer);
     struct MeasuredStep { double dx, dy, distance, dt; }; ///< Метры в осях трека и секунды.
+    /** @brief Обновляет историю скорости или продлевает трек при краткой потере.
+     * @param[in] step Завершённый шаг в порядке экспозиций.
+     */
     void update_prediction(const Step &step);
-    std::deque<MeasuredStep> measured; ///< До пяти последних последовательных измеренных шагов.
+    std::deque<MeasuredStep> measured; ///< Окно подтверждённых шагов, без прогнозов.
     const double focal;
     const bool predict_loss;
-    const bool phase_distance; ///< Оценка только длины пути для ФК.
-    std::deque<double> recent_steps; ///< Измеренные метры либо NaN за последние десять кадров.
-    /** @brief Учитывает измеренный шаг или добавляет среднюю длину при потере.
-     * @param[in] frame Завершаемый кадр. @param[in] distance Длина измеренного шага либо NaN.
-     */
-    void update_phase_distance(const MetricFrame &frame, double distance);
+    const bool predict_phase; ///< Продлевать координаты и путь ФК при короткой паузе.
+    double last_ok_t = NAN; ///< Время последнего измеренного шага ФК, с.
     double start_t = NAN; ///< Время первой экспозиции текущего маршрута.
     MetricFrame previous{};
     bool have_previous = false;

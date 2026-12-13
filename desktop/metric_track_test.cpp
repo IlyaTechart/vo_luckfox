@@ -13,6 +13,35 @@ static void save(const MetricResult &r) { rows.push_back(r); }
 /** @brief Проверка действует и в Release. @param[in] condition Ожидаемое условие. */
 #define check(condition) do { if (!(condition)) { std::fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
 
+/** @brief Проверяет вектор через смену опоры, время прогноза и запрет повторного счёта. */
+static void test_phase_gap()
+{
+    MetricTrack track(2, false, true);
+    M01History laser{};
+    int frame = 0;
+    auto step = [&](double t, double x, bool lost=false, bool init=false, unsigned epoch=1) {
+        track.update({frame++,lost ? TM_LOST : TM_OK,t,x,-x,2,epoch,!lost,init},laser,nullptr);
+        return track.result();
+    };
+    check(step(1,0,true,true).mode == TM_LOST);
+    check(step(1.04,1).measured);
+    step(1.12,3);
+    const auto gap = step(1.36,3,true,true);
+    check(!gap.measured && gap.mode == TM_PRED && std::abs(gap.x-9)<1e-9 &&
+          std::abs(gap.y-9)<1e-9 && std::abs(gap.dist-9*std::sqrt(2.))<1e-9);
+    check(std::abs(step(1.40,4).x-10)<1e-9);
+    check(step(1.44,4,true).mode == TM_PRED);
+    // Мост со старой опоры не должен повторно добавлять уже учтённый шаг.
+    check(std::abs(step(1.48,6).x-12)<1e-9);
+    step(1.52,7);
+    step(1.56,8);
+    check(step(1.80,8,true,true,2).mode == TM_LOST);
+    step(1.84,9,false,false,2);
+    step(1.88,10,false,false,2);
+    check(step(2.12,10,true,true,2).mode == TM_PRED);
+    check(step(2.33,10,true,true,2).mode == TM_LOST);
+}
+
 /** @brief Проверить усреднение по времени, восстановление по старой опоре и сброс истории. */
 static void test_zncc_prediction()
 {
@@ -106,6 +135,7 @@ static void test_late_laser()
 /** @brief Прогоняет управляемый поток экспозиций и ответов датчиков. @return 0 при успехе. */
 int main()
 {
+    test_phase_gap();
     test_zncc_prediction();
     test_laser_tilt();
     test_late_laser();
