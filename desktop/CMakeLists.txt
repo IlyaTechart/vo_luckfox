@@ -128,3 +128,11 @@ add_executable(phase_inertial_test phase_inertial_test.cpp
     ${SRC}/flight_controller/fc_history.cpp ../third_party/bitcraze_ekf/kalman_core.c)
 target_link_libraries(phase_inertial_test pthread m)
 add_test(NAME phase_inertial COMMAND phase_inertial_test)
+
+# vo_replay: единый покадровый повтор бортовой ФК/орто-ФК на ПК (идентичен сборке для RV1106).
+add_executable(vo_replay ../tools/vo_replay.cpp
+    ${SRC}/vo_phase/tracker.cpp ${SRC}/vo_phase/phase_masked.cpp ${SRC}/vo_phase/ortho.cpp ${SRC}/vo_phase/phase_trace.cpp
+    ${SRC}/vo_klt/lens.cpp ${SRC}/vo/metric_track.cpp ${SRC}/hw/m01_scale.c ${SRC}/debug/overlay.cpp)
+target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO)
+target_include_directories(vo_replay PRIVATE ${SRC}/vo_phase ${SRC}/vo ${SRC}/hw ${SRC}/debug ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)

@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""@file vo_benchmark.py
+@brief Эталонный бенчмарк точности VO (цель <= 3% от пройденного пути) на полёте 003 (ПК и плата RV1106).
+
+Строго read-only по отношению к папке полёта video/flights/2026-12-10_17-16-13__003_0101_1200.
+Разбивает активный полёт на 6 последовательных участков по времени. На каждом участке совмещает
+VO и GPS только в начальной точке и по начальному курсу (масштаб = 1.0, без подгонки по участку).
+
+Примеры запуска из корня проекта:
+  tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --tag baseline_pc
+  tools/webui/.venv/bin/python tools/vo_benchmark.py --where board --segment S5 --tag board_check_s5
+  tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --segment S2 --set -phase-width 128
+"""
+import argparse
+import csv
+import json
+import math
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]  ##< Корень репозитория vo_luckfox.
+sys.path.insert(0, str(ROOT / 'tools'))
+from track_compare import read_flight  # noqa: E402
+from webui.flight_timing import interpolate, log_rows, measurement_time, recorded_frames  # noqa: E402
+
+DEFAULT_FLIGHT = ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200'  ##< Эталонный полный полёт.
+WORK_ROOT = ROOT / 'desktop/logs/goal_3pct'  ##< Папка кэша и результатов экспериментов (вне папки полёта).
+TARGET_PCT = 3.0  ##< Целевой порог ошибки положения (% от пути GPS).
+
+## 6 последовательных участков активного полёта 003 (от взлёта 3:28 до снижения перед посадкой 10:38).
+SEGMENTS = {
+    'S1': (208.0, 280.0, 'Взлёт, набор высоты и ранняя прямая (сбросы 4:07)'),
+    'S2': (280.0, 352.0, 'Прямая и вход в дугу (боковой уход 4:41–5:41)'),
+    'S3': (352.0, 424.0, 'Выход из дуги 5:18–6:17 и крейсерский режим'),
+    'S4': (424.0, 496.0, 'Крейсерский участок на высоте 33–38 м'),
+    'S5': (496.0, 568.0, 'Манёвры и разрыв кадров 8:43,1'),
+    'S6': (568.0, 638.0, 'Возвратная прямая 9:50–10:30 и снижение'),
+}
+
+
+def stamp(seconds):
+    """@brief Форматировать секунды видео в M:SS,d. @param seconds Время, с. @return Строка."""
+    minutes, ds = divmod(round(float(seconds) * 10), 600)
+    return f'{minutes}:{ds // 10:02d},{ds % 10}'
+
+
+def board_rotation(board, tr, origin):
+    """@brief Восстановить базовый поворот осей отчёта полёта (без подгонки масштаба).
+    @param board Словарь D из track_compare.html.
+    @param tr Бортовой track.csv.
+    @param origin Начальная метка времени первой экспозиции frames.csv.
+    @return Комплексный единичный множитель поворота.
+    """
+    idx = np.searchsorted(tr['t'], origin + board['t'][0] - 0.00051)
+    sl = slice(idx, idx + len(board['t']))
+    z = tr['x'][sl] + 1j * tr['y'][sl]
+    z -= z[0]
+    ref = np.asarray(board['rx']) + 1j * np.asarray(board['ry'])
+    return np.exp(1j * np.angle(np.vdot(z, ref)))
+
+
+def ensure_flight_cache(flight):
+    """@brief Подготовить неизменяемый кэш meta.txt, laser.txt и шкалы времени вне папки полёта.
+    @param flight Путь к каталогу полёта (только чтение).
+    @return Путь к каталогу кэша и словарь метаданных шкалы.
+    """
+    flight = flight.resolve()
+    cache_dir = WORK_ROOT / '_cache' / flight.name
+    if cache_dir.is_relative_to(flight):
+        raise RuntimeError('Запрещено записывать файлы внутрь папки исходного полёта')
+    meta_path = cache_dir / 'meta.txt'
+    laser_path = cache_dir / 'laser.txt'
+    info_path = cache_dir / 'timeline.json'
+    if meta_path.exists() and laser_path.exists() and info_path.exists():
+        return cache_dir, json.loads(info_path.read_text(encoding='utf-8'))
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    frames = list(log_rows(flight / 'frames.csv'))
+    origin = float(frames[0]['t'])
+    captures = recorded_frames(flight, frames, index_tail=True)
+    heights = {r['frame']: r['frame_fc_m'] for r in log_rows(flight / 'track.csv')}
+    cfg = dict(
+        line.split('#')[0].split()[:2]
+        for line in (flight / 'vo.cfg').read_text(encoding='utf-8').splitlines()
+        if len(line.split('#')[0].split()) >= 2
+    )
+    offset = float(cfg.get('-track-h0', '0.3'))
+
+    sensors = {'ATT': [], 'POS': []}
+    for row in log_rows(flight / 'mav.csv'):
+        kind, t = row['msg'], measurement_time(row)
+        if t is not None and kind in sensors:
+            keys = ('roll_deg', 'pitch_deg', 'yaw_deg') if kind == 'ATT' else ('alt_rel_m',)
+            sensors[kind].append((t, int(row['sync_epoch']), [float(row[k]) for k in keys]))
+    for samples in sensors.values():
+        samples.sort()
+    epochs = sorted({p[1] for p in sensors['ATT']})
+    default_epoch = epochs[0] if epochs else 1
+
+    board = json.JSONDecoder().raw_decode(
+        (flight / 'track_compare.html').read_text(encoding='utf-8').split('const D = ', 1)[1]
+    )[0]
+    tr, tr_origin, _ = read_flight(flight)
+    rot = board_rotation(board, tr, tr_origin)
+
+    capture_times = []
+    with meta_path.open('w', encoding='utf-8') as f:
+        for i, r in enumerate(captures):
+            t = int(r['capture_ns']) * 1e-9
+            capture_times.append(t)
+            if 'sync_valid' in r:
+                angles = [float(r[k] or 'nan') for k in ('roll_deg', 'pitch_deg', 'yaw_deg')]
+                sync = r['sync_valid'] == '1'
+                age = float(r['mav_age_ms'] or 'nan') - float(r['ms_vo'])
+                valid = math.isfinite(angles[0]) and (sync or 0 <= age < 200)
+                tilt_t = t if sync else float(r['att_receive_t'])
+                epoch = int(r['sync_epoch'])
+            else:
+                angles = interpolate(sensors['ATT'], t, 0.2, angular=True)
+                valid = angles is not None
+                angles = angles or [math.nan] * 3
+                epoch, tilt_t = default_epoch, t
+            height = heights.get(r['frame'])
+            if height is None:
+                pos = interpolate(sensors['POS'], t, 0.5)
+                height = max(0.1, pos[0] + offset) if pos else math.nan
+            print(i, r['frame'], f'{t:.9f}', int(valid), *angles, height, epoch, tilt_t, file=f)
+
+    with laser_path.open('w', encoding='utf-8') as f:
+        for r in log_rows(flight / 'range.csv'):
+            if r['result'] in ('ok', 'no_value') and r['ipc_sent'] == '1':
+                print(f"{int(r['mono_ns']) * 1e-9:.9f}", r['mm'], r['session'], r['seq'], file=f)
+
+    board_t = np.asarray(board['t'])
+    board_video = np.asarray(board['video'])
+    cap_rel = np.asarray(capture_times) - origin
+    cap_video = np.interp(cap_rel, board_t, board_video,
+                          left=board_video[0] + (cap_rel[0] - board_t[0]),
+                          right=board_video[-1] + (cap_rel[-1] - board_t[-1]))
+
+    info = {
+        'flight': flight.name,
+        'origin_t': origin,
+        'captures': len(captures),
+        'rot_real': float(rot.real),
+        'rot_imag': float(rot.imag),
+        'rot_deg': float(np.degrees(np.angle(rot))),
+        'capture_video_s': np.round(cap_video, 6).tolist(),
+    }
+    info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+    return cache_dir, info
+
+
+def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5):
+    """@brief Найти диапазон индексов видео [start_ord, end_ord] с прогревом опоры перед началом участка.
+    @param info Словарь timeline.json.
+    @param segment_keys Список имён участков ('S1'..'S6') или ['all'].
+    @param warmup_s Запас времени до начала участка для стабилизации опоры и фильтра наклона, с.
+    @param pad_end_s Запас после конца участка для закрытия буфера MetricTrack, с.
+    @return Пара (start_ord, end_ord).
+    """
+    n = info['captures']
+    if 'all' in segment_keys:
+        return 0, n - 1
+    v = np.asarray(info['capture_video_s'])
+    t_min = min(SEGMENTS[k][0] for k in segment_keys) - warmup_s
+    t_max = max(SEGMENTS[k][1] for k in segment_keys) + pad_end_s
+    start_ord = max(0, int(np.searchsorted(v, t_min, side='left')))
+    end_ord = min(n - 1, int(np.searchsorted(v, t_max, side='right')))
+    return start_ord, end_ord
+
+
+def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides):
+    """@brief Выполнить повтор на ПК через ffmpeg -> desktop/build/vo_replay.
+    @param flight Каталог полёта (только чтение).
+    @param cache_dir Каталог кэша meta.txt и laser.txt.
+    @param out_dir Каталог сохранения metric.csv.
+    @param start_ord Первый индекс экспозиции.
+    @param end_ord Последний индекс экспозиции (включительно).
+    @param overrides Список дополнительных аргументов [-ключ, значение, ...].
+    @return Длительность прогона на стене, с.
+    """
+    binary = ROOT / 'desktop/build/vo_replay'
+    if not binary.exists():
+        raise FileNotFoundError(f'Не найден {binary}; выполните ./desktop/build.sh')
+    vf = (
+        f"select='between(n\\,{start_ord}\\,{end_ord})',extractplanes=y"
+        if (start_ord > 0 or end_ord + 1 < sum(1 for _ in (cache_dir / 'meta.txt').open()))
+        else 'extractplanes=y'
+    )
+    ff_cmd = [
+        'ffmpeg', '-v', 'error', '-threads', '4',
+        '-i', str(flight / 'video.mp4'),
+        '-map', '0:v:0', '-vf', vf,
+        '-fps_mode', 'passthrough', '-pix_fmt', 'gray',
+        '-threads', '1', '-f', 'rawvideo', 'pipe:1',
+    ]
+    vo_cmd = [
+        str(binary), str(flight / 'vo.cfg'),
+        str(cache_dir / 'meta.txt'), str(cache_dir / 'laser.txt'),
+        '--range', str(start_ord), str(end_ord),
+        *overrides,
+    ]
+    t0 = time.monotonic()
+    with subprocess.Popen(ff_cmd, stdout=subprocess.PIPE) as dec, \
+            (out_dir / 'metric.csv').open('w', encoding='utf-8') as out_f, \
+            (out_dir / 'replay.err').open('w', encoding='utf-8') as err_f:
+        try:
+            subprocess.run(vo_cmd, stdin=dec.stdout, stdout=out_f, stderr=err_f, check=True)
+        finally:
+            if dec.stdout:
+                dec.stdout.close()
+        if dec.wait() != 0:
+            raise RuntimeError('Ошибка декодирования ffmpeg на ПК')
+    return time.monotonic() - t0
+
+
+def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000):
+    """@brief Выполнить аппаратный повтор на подключённой плате RV1106 по USB (TCP 9000).
+    @param flight Каталог полёта (только чтение).
+    @param cache_dir Каталог кэша meta.txt и laser.txt.
+    @param out_dir Каталог сохранения metric.csv.
+    @param start_ord Первый индекс экспозиции.
+    @param end_ord Последний индекс экспозиции (включительно).
+    @param overrides Список дополнительных аргументов [-ключ, значение, ...].
+    @param port TCP-порт передачи сырых кадров Y на плату.
+    @return Кортеж (длительность с, SSH-хост платы, IP платы).
+    """
+    ctl = ROOT / 'scripts/board_ctl.sh'
+    host = subprocess.check_output([str(ctl), 'host'], text=True).strip()
+    ip = subprocess.check_output([str(ctl), 'ip'], text=True).strip()
+    subprocess.run([str(ctl), 'ensure-idle'], check=True)
+
+    ssh_opts = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5']
+    subprocess.run(['ssh', *ssh_opts, host, 'mkdir -p /userdata/bench'], check=True)
+    if not (ROOT / 'build/vo_replay').exists():
+        subprocess.run([str(ctl), 'deploy-replay'], check=True)
+    else:
+        # Всегда сверяем контрольную сумму бинарника на плате перед запуском.
+        local_sha = subprocess.check_output(['sha256sum', str(ROOT / 'build/vo_replay')], text=True).split()[0]
+        remote_sha = subprocess.check_output(
+            ['ssh', *ssh_opts, host, 'sha256sum /userdata/bench/vo_replay 2>/dev/null || echo none'],
+            text=True,
+        ).split()[0]
+        if local_sha != remote_sha:
+            subprocess.run(['scp', *ssh_opts, str(ROOT / 'build/vo_replay'), f'{host}:/userdata/bench/vo_replay'], check=True)
+
+    subprocess.run([
+        'scp', *ssh_opts,
+        str(flight / 'vo.cfg'), str(cache_dir / 'meta.txt'), str(cache_dir / 'laser.txt'),
+        f'{host}:/userdata/bench/',
+    ], check=True)
+
+    remote_args = ' '.join(shlex.quote(x) for x in [
+        '/userdata/bench/vo_replay',
+        '/userdata/bench/vo.cfg', '/userdata/bench/meta.txt', '/userdata/bench/laser.txt',
+        '--listen', str(port),
+        '--range', str(start_ord), str(end_ord),
+        *overrides,
+    ])
+
+    vf = f"select='between(n\\,{start_ord}\\,{end_ord})',extractplanes=y"
+    ff_cmd = [
+        'ffmpeg', '-v', 'error', '-threads', '4',
+        '-i', str(flight / 'video.mp4'),
+        '-map', '0:v:0', '-vf', vf,
+        '-fps_mode', 'passthrough', '-pix_fmt', 'gray',
+        '-threads', '1', '-f', 'rawvideo', f'tcp://{ip}:{port}',
+    ]
+
+    t0 = time.monotonic()
+    with (out_dir / 'metric.csv').open('w', encoding='utf-8') as out_f, \
+            (out_dir / 'replay.err').open('w', encoding='utf-8') as err_f:
+        board_proc = subprocess.Popen(
+            ['ssh', *ssh_opts, host, remote_args],
+            stdout=out_f, stderr=err_f,
+        )
+        try:
+            # Ждём открытия слушающего сокета на плате (до 5 с).
+            ready = False
+            for _ in range(50):
+                if board_proc.poll() is not None:
+                    raise RuntimeError('vo_replay на плате завершился до приёма кадров; см. replay.err')
+                err_text = (out_dir / 'replay.err').read_text(encoding='utf-8', errors='replace')
+                if f'listening on TCP port {port}' in err_text:
+                    ready = True
+                    break
+                time.sleep(0.1)
+            if not ready:
+                time.sleep(0.5)
+            subprocess.run(ff_cmd, check=True)
+            if board_proc.wait(timeout=120) != 0:
+                raise RuntimeError('vo_replay на плате вернул ненулевой код; см. replay.err')
+        finally:
+            if board_proc.poll() is None:
+                board_proc.kill()
+                board_proc.wait()
+                subprocess.run([str(ctl), 'ensure-idle'], check=False)
+
+    return time.monotonic() - t0, host, ip
+
+
+def evaluate_segment(board, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, start_v, end_v):
+    """@brief Оценить точность VO на интервале времени видео [start_v, end_v].
+    Правило: общий старт (0,0) и совмещение начального курса в начале участка (масштаб = 1.0).
+    @param board Словарь D из track_compare.html (эталонный GPS и шкала video <-> t).
+    @param vo_t Относительное время кадров VO (t - origin), с.
+    @param vo_xy Комплексные координаты VO в системе карты отчёта.
+    @param vo_dist Накопленная длина пути VO, м.
+    @param vo_modes Массив режимов кадров (0=OK, 1=PRED, 2=LOST).
+    @param vo_ms Массив времени обработки кадра, мс.
+    @param start_v Начало участка по времени видео, с.
+    @param end_v Конец участка по времени видео, с.
+    @return Словарь метрик участка.
+    """
+    b_clock = np.asarray(board['t'])
+    b_video = np.asarray(board['video'])
+    start_c = float(np.interp(start_v, b_video, b_clock))
+    end_c = float(np.interp(end_v, b_video, b_clock))
+    if vo_t[0] > start_c + 0.05 or vo_t[-1] < end_c - 0.05:
+        raise ValueError(f'Прогон не покрывает участок [{start_v}, {end_v}] с')
+
+    grid_v = np.r_[start_v, b_video[(start_v < b_video) & (b_video < end_v)], end_v]
+    grid_c = np.interp(grid_v, b_video, b_clock)
+
+    gps_t = np.asarray(board['gt'])
+    gps_v = np.interp(gps_t, b_clock, b_video)
+    gps_full = np.asarray(board['gx']) + 1j * np.asarray(board['gy'])
+
+    gps = np.interp(grid_v, gps_v, gps_full)
+    vo = np.interp(grid_c, vo_t, vo_xy)
+    gps -= gps[0]
+    vo -= vo[0]
+
+    # Единое правило начального курса: первая точка >= 1 с от старта участка, где оба трека отошли >= 5 м.
+    candidates = np.flatnonzero((grid_v >= start_v + 1.0) & (np.abs(gps) >= 5.0) & (np.abs(vo) >= 5.0))
+    if not candidates.size:
+        raise ValueError(f'На участке [{start_v}, {end_v}] недостаточно движения (>=5 м) для привязки начального курса')
+    i_align = int(candidates[0])
+    align_angle = float(np.angle(gps[i_align] / vo[i_align]))
+    vo_aligned = vo * np.exp(1j * align_angle)
+
+    keep_gps = (gps_v > start_v) & (gps_v < end_v)
+    gt_seg = np.r_[start_v, gps_v[keep_gps], end_v]
+    gz_seg = np.interp(gt_seg, gps_v, gps_full) - np.interp(start_v, gps_v, gps_full)
+    gps_dist_m = float(np.sum(np.abs(np.diff(gz_seg))))
+    vo_dist_m = float(np.interp(end_c, vo_t, vo_dist) - np.interp(start_c, vo_t, vo_dist))
+
+    knots = np.union1d(grid_v, gt_seg)
+    err_vec = np.interp(knots, grid_v, vo_aligned) - np.interp(knots, gt_seg, gz_seg)
+    err_abs = np.abs(err_vec)
+    integral = float(np.sum(
+        np.diff(knots) * (err_abs[:-1] ** 2 + err_abs[1:] ** 2 + (err_vec[:-1].conj() * err_vec[1:]).real) / 3.0
+    ))
+    rmse_m = math.sqrt(integral / (end_v - start_v))
+    max_err_m = float(np.max(err_abs))
+    end_err_m = float(err_abs[-1])
+
+    frame_mask = (vo_t >= start_c) & (vo_t <= end_c)
+    seg_modes = vo_modes[frame_mask]
+    seg_ms = vo_ms[frame_mask]
+    n_frames = int(len(seg_modes))
+    ok_pct = 100.0 * float(np.sum(seg_modes == 0)) / max(1, n_frames)
+
+    rmse_pct = 100.0 * rmse_m / gps_dist_m
+    max_pct = 100.0 * max_err_m / gps_dist_m
+    end_pct = 100.0 * end_err_m / gps_dist_m
+    len_err_pct = 100.0 * (vo_dist_m - gps_dist_m) / gps_dist_m
+
+    return {
+        'span_video_s': [start_v, end_v],
+        'span_label': f'{stamp(start_v)}–{stamp(end_v)}',
+        'align_after_s': round(float(grid_v[i_align] - start_v), 2),
+        'align_deg': round(math.degrees(align_angle), 3),
+        'frames': n_frames,
+        'ok_pct': round(ok_pct, 2),
+        'gps_m': round(gps_dist_m, 2),
+        'vo_m': round(vo_dist_m, 2),
+        'len_err_pct': round(len_err_pct, 2),
+        'rmse_m': round(rmse_m, 2),
+        'rmse_pct': round(rmse_pct, 2),
+        'max_err_m': round(max_err_m, 2),
+        'max_err_pct': round(max_pct, 2),
+        'end_err_m': round(end_err_m, 2),
+        'end_err_pct': round(end_pct, 2),
+        'ms_mean': round(float(np.mean(seg_ms)), 3) if len(seg_ms) else 0.0,
+        'ms_p95': round(float(np.percentile(seg_ms, 95)), 3) if len(seg_ms) else 0.0,
+        'ms_max': round(float(np.max(seg_ms)), 3) if len(seg_ms) else 0.0,
+        'pass_3pct': bool(rmse_pct <= TARGET_PCT and end_pct <= TARGET_PCT),
+    }
+
+
+def format_markdown_table(summary):
+    """@brief Сформировать читаемую Markdown-таблицу результатов прогона.
+    @param summary Итоговый словарь прогона.
+    @return Текст отчёта в формате Markdown.
+    """
+    lines = [
+        f"## Прогон `{summary['tag']}` ({summary['where']})",
+        f"- Полёт: `{summary['flight']}` | Настройки сверх `vo.cfg`: `{ ' '.join(summary['overrides']) or '(штатные)' }`",
+        f"- Время прогона: `{summary['wall_sec']:.1f} с` | Обработано кадров: `{summary['processed_frames']}`",
+        "",
+        "| Участок | Интервал | GPS, м | VO, м | ΔДлина, % | Курс0, ° | OK, % | RMSE, м (%) | В конце, м (%) | мс (ср / p95) | <= 3% |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+    ]
+    for key, m in summary['segments'].items():
+        status = 'PASS' if m['pass_3pct'] else 'FAIL'
+        lines.append(
+            f"| **{key}** | {m['span_label']} | {m['gps_m']:.1f} | {m['vo_m']:.1f} | {m['len_err_pct']:+.2f}% | "
+            f"{m['align_deg']:+.2f}° | {m['ok_pct']:.1f}% | "
+            f"{m['rmse_m']:.1f} (**{m['rmse_pct']:.2f}%**) | {m['end_err_m']:.1f} (**{m['end_err_pct']:.2f}%**) | "
+            f"{m['ms_mean']:.2f} / {m['ms_p95']:.2f} | {status} |"
+        )
+    agg = summary['aggregate']
+    lines.extend([
+        "",
+        f"**Итог по участкам:** пройдено `<= {TARGET_PCT:.1f}%`: **{agg['passed_count']}/{agg['total_segments']}** | "
+        f"Худший RMSE: **{agg['worst_rmse_pct']:.2f}%** | Худший финиш участка: **{agg['worst_end_pct']:.2f}%** | "
+        f"Медиана финиша: **{agg['median_end_pct']:.2f}%**",
+    ])
+    return '\n'.join(lines) + '\n'
+
+
+def main():
+    """@brief Точка входа CLI эталонного бенчмарка."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--flight', type=Path, default=DEFAULT_FLIGHT, help='Путь к эталонному полёту (только чтение)')
+    ap.add_argument('--where', choices=('pc', 'board'), default='pc', help='Где исполнять трекер: pc или board (RV1106)')
+    ap.add_argument('--segment', default='all',
+                    help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
+    ap.add_argument('--tag', default='', help='Короткое имя прогона для папки логов')
+    ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
+    ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
+                    help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
+    args = ap.parse_args()
+
+    flight = args.flight.resolve()
+    if not (flight / 'video.mp4').exists():
+        raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
+
+    if args.segment == 'all':
+        seg_keys = list(SEGMENTS.keys())
+        run_all = True
+    else:
+        seg_keys = [s.strip() for s in args.segment.split(',') if s.strip()]
+        for k in seg_keys:
+            if k not in SEGMENTS:
+                raise ValueError(f'Неизвестный участок {k}; допустимы: all или {", ".join(SEGMENTS)}')
+        run_all = False
+
+    overrides = []
+    for k, v in args.set:
+        key = k if k.startswith('-') else f'-{k}'
+        overrides.extend([key, v])
+
+    cache_dir, info = ensure_flight_cache(flight)
+    start_ord, end_ord = ordinal_range_for_segments(info, ['all'] if run_all else seg_keys)
+
+    stamp_str = time.strftime('%Y%m%d_%H%M%S')
+    tag = args.tag or f"{args.where}_{'all' if run_all else '-'.join(seg_keys)}_{stamp_str}"
+    out_dir = WORK_ROOT / 'runs' / tag
+    if out_dir.resolve().is_relative_to(flight):
+        raise RuntimeError('Запрещена запись внутрь папки полёта')
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    board_host, board_ip = None, None
+    if args.where == 'pc':
+        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides)
+    else:
+        wall_sec, board_host, board_ip = run_board_replay(
+            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port
+        )
+
+    with (out_dir / 'metric.csv').open(encoding='utf-8') as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise RuntimeError('metric.csv пуст')
+
+    origin = info['origin_t']
+    rot = complex(info['rot_real'], info['rot_imag'])
+    vo_t = np.array([float(r['t']) - origin for r in rows])
+    vo_raw = np.array([complex(float(r['x']), float(r['y'])) for r in rows])
+    vo_xy = (vo_raw - vo_raw[0]) * rot
+    vo_dist = np.array([float(r['dist']) for r in rows])
+    vo_modes = np.array([int(r['mode']) for r in rows])
+    vo_ms = np.array([float(r['ms']) for r in rows])
+
+    board_data = json.JSONDecoder().raw_decode(
+        (flight / 'track_compare.html').read_text(encoding='utf-8').split('const D = ', 1)[1]
+    )[0]
+
+    evaluated = {}
+    for k in seg_keys:
+        a, b, desc = SEGMENTS[k]
+        m = evaluate_segment(board_data, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, a, b)
+        m['description'] = desc
+        evaluated[k] = m
+
+    if run_all:
+        full_a = SEGMENTS['S1'][0]
+        full_b = SEGMENTS['S6'][1]
+        m_full = evaluate_segment(board_data, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, full_a, full_b)
+        m_full['description'] = 'Весь активный полёт S1..S6 (общий старт и начальный курс на взлёте)'
+        evaluated['FULL'] = m_full
+
+    only_segs = [evaluated[k] for k in seg_keys]
+    summary = {
+        'tag': tag,
+        'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
+        'flight': flight.name,
+        'ordinal_range': [start_ord, end_ord],
+        'processed_frames': len(rows),
+        'overrides': overrides,
+        'wall_sec': round(wall_sec, 2),
+        'segments': evaluated,
+        'aggregate': {
+            'total_segments': len(only_segs),
+            'passed_count': sum(1 for m in only_segs if m['pass_3pct']),
+            'worst_rmse_pct': max(m['rmse_pct'] for m in only_segs),
+            'worst_end_pct': max(m['end_err_pct'] for m in only_segs),
+            'median_rmse_pct': round(float(np.median([m['rmse_pct'] for m in only_segs])), 2),
+            'median_end_pct': round(float(np.median([m['end_err_pct'] for m in only_segs])), 2),
+            'mean_ms': round(float(np.mean(vo_ms)), 3),
+            'p95_ms': round(float(np.percentile(vo_ms, 95)), 3),
+            'max_ms': round(float(np.max(vo_ms)), 3),
+        },
+    }
+
+    (out_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    md = format_markdown_table(summary)
+    (out_dir / 'report.md').write_text(md, encoding='utf-8')
+    print(md)
+    print(f'Артефакты прогона сохранены в: {out_dir}')
+
+
+if __name__ == '__main__':
+    main()

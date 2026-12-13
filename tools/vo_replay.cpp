@@ -1,0 +1,359 @@
+/**
+ * @file vo_replay.cpp
+ * @brief Единый покадровый повтор бортового VO (орто-ФК / обычная ФК) для ПК и платы RV1106.
+ *
+ * Читает настройки из vo.cfg (плюс необязательные переопределения -ключ значение из командной строки),
+ * расписание экспозиций и телеметрию контроллера из meta.txt, поток дальномера из laser.txt
+ * и сырые кадры яркости Y 1920x1080 из stdin либо по TCP (--listen ПОРТ на плате).
+ * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
+ *
+ * Запуск на ПК:
+ *   ./desktop/build/vo_replay vo.cfg meta.txt laser.txt [--range A B] [-ключ значение ...] < raw_y
+ * Запуск на плате RV1106:
+ *   /userdata/bench/vo_replay vo.cfg meta.txt laser.txt --listen 9000 [--range A B] [-ключ значение ...]
+ */
+#include "tracker.h"
+#include "phase_masked.h"
+#include "phase_size.h"
+#include "ortho.h"
+#include "laser_spot.h"
+#include "capture_id.h"
+#include "metric_track.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/// Текущие оптические показатели кадра для совместной записи с выходом MetricTrack.
+struct FrameOptical {
+    double px_x = 0;   ///< Накопленная координата X трекера в пикселях.
+    double px_y = 0;   ///< Накопленная координата Y трекера в пикселях.
+    double psi = 0;    ///< Внутренний курс трекера, рад.
+    double resp = 0;   ///< Отклик корреляции на кадре.
+    double ms = 0;     ///< Время обработки кадра (уменьшение + трекер), мс.
+};
+
+static std::deque<std::pair<int, FrameOptical>> g_opt_queue; ///< Очередь оптических величин по id экспозиции (MetricTrack буферизует шаги в ожидании лазера).
+static int g_min_emit_id = -1; ///< Минимальный id кадра для печати в stdout при частичном прогоне --range.
+
+/**
+ * @brief Монотонное время в миллисекундах для замера скорости на ПК и RV1106.
+ * @return Время CLOCK_MONOTONIC, мс.
+ */
+static double monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+/**
+ * @brief Гарантированно прочитать ровно size байт из файлового дескриптора (труба или TCP-сокет).
+ * @param fd Дескриптор потока кадров.
+ * @param dst Буфер назначения.
+ * @param size Число байт (размер плоскости Y).
+ * @return true, если прочитан полный кадр; false при ошибке или раннем EOF.
+ */
+static bool read_exact(int fd, unsigned char *dst, size_t size)
+{
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = read(fd, dst + done, size - done);
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+/**
+ * @brief Открыть слушающий TCP-сокет и дождаться одного входящего подключения с ПК.
+ * @param port TCP-порт (обычно 9000).
+ * @return Дескриптор клиентского сокета или -1 при ошибке.
+ */
+static int accept_one_tcp(int port)
+{
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return -1;
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(srv, 1) < 0) {
+        close(srv);
+        return -1;
+    }
+    fprintf(stderr, "vo_replay: listening on TCP port %d\n", port);
+    int cli = accept(srv, nullptr, nullptr);
+    close(srv);
+    return cli;
+}
+
+/**
+ * @brief Применить один ключ конфигурации (как из vo.cfg, так и из командной строки).
+ * @param key Имя ключа с ведущим дефисом (например, "-phase-ortho").
+ * @param value Строковое значение ключа.
+ * @param camera Выбранный профиль камеры ("imx290" или "imx462").
+ * @param ortho Флаг ортопроекции ФК.
+ * @param undistort Флаг коррекции дисторсии обычной ФК.
+ * @param lens_imx290 Строка профиля объектива IMX290.
+ * @param lens_imx462 Строка профиля объектива IMX462.
+ * @param hfov_imx290 Горизонтальный угол обзора IMX290, градусы.
+ * @param hfov_imx462 Горизонтальный угол обзора IMX462, градусы.
+ * @return true при корректном значении.
+ */
+static bool apply_setting(const std::string &key, const std::string &value,
+                          std::string &camera, bool &ortho, bool &undistort,
+                          std::string &lens_imx290, std::string &lens_imx462,
+                          double &hfov_imx290, double &hfov_imx462)
+{
+    if (tracker_option(key.c_str(), value.c_str()) < 0) return false;
+    if (key == "-camera") camera = value;
+    else if (key == "-phase-ortho") ortho = (value == "1");
+    else if (key == "-phase-undistort") undistort = (value == "1");
+    else if (key == "-klt-lens-imx290") lens_imx290 = value;
+    else if (key == "-klt-lens-imx462") lens_imx462 = value;
+    else if (key == "-cam-hfov-imx290") hfov_imx290 = std::stod(value);
+    else if (key == "-cam-hfov") hfov_imx462 = std::stod(value);
+    return true;
+}
+
+/**
+ * @brief Вывести строку CSV с итоговым метрическим и оптическим состоянием кадра.
+ * @param r Результат MetricTrack для кадра.
+ */
+static void emit_csv(const MetricResult &r)
+{
+    if (g_min_emit_id >= 0 && r.frame < g_min_emit_id) return;
+    FrameOptical opt{};
+    while (!g_opt_queue.empty() && g_opt_queue.front().first != r.frame) {
+        g_opt_queue.pop_front();
+    }
+    if (!g_opt_queue.empty() && g_opt_queue.front().first == r.frame) {
+        opt = g_opt_queue.front().second;
+        g_opt_queue.pop_front();
+    }
+    printf("%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f\n",
+           r.frame, r.t, r.x, r.y, r.dist, r.mode, r.h, r.reason,
+           opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms);
+}
+
+/**
+ * @brief Точка входа покадрового повтора VO.
+ * @param argc Число аргументов.
+ * @param argv vo.cfg, meta.txt, laser.txt и необязательные флаги/переопределения.
+ * @return 0 при успешной обработке всех ожидаемых кадров.
+ */
+int main(int argc, char **argv)
+{
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--listen PORT] [--range START END] [-key val ...]\n", argv[0]);
+        return 1;
+    }
+
+    int listen_port = 0;
+    int start_ord = 0;
+    int end_ord = 2000000000;
+    std::vector<std::pair<std::string, std::string>> overrides;
+
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
+            listen_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--range") == 0 && i + 2 < argc) {
+            start_ord = atoi(argv[++i]);
+            end_ord = atoi(argv[++i]);
+        } else if (argv[i][0] == '-' && i + 1 < argc) {
+            std::string k = argv[i];
+            if (k.size() > 2 && k[0] == '-' && k[1] == '-') k.erase(0, 1);
+            overrides.emplace_back(k, argv[++i]);
+        } else {
+            fprintf(stderr, "vo_replay: unknown or incomplete option '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+
+    std::ifstream cfg(argv[1]), laser(argv[3]);
+    FILE *meta = fopen(argv[2], "r");
+    if (!cfg || !meta || !laser || start_ord < 0 || end_ord < start_ord) {
+        fprintf(stderr, "vo_replay: failed to open input files or invalid range\n");
+        return 2;
+    }
+
+    cv::setNumThreads(1);
+
+    std::string camera = "imx290";
+    bool ortho = false;
+    bool undistort = false;
+    std::string lens_imx290 = "0", lens_imx462 = "0";
+    double hfov_imx290 = 83.0, hfov_imx462 = 90.0;
+
+    for (std::string line, key, value; std::getline(cfg, line);) {
+        std::istringstream tokens(line.substr(0, line.find('#')));
+        if (!(tokens >> key >> value)) continue;
+        if (key.size() > 2 && key[0] == '-' && key[1] == '-') key.erase(0, 1);
+        if (!apply_setting(key, value, camera, ortho, undistort,
+                           lens_imx290, lens_imx462, hfov_imx290, hfov_imx462)) {
+            fprintf(stderr, "vo_replay: invalid setting %s %s\n", key.c_str(), value.c_str());
+            return 3;
+        }
+    }
+    for (const auto &kv : overrides) {
+        if (!apply_setting(kv.first, kv.second, camera, ortho, undistort,
+                           lens_imx290, lens_imx462, hfov_imx290, hfov_imx462)) {
+            fprintf(stderr, "vo_replay: invalid override %s %s\n", kv.first.c_str(), kv.second.c_str());
+            return 3;
+        }
+    }
+
+    const bool is_imx290 = (camera == "imx290");
+    const double hfov = is_imx290 ? hfov_imx290 : hfov_imx462;
+    const std::string &lens_str = is_imx290 ? lens_imx290 : lens_imx462;
+    if (!(hfov > 0.0 && hfov < 180.0)) return 3;
+
+    phase_ortho_lens = KltLens{};
+    phase_rectify_lens = KltLens{};
+    if (ortho) {
+        if (!klt_lens_parse(lens_str.c_str(), phase_ortho_lens) || phase_ortho_lens.fx <= 0) {
+            fprintf(stderr, "vo_replay: valid lens profile required for -phase-ortho 1\n");
+            return 3;
+        }
+    } else if (undistort && lens_str != "0") {
+        if (!klt_lens_parse(lens_str.c_str(), phase_rectify_lens)) {
+            fprintf(stderr, "vo_replay: invalid lens profile for -phase-undistort 1\n");
+            return 3;
+        }
+    }
+
+    const double focal = 960.0 / tan(hfov * CV_PI / 360.0);
+    tracker_params()->imu_axes = ImuAxes::BodyFRD;
+    tracker_reset();
+    tracker_set_focal(focal);
+
+    // predict_zncc=false, phase=true — штатный режим MetricTrack для фазовой корреляции.
+    MetricTrack metric(focal, false, true);
+    M01Reading reading{};
+    M01History history{};
+    auto read_laser = [&]() {
+        return bool(laser >> reading.t >> reading.mm >> reading.session >> reading.seq);
+    };
+    bool has_laser = read_laser();
+
+    int stream_fd = STDIN_FILENO;
+    if (listen_port > 0) {
+        stream_fd = accept_one_tcp(listen_port);
+        if (stream_fd < 0) {
+            fprintf(stderr, "vo_replay: TCP accept failed on port %d\n", listen_port);
+            fclose(meta);
+            return 4;
+        }
+    }
+
+    cv::Mat gray(1080, 1920, CV_8UC1), mid, small;
+    const cv::Size ortho_src_size = phase_source_size(gray.size(), tracker_params()->phase_width);
+    const cv::Size regular_size = phase_copy_size(gray.size(), tracker_params()->phase_width);
+
+    int ordinal = 0, id = 0, valid = 0, epoch = 0, count = 0, processed = 0;
+    double t = 0, roll = 0, pitch = 0, yaw = 0, height = 0, tilt_t = 0;
+    double continuous_yaw = NAN;
+
+    puts("frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms");
+
+    while (fscanf(meta, "%d%d%lf%d%lf%lf%lf%lf%d%lf",
+                  &ordinal, &id, &t, &valid, &roll, &pitch, &yaw, &height, &epoch, &tilt_t) == 10) {
+        if (ordinal != count++) {
+            fclose(meta);
+            if (listen_port > 0) close(stream_fd);
+            return 5;
+        }
+
+        // Продвигаем историю дальномера до момента экспозиции (включая кадры до start_ord, чтобы сохранился стартовый ноль).
+        while (has_laser && reading.t <= t) {
+            if (history.count && history.samples[history.count - 1].session != reading.session)
+                history.count = 0;
+            if (history.count == M01_HISTORY_SIZE) {
+                std::move(history.samples + 1, history.samples + history.count, history.samples);
+                --history.count;
+            }
+            history.samples[history.count++] = reading;
+            has_laser = read_laser();
+        }
+
+        const double rad = CV_PI / 180.0;
+        if (valid) {
+            continuous_yaw = std::isfinite(continuous_yaw)
+                ? continuous_yaw + std::remainder(yaw - continuous_yaw, 360.0)
+                : yaw;
+        }
+
+        if (ordinal < start_ord) {
+            // Прогреваем MetricTrack с начала записи (без чтения кадров), чтобы зафиксировать тот же стартовый ноль JC02.
+            metric.update({id, TM_LOST, t, 0.0, 0.0, height, (unsigned)epoch,
+                           false, false, tilt_t, metric_beam_down(roll * rad, pitch * rad)},
+                          history, nullptr);
+            continue;
+        }
+        if (ordinal > end_ord) continue;
+
+        if (ordinal == start_ord) g_min_emit_id = id;
+
+        if (!read_exact(stream_fd, gray.data, gray.total())) {
+            fprintf(stderr, "vo_replay: premature EOF on frame ordinal %d (id %d)\n", ordinal, id);
+            fclose(meta);
+            if (listen_port > 0) close(stream_fd);
+            return 6;
+        }
+
+        ImuSample imu{valid, roll * rad, pitch * rad, continuous_yaw * rad};
+        trace_set_capture(id);
+
+        const double t0 = monotonic_ms();
+        const cv::Rect spot = m01_spot(gray);
+        if (ortho) {
+            cv::resize(gray, small, ortho_src_size, 0, 0, cv::INTER_AREA);
+        } else {
+            // Двухступенчатое приближение RGA 1920x1080 -> 320x180 -> 64x36 (см. docs/flight_replay.md).
+            if (regular_size.width == 64 && regular_size.height == 36) {
+                cv::resize(gray, mid, cv::Size(320, 180), 0, 0, cv::INTER_AREA);
+                cv::resize(mid, small, regular_size, 0, 0, cv::INTER_AREA);
+            } else {
+                cv::resize(gray, small, regular_size, 0, 0, cv::INTER_AREA);
+            }
+        }
+        phase_update_prepared(small, gray.size(), t, valid ? &imu : nullptr, spot);
+        const double elapsed_ms = monotonic_ms() - t0;
+
+        const auto &s = *tracker_state();
+        g_opt_queue.push_back({id, {s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
+
+        metric.update({id, s.mode, t, s.X, s.Y, height, (unsigned)epoch,
+                       s.mode != TM_LOST && !s.no_height, !!s.initialized,
+                       tilt_t, metric_beam_down(roll * rad, pitch * rad)},
+                      history, emit_csv);
+        processed++;
+    }
+
+    metric.finish(emit_csv);
+
+    unsigned char extra = 0;
+    const bool at_eof = (read(stream_fd, &extra, 1) == 0);
+    if (listen_port > 0) close(stream_fd);
+    const bool ok = (processed > 0 && feof(meta) && at_eof && fflush(stdout) == 0);
+    fclose(meta);
+    return ok ? 0 : 7;
+}

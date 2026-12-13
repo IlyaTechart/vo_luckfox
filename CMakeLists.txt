@@ -131,6 +131,14 @@ target_link_libraries(mav_test pthread)
 # Замер приёма кадров по сети (TCP без шифрования): кадров/с, Мбит/с, загрузка процессора. Отправитель: tools/tcp_send.py
 add_executable(tcp_bench tools/tcp_bench.cpp)
 
+# vo_replay: покадровый повтор бортовой ФК/орто-ФК на плате RV1106 (вход кадров по TCP --listen 9000 или stdin).
+add_executable(vo_replay tools/vo_replay.cpp
+    src/vo_phase/tracker.cpp src/vo_phase/phase_masked.cpp src/vo_phase/ortho.cpp src/vo_phase/phase_trace.cpp
+    src/vo_klt/lens.cpp src/vo/metric_track.cpp src/hw/m01_scale.c src/debug/overlay.cpp)
+target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO)
+target_include_directories(vo_replay PRIVATE src/vo_phase src/vo src/hw src/debug)
+target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
+
 add_executable(rangefinder src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
 add_dependencies(vo rangefinder)
 add_dependencies(m01_test rangefinder)
