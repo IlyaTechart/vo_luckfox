@@ -52,6 +52,7 @@ third_party/          opencv-mobile 4.13 (static): core imgproc features2d video
 
 | Документ | Когда читать |
 |---|---|
+| `docs/HANDOFF_CHATGPT_3PCT.md`, `docs/goal_3pct.md` | **автономная задача `<= 3%` пути**: ТЗ, Baseline по 6 участкам полёта 003, очередь гипотез и команды бенчмарка |
 | `docs/findings.md` | **перед** выбором настроек, переборов, следующих шагов: действующие выводы экспериментов |
 | `docs/journal.md` | история этапов: что делали, замеры, грабли по датам (большой — искать по слову) |
 | [Правила повтора полёта на ПК](docs/flight_replay.md) | Перед сравнением ПК с бортовым VO и перед прогоном с моделью времени RV1106. |
@@ -71,6 +72,8 @@ BUILD_TYPE=Release ./scripts/build.sh   # сборка для платы (vo, vo
 ./scripts/synth_usb.sh [снимок|cfg] [ключи]   # стенд, но трекер — на плате по USB (~30 кадров/с)
 ./scripts/webui.sh                      # веб-интерфейс http://localhost:8080 (после правки app.py — перезапустить)
 ./scripts/flight.sh install|on|off|status|list|get N   # запись полёта на плате (docs/flight.md)
+./scripts/board_ctl.sh status|ensure-idle|deploy-replay # менеджер платы RV1106 (Ultra W / Zero) для тестов
+tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc|board   # эталонный бенчмарк <= 3% по 6 участкам полёта 003
 ```
 
 ## Плата: доступ
