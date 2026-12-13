@@ -50,7 +50,7 @@ p{margin:8px 0}
 </head>
 <body>
 <main>
-<small>Полёт __FLIGHT__ · ПК · орто-ФК 64×36 · IMU0 и поправка высоты</small>
+<small>Полёт __FLIGHT__ · __HOST__ · орто-ФК 64×36 · IMU0 и поправка высоты</small>
 <div class="row"><h1>GPS и визуальная одометрия</h1><span class="badge" id="score"></span></div>
 <nav id="views" aria-label="Выбор участка"></nav>
 <p id="rule"></p>
@@ -81,8 +81,8 @@ p{margin:8px 0}
 <h2>Результаты по участкам</h2>
 <p class="hint">Для каждого участка отдельно совмещены старт и начальное направление. Допуск для RMSE и ошибки в конце составляет 3% от пути GPS на участке.</p>
 <div style="overflow:auto"><table><thead><tr><th>Участок</th><th>Видео</th><th>Путь GPS</th><th>Путь VO</th><th>RMSE</th><th>В конце</th><th>Максимум</th><th>Допуск</th></tr></thead><tbody id="results"></tbody></table></div>
-<p>Это офлайн-пересчёт сохранённых шагов ФК на ПК. Поворот шага скорректирован по разнице курса контроллера и интеграла гироскопа IMU0 из 00000056.BIN. Вес 0,8 выбран на этом полёте. Интерполяция использует отсчёты до и после экспозиции.</p>
-<p>При отклонении измерения лазера учтена последняя подтверждённая разность высот лазера и контроллера. GPS используется для сравнения и начального совмещения. Масштаб равен единице. Этот вариант ещё не проверен в реальном времени на RV1106.</p>
+<p>__METHOD__</p>
+<p>Поворот шага учитывает разницу между изменением курса контроллера и интегралом гироскопа IMU0 из 00000056.BIN. Вес 0,8 выбран на этом полёте. При отказе дальномера учитывается последняя подтверждённая разность высот JC02 и контроллера. GPS используется для оценки и начального совмещения. Масштаб равен единице.</p>
 </section>
 </main>
 <script>
@@ -156,7 +156,8 @@ function show(key){
   const i=previous>=t[0] && previous<=t.at(-1)?lower(previous):peak;
   for(const btn of el('views').children)btn.setAttribute('aria-pressed',btn.dataset.key===key);
   for(const row of el('results').children)row.classList.toggle('active',row.dataset.key===key);
-  el('rule').textContent=s.span_label+' · '+(key==='FULL'?'Единый старт и одно совмещение курса на весь маршрут.':'Собственный старт и начальный курс участка '+key+'.')+' Масштаб 1:1.';
+  el('rule').textContent=s.span_label+' · '+(key==='FULL'?'Единый старт и одно совмещение курса на весь маршрут.':'Собственный старт и начальный курс участка '+key+'.')+
+    ' Для совмещения в осях отчёта VO повёрнут на '+s.align_deg.toFixed(2).replace('.',',')+'°. Масштаб 1:1.';
   el('metrics').innerHTML=[['Путь GPS',s.gps_m],['Путь VO',s.vo_m],['RMSE положения',s.rmse_m,s.rmse_pct],
     ['Расхождение в конце',s.end_err_m,s.end_err_pct]].map(([label,m,p])=>
     '<div><small>'+label+'</small><b>'+meters(m)+(p==null?'':' <span>'+pct(p)+'</span>')+'</b></div>').join('');
