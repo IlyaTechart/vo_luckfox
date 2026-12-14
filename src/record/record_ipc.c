@@ -1,8 +1,10 @@
 /** @file record_ipc.c
- * @brief Приём журналов двух служб в общий API записи при vo -rec-sensors 1. */
+ * @brief Приём журналов двух служб в общий API записи при vo -rec. */
 #define _GNU_SOURCE
 #include "record_ipc.h"
 #include "record_io.h"
+#include "flight_codec.h"
+#include <stdlib.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <fcntl.h>
@@ -114,6 +116,7 @@ int record_links_start(const char *dir)
 {
     if (started) { errno = EBUSY; return -1; }
     if (strlen(dir) >= sizeof(folder)) { errno = ENAMETOOLONG; return -1; }
+    if (setenv("VO_BINARY_LOG", flight_binary() ? "1" : "0", 1)) return -1;
     atomic_store(&closing, 0);
     strcpy(folder, dir);
     memset(logs, 0, sizeof(logs));

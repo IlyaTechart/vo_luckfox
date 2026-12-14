@@ -4,7 +4,7 @@
 #
 #   1. ждёт до DELAY секунд работы Linux (камера и система просыпаются) — светодиод мигает ЧАСТО;
 #   2. создаёт папку /flights/NNN_ММДД_ЧЧММ и запускает /userdata/vo -rec ПАПКА:
-#      video.h265 (сырое видео 1920×1080), frames.csv (журнал по кадрам), vo.log (сообщения vo);
+#      video.h265 (сырое видео 1920×1080), flight.bin (журналы), vo.log (диагностика запуска);
 #   3. пока идёт запись и video.h265 растёт — светодиод мигает РЕДКО (раз в секунду);
 #      файл не растёт > 5 с или места < MIN_FREE_MB — светодиод ГОРИТ (ошибка), запись не прерывается;
 #   4. vo вышла сама (сбой) — через 2 с новый запуск в новую папку (не больше MAX_RESTARTS раз),
@@ -112,6 +112,14 @@ while :; do
         echo "vo_exit_code=$rc"
         echo "end_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
     } >> "$d/manifest.txt"
+    if [ -f "$d/flight.bin" ]; then
+        echo "logs=flight.bin" >> "$d/manifest.txt"
+        grep '^flight_summary=' "$d/vo.log" >> "$d/manifest.txt"
+        # Аварийная консоль доступна с первых секунд, даже если VO не запустился.
+        if [ "$rc" = 0 ]; then
+            gzip "$d/vo.log" || log "console left uncompressed"
+        fi
+    fi
     log "vo exited, code $rc"
     [ "$disk_full" -eq 1 ] && { led 1; exit 1; }
     [ -f /tmp/flight.stop ] && { log "stopped"; led 0; exit 0; }

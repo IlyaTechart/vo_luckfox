@@ -31,7 +31,8 @@ int main(int argc, char **argv)
     VoSession session;
     if (!session.acquire(getenv("PROBE_LOCK"), argv[2])) return 1;
     if (getenv("PROBE_IPC") && *argv[2]) {
-        if (record_start_mode(argv[2], 5000, 5000) || record_links_start(argv[2])) return 1;
+        if (record_start_mode(argv[2], 5000, 5000) ||
+            (getenv("PROBE_BIN") && record_binary_start()) || record_links_start(argv[2])) return 1;
     }
     if (!session.start_sensors(getenv("PROBE_RANGE"), getenv("PROBE_ENDPOINT"),
                                getenv("PROBE_FC"), 115200, 1, 1)) return 1;

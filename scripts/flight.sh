@@ -51,8 +51,15 @@ last=$(ls -d /flights/[0-9][0-9][0-9]_* 2>/dev/null | tail -1)
 if [ -n "$last" ]; then
     video="$last/video.h265"
     [ -f "$video" ] || video="$last/video.h264"
-    echo "last:      $last  video $(ls -l "$video" 2>/dev/null | awk '{printf "%.1f MB", $5/1048576}'), $(($(wc -l < $last/frames.csv) - 1)) frames"
-    tail -1 $last/vo.log 2>/dev/null | cut -c1-160
+    n="?"
+    if [ -f "$last/flight.bin" ]; then
+        n=$(awk -F'[= ]' '/^flight_summary=/{print $2}' "$last/manifest.txt")
+    elif [ -f "$last/frames.csv" ]; then
+        n=$(($(wc -l < "$last/frames.csv") - 1))
+    fi
+    echo "last:      $last  video $(ls -l "$video" 2>/dev/null | awk '{printf "%.1f MB", $5/1048576}'), ${n:-?} frames"
+    if [ -f "$last/vo.log.gz" ]; then gzip -dc "$last/vo.log.gz" | tail -1
+    else tail -1 "$last/vo.log" 2>/dev/null; fi | cut -c1-160
 fi
 tail -4 /flights/flight_run.log 2>/dev/null
 EOF
@@ -61,12 +68,18 @@ list)
     $SSHB 'sh -s' <<'EOF'
 for d in /flights/[0-9][0-9][0-9]_*; do
     [ -d "$d" ] || continue
-    n=$(($(wc -l < $d/frames.csv 2>/dev/null || echo 1) - 1))
-    ok=$(awk -F, 'NR>1 && $4=="OK" {k++} END {print k+0}' $d/frames.csv 2>/dev/null)
+    if [ -f "$d/flight.bin" ]; then
+        set -- $(sed -n 's/^flight_summary=//p' "$d/manifest.txt")
+        n=${1:-0}; ok=${2:-0}; dur=${3:-?}
+    else
+        n=$(($(wc -l < "$d/frames.csv" 2>/dev/null || echo 1) - 1))
+        ok=$(awk -F, 'NR>1 && $4=="OK" {k++} END {print k+0}' "$d/frames.csv" 2>/dev/null)
+        dur=$((n / 30))
+    fi
     video="$d/video.h265"
     [ -f "$video" ] || video="$d/video.h264"
     sz=$(ls -l "$video" 2>/dev/null | awk '{printf "%.0f", $5/1048576}')
-    echo "$(basename $d): $n frames ($((n / 30)) s), OK $((n > 0 ? 100 * ok / n : 0)) %, video ${sz:-0} MB"
+    echo "$(basename $d): $n frames ($dur s), OK $((n > 0 ? 100 * ok / n : 0)) %, video ${sz:-0} MB"
 done
 EOF
     ;;
@@ -101,6 +114,9 @@ get)
         local_dir=$(printf '%s-%02d' "$base" "$copy")
     done
     echo "Downloaded to $local_dir"
+    if [[ -f "$local_dir/flight.bin" ]]; then
+        python3 tools/flight_unpack.py "$local_dir" || exit 1
+    fi
     if [ -f "$local_dir/range.csv" ] || [ -f "$local_dir/range_uart.log" ]; then
         python3 tools/range_uart_report.py "$local_dir" || exit 1
     fi
@@ -114,6 +130,9 @@ get)
         ./scripts/build_guard.py -- cmake -S desktop -B desktop/build || exit $?
         ./scripts/build_guard.py -- cmake --build desktop/build --target flight_render || exit $?
         ./desktop/build/flight_render "$local_dir" --camera-only || exit 1
+    elif [[ -f "$local_dir/flight.bin" ]]; then
+        echo "Отсутствует индекс кадров в flight.bin. Копия сохранена в $local_dir." >&2
+        exit 1
     else
         # Старые записи без индекса времени камеры.
         ffmpeg -hide_banner -loglevel error -y -r 30 -i "$raw" -c copy "${tag[@]}" "$local_dir/video.mp4" || exit 1
@@ -122,9 +141,15 @@ get)
     echo "copied to $local_dir (video.mp4 to watch; run on the stand: ./desktop/build/vo_desktop $local_dir/video.mp4)"
     # отладочное видео «как в вебе»: сырое видео + снимки трекера (если плата их писала)
     if [ -f $local_dir/points.bin ] && [ -x desktop/build/flight_render ]; then
-        ./desktop/build/flight_render $local_dir
+        ./desktop/build/flight_render "$local_dir" || exit 1
     elif [ -f $local_dir/points.bin ]; then
         echo "no desktop/build/flight_render: ./desktop/build.sh, then ./scripts/flight.sh render ${local_dir##*/}"
+    fi
+    if [[ -f "$local_dir/flight.bin" && -s "$local_dir/track.csv" && -s "$local_dir/gps_track.csv" ]] &&
+       [[ $(head -n 3 "$local_dir/gps_track.csv" | wc -l) -ge 3 ]]; then
+        py=tools/webui/.venv/bin/python
+        [[ -x "$py" ]] || py=python3
+        "$py" tools/track_compare.py "$local_dir" || echo "Сравнение GPS и VO не построено. Проверьте данные GPS и зависимости ПК." >&2
     fi
     ;;
 render)
@@ -140,6 +165,9 @@ render)
         echo "usage: $0 render N|download_folder"; exit 1
     fi
     [[ -d "$local_dir" ]] || { echo "flight $2 is not downloaded"; exit 1; }
+    if [[ -f "$local_dir/flight.bin" && ( ! -f "$local_dir/video_index.csv" || ! -f "$local_dir/frames.csv" || ! -f "$local_dir/points.bin" ) ]]; then
+        python3 tools/flight_unpack.py "$local_dir" || exit 1
+    fi
     [ -x desktop/build/flight_render ] || { echo "build it first: ./desktop/build.sh"; exit 1; }
     ./desktop/build/flight_render $local_dir
     ;;

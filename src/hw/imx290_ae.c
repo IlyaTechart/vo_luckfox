@@ -3,6 +3,7 @@
  * При захвате драйвер задаёт VMAX и оставляет SHS1 постоянным. Меняем только SHS1.
  */
 #include "imx290_ae.h"
+#include "../record/flight_codec.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
@@ -117,7 +118,7 @@ failed:
 void imx290_ae_report(FILE *out)
 {
     if (!fault && actual > 0)
-        fprintf(out, "     IMX290 AE: read %.3f ms (%d lines), mean Y %d\n",
+        LOG_ROW(out,Exposure,
                actual * (double)hmax / 148500.0, actual, brightness);
 }
 

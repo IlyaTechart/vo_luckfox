@@ -1,7 +1,9 @@
 /** @file record_client.c
- * @brief Неблокирующий вывод CSV из однопоточной службы при vo -rec-sensors 1. */
+ * @brief Неблокирующий вывод журналов из службы в общий писатель VO. */
 #define _GNU_SOURCE
 #include "record_ipc.h"
+#include "flight_codec.h"
+#include <stdlib.h>
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
@@ -56,6 +58,8 @@ static ssize_t transmit(void *cookie, const char *data, size_t len)
 
 int record_client_begin(int fd)
 {
+    const char *mode = getenv("VO_BINARY_LOG");
+    flight_mode(mode && !strcmp(mode,"1"));
     sender = fd;
     broken = 0;
     msg.pid = getpid();

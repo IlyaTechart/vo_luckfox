@@ -129,10 +129,10 @@ async function loadFlightTables() {
   if (!d.ok) {
     $("#fl-table").textContent = d.msg;
   } else {
-    const rows = d.flights.slice().reverse().map((f) => `<tr><td><b>${f.name}</b></td><td>${flDur(f.dur)}</td>
-      <td>${f.sampled ? "≈ " : ""}${f.ok_pct} %${f.sampled ? " (конец)" : ""}</td><td>${f.video_mb} МБ</td><td>${f.mav_lines == null ? "✓" : f.mav_lines ? "✓ " + f.mav_lines : "—"}</td>
+    const rows = d.flights.slice().reverse().map((f) => `<tr><td><b>${f.name}</b></td><td>${f.binary && !f.frames ? "—" : flDur(f.dur)}</td>
+      <td>${f.sampled ? "≈ " : ""}${f.binary && !f.frames ? "—" : f.ok_pct + " %"}${f.sampled ? " (конец)" : ""}</td><td>${f.video_mb} МБ</td><td>${f.mav_lines == null ? "✓" : f.mav_lines ? "✓ " + f.mav_lines : "—"}</td>
       <td title="${f.track ? `пройденный путь ${Math.round(f.track.dist)} м` : "нет track.csv"}">${f.track ? Math.round(Math.hypot(f.track.x, f.track.y)) + " м" : "—"}</td>
-      <td><button data-fl-plot="${f.name}">Графики</button> <button data-fl-get="${f.name}"
+      <td>${f.binary ? '<span class="muted">Графики после скачивания</span>' : `<button data-fl-plot="${f.name}">Графики</button>`} <button data-fl-get="${f.name}"
         title="скачать на ПК все файлы полёта и собрать отладочное видео (точки и текст, как в вебе)">Скачать + отладка</button>
       <button class="danger" data-fl-del="${f.name}">Удалить</button></td></tr>`);
     $("#fl-table").innerHTML = "<tr><th>полёт</th><th>длит.</th><th>OK</th><th>видео</th><th>контроллер</th><th title=\"трекер: удаление от точки включения в конце\">от старта</th><th></th></tr>" +

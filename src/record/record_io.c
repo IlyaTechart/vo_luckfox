@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "record_io.h"
+#include "flight_codec.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -26,6 +27,7 @@ _Static_assert(QUEUE_BYTES % sizeof(BlockHeader) == 0, "ring size must fit whole
 
 typedef struct {
     int fd;             ///< Настоящий файл; доступ к диску только у писателя.
+    unsigned channel; ///< Ноль для обычного файла, иначе канал flight.bin.
     FILE *stream;       ///< Буфер форматированного вывода производителя.
 } Output;
 
@@ -38,6 +40,12 @@ static unsigned char *ring;          ///< Кольцо для всех файл�
 static size_t head;                  ///< Начало старейшей записи, включая передаваемую ядру.
 static size_t used, peak;            ///< Занятые байты и максимум за сеанс.
 static unsigned sync_ms; ///< Период подтверждения данных в миллисекундах.
+static int bundle = -1; ///< Общий файл, дубликаты дескриптора используют одну позицию записи.
+static uint32_t crc_table[256]; ///< CRC-32 IEEE для совместимости с zlib на ПК.
+static const char *const channels[] = {
+    "", "frames.csv", "track.csv", "phase_attempts.csv", "ccorr.csv", "video_index.csv",
+    "mav.csv", "gps_track.csv", "imu.csv", "range.csv", "range_uart.log", "points.bin", "status.log"
+}; ///< Постоянные номера каналов первой версии.
 static int stopping, failure;         ///< Завершение и первая ошибка сеанса под lock.
 
 /** @brief Сохранить первую причину ошибки. Вызывается под lock. @param err Код errno. */
@@ -117,6 +125,48 @@ static int submit(Output *a, const void *src, size_t size, Output *b, const void
     return 0;
 }
 
+/** @brief Оформить блок с контрольной суммой заголовка и данных.
+ * @param dst Приёмник минимум на len+8 байт. @param id Канал. @param src Данные.
+ * @param len Число байт. @return Размер готового блока. */
+static size_t frame_block(unsigned char *dst, unsigned id, const void *src, size_t len)
+{
+    dst[0] = 0xa5;
+    dst[1] = id;
+    dst[2] = len & 255;
+    dst[3] = len >> 8;
+    if (len) memcpy(dst+4, src, len);
+    uint32_t crc = UINT32_MAX;
+    for (size_t i=0; i<len+4; ++i)
+        crc = crc_table[(crc ^ dst[i]) & 255] ^ (crc >> 8);
+    crc = ~crc;
+    memcpy(dst+4+len, &crc, 4);
+    return len+8;
+}
+
+int record_binary_start(void)
+{
+    if (directory < 0 || count || bundle >= 0) { errno = EINVAL; return -1; }
+    for (unsigned i=0; i<256; ++i) {
+        uint32_t c = i;
+        for (unsigned k=0; k<8; ++k) c = (c >> 1) ^ (c & 1 ? 0xedb88320u : 0);
+        crc_table[i] = c;
+    }
+    bundle = openat(directory, "flight.bin", O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0666);
+    if (bundle < 0) return -1;
+    // Описание типов лежит в файле. При обновлении прошивки старое описание остаётся доступным.
+#define FIELD_TEXT(key, text) text "\0" ///< Шаблоны разделены нулями.
+    static const char formats[] = FLIGHT_FORMATS(FIELD_TEXT);
+#undef FIELD_TEXT
+    _Static_assert(sizeof(formats) < 4096 && FL_COUNT < 254, "flight schema too large");
+    unsigned char header[sizeof(formats)+16] = "VOFLBIN\1";
+    size_t n = frame_block(header+8, 0, formats, sizeof(formats)-1);
+    struct iovec block = {header,n+8};
+    int err = writer_send(bundle,&block,1);
+    if (err) { record_fail(err); errno = err; return -1; }
+    flight_mode(1);
+    return 0;
+}
+
 int record_bind_video(FILE *video, FILE *index)
 {
     if (!batch_ms) return 0;
@@ -138,6 +188,12 @@ int record_video(const void *src, size_t size, const char *row, size_t len)
 {
     if (!batch_ms) return 0;
     if (!movie || !mapping || !size || !len) { errno = EINVAL; return -1; }
+    unsigned char block[256];
+    if (mapping->channel) {
+        if (len > sizeof(block)-8) { record_fail(EOVERFLOW); return -1; }
+        len = frame_block(block, mapping->channel, row, len);
+        row = (const char *)block;
+    }
     return submit(movie, src, size, mapping, row, len) ? -1 : 1;
 }
 
@@ -253,6 +309,22 @@ static ssize_t enqueue(void *cookie, const char *data, size_t size)
     if (offset == head) pthread_cond_signal(&ready);
     pthread_mutex_unlock(&lock);
     return size;
+}
+
+/** @brief Разделить длинный вывод stdio на блоки одного канала.
+ * @param cookie Получатель. @param data Байты. @param size Длина. @return Принятые байты. */
+static ssize_t multiplex(void *cookie, const char *data, size_t size)
+{
+    unsigned char block[4096+8];
+    Output *out = cookie;
+    size_t done = 0;
+    while (done < size) {
+        size_t n = size - done < 4096 ? size - done : 4096;
+        size_t len = frame_block(block, out->channel, data+done, n);
+        if (enqueue(cookie, (const char *)block, len) != (ssize_t)len) break;
+        done += n;
+    }
+    return done;
 }
 
 /** @brief Отметить закрытие stdio. Дескриптор нужен очереди до её опустошения.
@@ -391,14 +463,15 @@ int record_start_mode(const char *dir, unsigned batch, unsigned interval)
 }
 
 /** @brief Передать владение открытым дескриптором очереди.
- * @param fd Файл для записи. @param mode Режим stdio. @return Поток или NULL. */
-static FILE *attach(int fd, const char *mode)
+ * @param channel Номер канала. @param fd Файл для записи. @param mode Режим stdio. @return Поток или NULL. */
+static FILE *attach(int fd, const char *mode, unsigned channel)
 {
     if (fd < 0) return NULL;
     if (count == OUTPUT_COUNT) { close(fd); errno = EMFILE; return NULL; }
     Output *out = &outputs[count];
     out->fd = fd;
-    cookie_io_functions_t ops = {.write = enqueue, .close = close_stream};
+    out->channel = channel;
+    cookie_io_functions_t ops = {.write = channel ? multiplex : enqueue, .close = close_stream};
     out->stream = fopencookie(out, mode, ops);
     if (!out->stream) { int err = errno; close(fd); errno = err; return NULL; }
     count++;
@@ -407,16 +480,25 @@ static FILE *attach(int fd, const char *mode)
 
 FILE *record_open(const char *path, const char *mode)
 {
-    return attach(open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666), mode);
+    const char *name = strrchr(path, '/');
+    name = name ? name+1 : path;
+    if (bundle >= 0 && strcmp(name, "video.h265")) {
+        for (unsigned i=1; i<sizeof(channels)/sizeof(channels[0]); ++i)
+            if (!strcmp(name, channels[i])) return attach(fcntl(bundle, F_DUPFD_CLOEXEC, 4), mode, i);
+        errno = EINVAL;
+        return NULL;
+    }
+    return attach(open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666), mode, 0);
 }
 
 FILE *record_status_stream(void)
 {
     struct stat st;
+    if (bundle >= 0) return record_open("status.log","w");
     if (fstat(STDOUT_FILENO, &st)) return NULL;
     if (!S_ISREG(st.st_mode)) return stdout;
     if (fflush(stdout)) return NULL;
-    return attach(fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3), "w");
+    return attach(fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3), "w", 0);
 }
 
 int record_finish(void)
@@ -434,6 +516,16 @@ int record_finish(void)
     free(ring);
     ring = NULL;
     if (failure) err = failure;
+    if (bundle >= 0) {
+        if (!err) {
+            unsigned char end[8];
+            struct iovec vec = {end, frame_block(end, 0, NULL, 0)};
+            err = writer_send(bundle, &vec, 1);
+        }
+        if (close(bundle) && !err) err = errno;
+        bundle = -1;
+        flight_mode(0);
+    }
     int sync_error = batch_ms ? confirm_batches() : writer_sync(directory);
     if (sync_error && !err) err = sync_error;
     for (int i = 0; i < count; i++)

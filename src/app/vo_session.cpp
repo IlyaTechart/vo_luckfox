@@ -26,7 +26,7 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
         return false;
     }
     if (*directory) {
-        const char *outputs[] = {"video.h265", "video.h264", "video_index.csv", "frames.csv", "track.csv",
+        const char *outputs[] = {"flight.bin", "video.h265", "video.h264", "video_index.csv", "frames.csv", "track.csv",
                                  "points.bin", "range.csv", "mav.csv", "gps_track.csv", "imu.csv"};
         for (const char *name : outputs) {
             std::string output = std::string(directory) + "/" + name;

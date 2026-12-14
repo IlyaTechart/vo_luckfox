@@ -11,6 +11,7 @@
  *  FREE (свободен) → FILLING (главный цикл рисует) → READY (ждёт сжатия) → ENCODING → FREE.
  * Состояния защищены мьютексом, поток видео спит на условной переменной, пока нет READY.
  */
+#include "../record/flight_codec.h"
 #include <string.h>
 #include <errno.h>
 #include <poll.h>
@@ -282,7 +283,7 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
     int accepted = 0;
     int chars = 0;
     if (index_file) {
-        chars = snprintf(row, sizeof(row), "%llu,%d,%llu,%llu,%llu,%zu,%u\n",
+        chars = LOG_PACK(row,Index,
             (unsigned long long)video_number,frame_id,(unsigned long long)capture_ns,
             (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len,sequence);
         if (chars <= 0 || (size_t)chars >= sizeof(row)) accepted = -1;

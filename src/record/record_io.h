@@ -11,6 +11,8 @@ extern "C" {
 #ifdef VO_RECORD_IO
 /** @brief Запустить писателя. @param dir Каталог записи. @return 0 при успехе. */
 int record_start(const char *dir);
+/** @brief Создать flight.bin сразу после запуска очереди до открытия каналов. @return 0 при успехе. */
+int record_binary_start(void);
 /** @brief Начать запись с заданным периодом подтверждения.
  * @param dir Каталог. @param interval Период от 1 до 60000 мс. @return 0 или -1 с errno. */
 int record_start_timed(const char *dir, unsigned interval);
@@ -22,7 +24,7 @@ int record_start_mode(const char *dir, unsigned batch, unsigned interval);
  * @param video Видеопоток. @param index Поток индекса. @return 0 или -1 при ошибке. */
 int record_bind_video(FILE *video, FILE *index);
 /** @brief Скопировать кадр и индекс до возврата памяти аппаратному кодеру.
- * @param src Пакет. @param size Размер. @param row Строка CSV. @param len Длина.
+ * @param src Пакет. @param size Размер. @param row Запись индекса в текущем формате. @param len Длина.
  * @return 1 при успехе, 0 для обычного stdio, -1 при ошибке. */
 int record_video(const void *src, size_t size, const char *row, size_t len);
 /** @brief Открыть поток вывода. @param path Новый файл. @param mode Режим w или wb. @return Поток или NULL. */

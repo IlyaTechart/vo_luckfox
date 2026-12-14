@@ -742,7 +742,7 @@ def api_action(name):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Вкладка «Полёт»: запись полёта на плате (/flights/NNN_ММДД_ЧЧММ: video.h265, frames.csv, mav.csv, vo.log).
+# Вкладка «Полёт»: запись полёта на плате (/flights/NNN_ММДД_ЧЧММ: video.h265, flight.bin, vo.log.gz).
 # ---------------------------------------------------------------------------------------------------------
 FLIGHTS_LOCAL = os.path.join(ROOT, "video", "flights")  # скачанные на ПК полёты
 # логи полётного контроллера (.bin, скачанные в QGroundControl) — для сравнения трекера vo с GPS
@@ -790,6 +790,19 @@ for d in /flights/[0-9][0-9][0-9]_*; do
     [ -d "$d" ] || continue
     # Большой журнал может занимать сотни МБ. Для списка достаточно начала и хвоста.
     st="0 0 0"; sampled=0
+    if [ -f "$d/flight.bin" ]; then
+        # До скачивания достаточно итогов из манифеста. Активный сеанс ещё не имеет сводки.
+        set -- $(sed -n 's/^flight_summary=//p' "$d/manifest.txt" 2>/dev/null)
+        st="0 0 0"; tk="-"; mv=0
+        if [ "$#" = 8 ]; then
+            st="$1 $2 $3"; tk="$4 $5 $6 $7"
+            if [ "$8" = 1 ]; then mv=-1; fi
+        fi
+        sz=$(ls -l "$d/video.h265" 2>/dev/null | awk '{print $5}')
+        camera=$(awk '$1 ~ /^--?camera$/ {v=$2} END {print v}' "$d/vo.cfg" 2>/dev/null)
+        echo "F ${d##*/} $st ${sz:-0} $mv $tk ${camera:-imx462} bin"
+        continue
+    fi
     if [ -s "$d/frames.csv" ]; then
         first=$(head -c 8192 "$d/frames.csv" | awk -F, 'NR==2 {print $2;exit}')
         if [ "$(ls -ln "$d/frames.csv" | awk '{print $5}' )" -gt 1048576 ]; then sampled=1; fi
@@ -960,9 +973,10 @@ def api_flight_info():
         elif p[0] == "F":
             f = p[1].split()
             if len(f) >= 6 and BOARD_FLIGHT.fullmatch(f[0]):
-                sampled = f.pop() == "1"
+                kind = f.pop()
+                sampled = kind == "1"
                 n, ok = int(f[1]), int(f[2])
-                fl = {"name": f[0], "frames": None if sampled else n, "sampled": sampled, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
+                fl = {"name": f[0], "binary": kind == "bin", "frames": None if sampled else n, "sampled": sampled, "ok_pct": round(100.0 * ok / n, 1) if n else 0,
                       "dur": float(f[3]), "video_mb": round(int(f[4]) / 1048576, 1),
                       "mav_lines": None if int(f[5]) < 0 else max(0, int(f[5]) - 1)}
                 if len(f) >= 9:     # трекер: X, Y (м от старта) и пройденный путь — по последней строке track.csv
@@ -989,14 +1003,22 @@ def api_flight_log():
         return jsonify(ok=False, msg="плохое имя полёта"), 400
     local = os.path.join(FLIGHTS_LOCAL, name, "vo.log") if name else ""
     if local and os.path.exists(local):      # скачанный полёт — журнал с ПК (плата может быть не видна)
-        return jsonify(ok=True, text="".join(open(local, encoding="utf-8", errors="replace").readlines()[-300:]))
+        from collections import deque
+        with open(local, encoding="utf-8", errors="replace") as log:
+            lines = deque(log, maxlen=300)
+        status = Path(local).with_name("status.log")
+        if status.is_file():
+            with status.open(encoding="utf-8", errors="replace") as stream:
+                lines.extendleft(reversed(deque(stream, maxlen=max(0, 300 - len(lines)))))
+        return jsonify(ok=True, text="".join(lines))
     if name and not BOARD_FLIGHT.fullmatch(name):
         return jsonify(ok=False, msg="У скачанной записи нет vo.log")
     host = board_host()
     if not host:
         return jsonify(ok=False, msg="плата не видна")
     path = "/flights/%s/vo.log" % name if name else "/flights/flight_run.log"
-    r = subprocess.run(SSH + [host, "tail -300 %s" % path], capture_output=True, text=True, timeout=30)
+    command = f"if [ -f {path}.gz ]; then gzip -dc {path}.gz | tail -300; else tail -300 {path}; fi"
+    r = subprocess.run(SSH + [host, command], capture_output=True, text=True, timeout=30)
     return jsonify(ok=r.returncode == 0, text=r.stdout or r.stderr)
 
 

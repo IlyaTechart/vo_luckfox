@@ -34,7 +34,7 @@ target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-
 
 set(VO_SOURCES
     src/app/vo_arguments.cpp
-    src/record/record_io.c src/record/record_writer.c
+    src/record/record_io.c src/record/flight_codec.c src/record/record_writer.c
     src/record/record_buffer.c src/record/record_ipc.c
     src/app/vo_main.cpp
     src/app/vo_session.cpp
@@ -143,3 +143,9 @@ target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
 add_executable(rangefinder src/record/record_client.c src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
 add_dependencies(vo rangefinder)
 add_dependencies(m01_test rangefinder)
+
+# Службы пишут бинарные поля только по запросу родительского VO.
+foreach(service flight_controller rangefinder)
+    target_compile_definitions(${service} PRIVATE VO_SENSOR_LOG)
+    target_sources(${service} PRIVATE src/record/flight_codec.c)
+endforeach()

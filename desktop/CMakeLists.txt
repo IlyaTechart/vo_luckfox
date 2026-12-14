@@ -106,7 +106,7 @@ if(Python3_Interpreter_FOUND)
         ${SRC}/flight_controller/fc_client.cpp ${SRC}/flight_controller/fc_history.cpp
         ${SRC}/hw/m01.c ${SRC}/ipc/range_packet.c)
     target_compile_definitions(session_probe PRIVATE VO_RECORD_IO)
-    target_sources(session_probe PRIVATE ${SRC}/record/record_io.c ${SRC}/record/record_writer.c
+    target_sources(session_probe PRIVATE ${SRC}/record/record_io.c ${SRC}/record/flight_codec.c ${SRC}/record/record_writer.c
         ${SRC}/record/record_buffer.c ${SRC}/record/record_ipc.c)
     target_link_libraries(session_probe PRIVATE pthread)
     add_dependencies(session_probe flight_controller rangefinder)
@@ -115,7 +115,10 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME flight_session_ipc COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/session_test.py
         $<TARGET_FILE:session_probe>)
     set_tests_properties(flight_session_ipc PROPERTIES ENVIRONMENT "PROBE_IPC=1;VO_RECORD_IMU=1" TIMEOUT 45)
-    set_tests_properties(flight_session flight_session_ipc mav_sync PROPERTIES RESOURCE_LOCK mav_live)
+    add_test(NAME flight_session_binary COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/session_test.py
+        $<TARGET_FILE:session_probe>)
+    set_tests_properties(flight_session_binary PROPERTIES ENVIRONMENT "PROBE_IPC=1;VO_RECORD_IMU=1;PROBE_BIN=1" TIMEOUT 45)
+    set_tests_properties(flight_session flight_session_ipc flight_session_binary mav_sync PROPERTIES RESOURCE_LOCK mav_live)
 endif()
 
 add_executable(klt_lens_test klt_lens_test.cpp ${SRC}/vo_klt/lens.cpp)
@@ -123,7 +126,7 @@ target_include_directories(klt_lens_test PRIVATE ${SRC}/vo_klt ${OpenCV_INCLUDE_
 target_link_libraries(klt_lens_test ${OpenCV_LIBS})
 add_test(NAME klt_lens COMMAND klt_lens_test)
 
-add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/record/record_writer.c
+add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/record/flight_codec.c ${SRC}/record/record_writer.c
     ${SRC}/record/record_buffer.c ${SRC}/record/record_ipc.c ${SRC}/record/record_client.c)
 target_compile_definitions(record_io_test PRIVATE VO_RECORD_IO)
 target_link_libraries(record_io_test PRIVATE pthread)
@@ -144,3 +147,18 @@ add_executable(vo_replay ../tools/vo_replay.cpp
 target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO)
 target_include_directories(vo_replay PRIVATE ${SRC}/vo_phase ${SRC}/vo ${SRC}/hw ${SRC}/debug ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
+
+# Службы пишут бинарные поля только по запросу родительского VO.
+foreach(service flight_controller rangefinder)
+    target_compile_definitions(${service} PRIVATE VO_SENSOR_LOG)
+    target_sources(${service} PRIVATE ${SRC}/record/flight_codec.c)
+endforeach()
+
+if(Python3_Interpreter_FOUND)
+    add_executable(flight_bin_test flight_bin_test.c ${SRC}/record/record_io.c ${SRC}/record/flight_codec.c
+        ${SRC}/record/record_writer.c ${SRC}/record/record_buffer.c)
+    target_compile_definitions(flight_bin_test PRIVATE VO_RECORD_IO)
+    target_link_libraries(flight_bin_test PRIVATE pthread)
+    add_test(NAME flight_binary COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/flight_bin_test.py
+        $<TARGET_FILE:flight_bin_test>)
+endif()

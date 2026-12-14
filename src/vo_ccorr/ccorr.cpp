@@ -1,5 +1,6 @@
 /** @file ccorr.cpp
  * @brief Поиск переноса текстуры на CPU через OpenCV, режим vo -vo-mode ccorr. */
+#include "../record/flight_codec.h"
 #include "../record/record_io.h"
 #include "../vo/capture_id.h"
 #include "ccorr.h"
@@ -37,8 +38,8 @@ void ccorr_trace_attempt(const MaskedPhaseResult &r, int ref_id, double dt, bool
                          double min_overlap, double min_crop)
 {
     if (!trace_file) return;
-    fprintf(trace_file, "%d,", trace_capture_id);
-    if (r.ready) fprintf(trace_file, "%d,%.3f", ref_id, dt*1000);
+    LOG_ROW(trace_file,Corr, trace_capture_id);
+    if (r.ready) LOG_ROW(trace_file,Reference, ref_id, dt*1000);
     else fputc(',', trace_file);
     const char *reason = attempt.reason;
     if (!r.ready) reason = "init";
@@ -47,13 +48,13 @@ void ccorr_trace_attempt(const MaskedPhaseResult &r, int ref_id, double dt, bool
         else if (r.crop < min_crop) reason = "small_crop";
         else reason = "small_roi";
     }
-    fprintf(trace_file, ",%s,%s,%d,%d", retry ? "retry" : "pair", reason, r.roi.width, r.roi.height);
+    LOG_ROW(trace_file,Attempt, retry ? "retry" : "pair", reason, r.roi.width, r.roi.height);
     for (double value : {r.ready ? r.overlap : NAN, r.ready ? r.crop : NAN,
                          attempt.sx, attempt.sy, attempt.x, attempt.y, attempt.best,
                          attempt.second, attempt.best-attempt.second, attempt.psr,
                          r.accepted ? r.delta.x : NAN, r.accepted ? r.delta.y : NAN}) {
         fputc(',', trace_file);
-        if (std::isfinite(value)) fprintf(trace_file, "%.8g", value);
+        if (std::isfinite(value)) LOG_ROW(trace_file,Value, value);
     }
     fputc('\n', trace_file);
     attempt = Attempt{};

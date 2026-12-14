@@ -1,5 +1,5 @@
 /** @file record_ipc.h
- * @brief Отдельные каналы журналов служб для vo -rec DIR -rec-sensors 1. */
+ * @brief Отдельные каналы журналов служб при бинарной записи и при vo -rec DIR -rec-sensors 1. */
 #pragma once
 #include <stdio.h>
 #include <stdint.h>
@@ -14,7 +14,7 @@ typedef struct {
     uint32_t pid;     ///< Идентификатор запуска.
     uint32_t seq;     ///< Последовательный номер с нуля.
     uint32_t channel; ///< Номер потока или служебная метка.
-    char data[4096];  ///< До 4 КиБ текста. Размер задаёт пакет сокета.
+    char data[4096];  ///< До 4 КиБ данных. Размер задаёт пакет сокета.
 } RecordMessage;
 
 #ifdef VO_RECORD_IO

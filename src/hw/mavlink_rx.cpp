@@ -10,6 +10,7 @@
  * данных отрезаются — перед разбором данные дополняются нулями до полной длины.
  * Числа в пакете — little-endian, как и у процессора платы и ПК, поэтому поля читаются memcpy по смещению.
  */
+#include "../record/flight_codec.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -119,14 +120,19 @@ static void update_sync(double t)
 /**
  * @brief Записать строку журнала. Пустые поля — у сообщений, где этих величин нет.
  */
-static void log_line(double t, const char *msg, const char *fields, uint64_t source_us=0,
+static void log_line(double t, const char *msg, const char *fields, int field_size, uint64_t source_us=0,
                      const char *domain="", int64_t tc1=0, int64_t ts1=0)
 {
     if (!log_f && !gps_f) return;
     update_sync(t);
-    if (log_f) fprintf(log_f, "%.9f,%s,%s,%llu,%s,%d,%.9f,%.6f,%u,%lld,%lld\n", t, msg, fields,
+    if (log_f) {
+        LOG_ROW(log_f,Mav,t,msg);
+        if (field_size >= 0 && field_size < 256) fwrite(fields,1,field_size,log_f);
+        else if (fileno(log_f) < 0) fputs("\377\376", log_f);
+        LOG_ROW(log_f,MavEnd,
             (unsigned long long)source_us, domain, ms.sync_valid, ms.sync_offset, ms.sync_rtt,
             ms.sync_epoch, (long long)tc1, (long long)ts1);
+    }
     log_dirty=true;
 }
 
@@ -156,6 +162,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
     if (id != ID_HEARTBEAT && (!ms.sysid || sysid != ms.sysid || compid != ms.compid)) {
         return;
     }
+    int length;
     switch (id) {
     case ID_HEARTBEAT: {
         int type = p[4], autopilot = p[5];
@@ -172,7 +179,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
             ms.gyro[i] = get<int16_t>(p,10+2*i)*0.001f;
         }
         if (imu_f) {
-            fprintf(imu_f,"%.9f,%u,%u,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g\n",t,ms.imu_ms,
+            LOG_ROW(imu_f,Imu,t,ms.imu_ms,
                     clock_sync.epoch,ms.acc[0],ms.acc[1],ms.acc[2],ms.gyro[0],ms.gyro[1],ms.gyro[2]);
             log_dirty=true;
         }
@@ -190,9 +197,9 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.pitch = pitch_k * get<float>(p, 8);
         ms.yaw = get<float>(p, 12);
         ms.n_att++;
-        snprintf(f, sizeof(f), "%.3f,%.3f,%.3f,,,,,,,,,,,,,", ms.roll * 180 / M_PI, ms.pitch * 180 / M_PI,
+        length = LOG_PACK(f,Att,ms.roll * 180 / M_PI, ms.pitch * 180 / M_PI,
                  ms.yaw * 180 / M_PI);
-        log_line(t, "ATT", f, (uint64_t)ms.att_boot_ms*1000, "boot");
+        log_line(t, "ATT", f,length, (uint64_t)ms.att_boot_ms*1000, "boot");
         break;
     case ID_GLOBAL_POS:
         ms.pos_boot_ms = get<uint32_t>(p,0);
@@ -204,9 +211,9 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.vn = get<int16_t>(p, 20) * 0.01f;
         ms.ve = get<int16_t>(p, 22) * 0.01f;
         ms.vd = get<int16_t>(p, 24) * 0.01f;
-        snprintf(f, sizeof(f), ",,,%.2f,%.2f,%.7f,%.7f,%.2f,%.2f,%.2f,,,,,,", ms.alt_rel, ms.alt_msl, ms.lat, ms.lon,
+        length = LOG_PACK(f,Pos,ms.alt_rel, ms.alt_msl, ms.lat, ms.lon,
                  ms.vn, ms.ve, ms.vd);
-        log_line(t, "POS", f, (uint64_t)ms.pos_boot_ms*1000, "boot");
+        log_line(t, "POS", f,length, (uint64_t)ms.pos_boot_ms*1000, "boot");
         break;
     case ID_VFR_HUD:
         ms.t_hud = t;
@@ -214,28 +221,28 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.groundspeed = get<float>(p, 4);
         ms.hud_alt = get<float>(p, 8);
         ms.climb = get<float>(p, 12);
-        snprintf(f, sizeof(f), ",,,,%.2f,,,,,,%.2f,%.2f,%.2f,,,", ms.hud_alt, ms.airspeed, ms.groundspeed, ms.climb);
-        log_line(t, "HUD", f);
+        length = LOG_PACK(f,Hud,ms.hud_alt, ms.airspeed, ms.groundspeed, ms.climb);
+        log_line(t, "HUD", f,length);
         break;
     case ID_GPS_RAW_INT:
         ms.gps_time_us = get<uint64_t>(p,0);
         ms.t_gps = t;
         ms.fix = p[28];
         ms.sats = p[29];
-        snprintf(f, sizeof(f), ",,,,%.2f,%.7f,%.7f,,,,,,,%d,%d,", get<int32_t>(p, 16) * 1e-3, get<int32_t>(p, 8) * 1e-7,
+        length = LOG_PACK(f,Fix,get<int32_t>(p, 16) * 1e-3, get<int32_t>(p, 8) * 1e-7,
                  get<int32_t>(p, 12) * 1e-7, ms.fix, ms.sats);
         if (gps_f && ms.fix >= 2) {
-            fprintf(gps_f,"%.9f,%llu,%s,%.7f,%.7f,%.3f,%d,%d\n",t,
+            LOG_ROW(gps_f,Gps,t,
                     (unsigned long long)ms.gps_time_us,ms.gps_time_us>100000000000000ULL?"utc":"boot",
                     get<int32_t>(p,8)*1e-7,get<int32_t>(p,12)*1e-7,get<int32_t>(p,16)*.001,ms.fix,ms.sats);
         }
-        log_line(t, "GPS", f, ms.gps_time_us, ms.gps_time_us>100000000000000ULL?"utc":"boot");
+        log_line(t, "GPS", f,length, ms.gps_time_us, ms.gps_time_us>100000000000000ULL?"utc":"boot");
         break;
     case ID_SYSTEM_TIME:
         ms.system_boot_ms = get<uint32_t>(p,8);
         ms.unix_us = get<uint64_t>(p, 0);
-        snprintf(f, sizeof(f), ",,,,,,,,,,,,,,,%llu", (unsigned long long)ms.unix_us);
-        log_line(t, "TIME", f, (uint64_t)ms.system_boot_ms*1000, "boot");
+        length = LOG_PACK(f,Time,(unsigned long long)ms.unix_us);
+        log_line(t, "TIME", f,length, (uint64_t)ms.system_boot_ms*1000, "boot");
         break;
     case ID_TIMESYNC: {
         int64_t tc1=get<int64_t>(p,0), ts1=get<int64_t>(p,8);
@@ -244,7 +251,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         unsigned before=clock_sync.epoch;
         int accepted=time_sync_reply(clock_sync,ts1,tc1,t);
         if (before!=clock_sync.epoch) ms.t_att=ms.t_imu=ms.t_pos=ms.t_hud=ms.t_gps=0;
-        log_line(t, accepted?"SYNC":"SYNC_REJECT", ",,,,,,,,,,,,,,,", 0, "", tc1, ts1);
+        log_line(t, accepted?"SYNC":"SYNC_REJECT", ",,,,,,,,,,,,,,,", 15, 0, "", tc1, ts1);
         }
         break;
     }

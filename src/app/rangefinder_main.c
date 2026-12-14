@@ -2,6 +2,7 @@
  * @brief Автономный процесс JC02-1. Запуск: rangefinder UART SOCKET RANGE_CSV [--trace-uart].
  */
 #define _POSIX_C_SOURCE 200809L
+#include "../record/flight_codec.h"
 #include "../record/record_ipc.h"
 #include "../rangefinder/range_reset.h"
 #include "../ipc/range_packet.h"
@@ -77,9 +78,8 @@ static void raw_bytes(void *ctx, uint64_t ns, const char *direction, const uint8
 {
     Service *s = ctx;
     if (!s->raw_log) return;
-    fprintf(s->raw_log, "%" PRIu64 ",%" PRIu64 ",%s,%zu,", s->session, ns, direction, size);
-    for (size_t i = 0; i < size; ++i) fprintf(s->raw_log, "%02X", data[i]);
-    fputc('\n', s->raw_log);
+    LOG_ROW(s->raw_log,Raw,(unsigned long long)s->session,(unsigned long long)ns,direction,size);
+    flight_hex(s->raw_log,data,size);
     int failed = ferror(s->raw_log) || fflush(s->raw_log);
     if (!failed && !s->group_sync && ns - s->raw_sync_ns >= 1000000000) {
         failed = fsync(fileno(s->raw_log));
@@ -109,10 +109,9 @@ static void publish(void *ctx, const RangeEvent *e)
         stop = 1;
     if (s->preview) range_preview(e);
     if (!s->log) return;
-    fprintf(s->log, "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%s,%s,%d,%d,",
-            s->session,s->sequence,e->mono_ns,e->kind,e->result,e->mm,delivered);
-    for (size_t i = 0; i < e->length; ++i) fprintf(s->log,"%02X",e->bytes[i]);
-    fputc('\n',s->log);
+    LOG_ROW(s->log,Range,(unsigned long long)s->session,(unsigned long long)s->sequence,
+            (unsigned long long)e->mono_ns,e->kind,e->result,e->mm,delivered);
+    flight_hex(s->log,e->bytes,e->length);
     if (e->mono_ns - s->last_sync >= 1000000000) {
         if (fflush(s->log) || (!s->group_sync && fsync(fileno(s->log)))) s->log_failed = 1;
         s->last_sync = e->mono_ns;

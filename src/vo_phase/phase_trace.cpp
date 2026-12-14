@@ -1,16 +1,19 @@
 /** @file phase_trace.cpp
  * @brief Покадровая диагностика фазовой корреляции при запуске vo -vo-mode phase -rec DIR.
  */
+#include "../record/flight_codec.h"
 #include "../record/record_io.h"
 #include "../vo/capture_id.h"
 #include "phase_trace.h"
 #include <cstdio>
+#include <cerrno>
 #include <cmath>
 #include <string>
 #include <unistd.h>
 
 static FILE *file; ///< Файл текущего сеанса.
 static int count; ///< Номер кадра и число попыток.
+static int lengths[3]; ///< Бинарная строка может содержать нулевые байты.
 static char rows[3][768]; ///< Соседняя пара, восстановление и независимая проверка.
 static double contrast_a, contrast_b, second; ///< Контраст пары и боковой максимум.
 static cv::Point first_xy, second_xy; ///< Координаты в нецентрированном массиве FFT.
@@ -74,23 +77,31 @@ void phase_trace_attempt(const char *type, int ref_id, double dt, cv::Point2d hi
     else if (!measured) reason = "flat";
     else if (r.response <= 0 || r.response < state.min_response) reason = "low_response";
     else if (r.psr < state.min_psr) reason = "low_psr";
-    snprintf(rows[count++],sizeof(rows[0]),
-        "%d,%d,%.6f,%s,%s,%d,%d,%.7g,%.7g,%.7g,%.7g,%d,%d,%d,%d,%.8g,%.8g,%.8g,%.7g,%.7g,%.7g,"
-        "%.8g,%.8g,%.8g,%.8g,%.8g,%.8g,%d,%.7g,%.7g,%.7g",
+    if (count >= 3) return;
+    lengths[count] = LOG_PACK(rows[count],Phase,
         trace_capture_id,r.ready?ref_id:-1,r.ready?dt*1000:NAN,type,reason,r.roi.width,r.roi.height,
         r.overlap,r.crop,contrast_a,contrast_b,first_xy.x,first_xy.y,second_xy.x,second_xy.y,
         measured?r.response:NAN,second,r.response-second,measured?r.psr:NAN,state.min_response,state.min_psr,
         hint.x,hint.y,measured?r.delta.x-hint.x:NAN,measured?r.delta.y-hint.y:NAN,
         measured?r.delta.x:NAN,measured?r.delta.y:NAN,state.previous_imu,
         r.trace_angles[0],r.trace_angles[1],r.trace_angles[2]);
+    ++count;
     clear_peaks();
 }
 
 void phase_trace_finish(const char *decision, const char *selected, double error, double disagreement)
 {
     if (!file) return;
-    for (int i=0; i<count; ++i)
-        fprintf(file,"%s,%.8g,%.8g,%s,%s\n",rows[i],error,disagreement,selected,decision);
+    for (int i=0; i<count; ++i) {
+        if (lengths[i] < 0 || (size_t)lengths[i] >= sizeof(rows[i])) {
+#ifdef VO_RECORD_IO
+            record_fail(EOVERFLOW);
+#endif
+            continue;
+        }
+        fwrite(rows[i],1,lengths[i],file);
+        LOG_ROW(file,Decision,error,disagreement,selected,decision);
+    }
     count = 0;
 }
 
