@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="630" viewBox="0 0 1080 630" role="img" aria-labelledby="title desc">
+<title id="title">Пропуски кадров на RV1106 в девяти записях</title>
+<desc id="desc">Кольцо и общий писатель прошли по одному замеру без пропусков при интервале пять секунд. Остальные настройки дали потери.</desc>
+<rect width="1080" height="630" rx="16" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="36" y="46" font-size="28" fill="#193044" font-weight="700" text-anchor="start">Где пропадали кадры на RV1106</text>
+<text x="36" y="78" font-size="17" fill="#526474" font-weight="400" text-anchor="start">Девять записей по 158–160 с  ·  IMX290  ·  тёмная сцена  ·  H.265</text>
+<rect x="36" y="105" width="16" height="16" fill="#2165ae" rx="3"/>
+<text x="62" y="119" font-size="16" fill="#193044" font-weight="400" text-anchor="start">Пропущено камерой</text>
+<rect x="289" y="105" width="16" height="16" fill="#ce6103" rx="3"/>
+<text x="315" y="119" font-size="16" fill="#193044" font-weight="400" text-anchor="start">Потеряно в очереди перед VO</text>
+<text x="1028" y="119" font-size="16" fill="#193044" font-weight="700" text-anchor="end">Всего</text>
+<text x="385" y="154" font-size="14" fill="#526474" font-weight="400" text-anchor="middle">0</text>
+<rect x="385" y="164" width="1" height="392" fill="#d9e4ee" rx="0"/>
+<text x="505" y="154" font-size="14" fill="#526474" font-weight="400" text-anchor="middle">10</text>
+<rect x="505" y="164" width="1" height="392" fill="#d9e4ee" rx="0"/>
+<text x="625" y="154" font-size="14" fill="#526474" font-weight="400" text-anchor="middle">20</text>
+<rect x="625" y="164" width="1" height="392" fill="#d9e4ee" rx="0"/>
+<text x="745" y="154" font-size="14" fill="#526474" font-weight="400" text-anchor="middle">30</text>
+<rect x="745" y="164" width="1" height="392" fill="#d9e4ee" rx="0"/>
+<text x="865" y="154" font-size="14" fill="#526474" font-weight="400" text-anchor="middle">40</text>
+<rect x="865" y="164" width="1" height="392" fill="#d9e4ee" rx="0"/>
+<text x="36" y="192" font-size="15" fill="#526474" font-weight="700" text-anchor="start">A</text>
+<text x="96" y="192" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Кольцо</text>
+<text x="357" y="192" font-size="16" fill="#193044" font-weight="400" text-anchor="end">1 с</text>
+<rect x="385" y="174" width="144" height="26" fill="#2165ae" rx="0"/>
+<text x="457" y="192" font-size="14" fill="white" font-weight="700" text-anchor="middle">12</text>
+<rect x="529" y="174" width="384" height="26" fill="#ce6103" rx="0"/>
+<text x="721" y="192" font-size="14" fill="white" font-weight="700" text-anchor="middle">32</text>
+<text x="1026" y="193" font-size="18" fill="#193044" font-weight="700" text-anchor="end">44</text>
+<text x="36" y="235" font-size="15" fill="#526474" font-weight="700" text-anchor="start">B2</text>
+<text x="96" y="235" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Кольцо</text>
+<text x="357" y="235" font-size="16" fill="#193044" font-weight="400" text-anchor="end">2 с</text>
+<rect x="385" y="217" width="156" height="26" fill="#2165ae" rx="0"/>
+<text x="463" y="235" font-size="14" fill="white" font-weight="700" text-anchor="middle">13</text>
+<rect x="541" y="217" width="240" height="26" fill="#ce6103" rx="0"/>
+<text x="661" y="235" font-size="14" fill="white" font-weight="700" text-anchor="middle">20</text>
+<text x="1026" y="236" font-size="18" fill="#193044" font-weight="700" text-anchor="end">33</text>
+<text x="36" y="278" font-size="15" fill="#526474" font-weight="700" text-anchor="start">B5</text>
+<text x="96" y="278" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Кольцо</text>
+<text x="357" y="278" font-size="16" fill="#193044" font-weight="400" text-anchor="end">5 с</text>
+<rect x="385" y="259" width="159" height="28" fill="#d8f3e8" rx="7"/>
+<text x="398" y="278" font-size="15" fill="#06715f" font-weight="700" text-anchor="start">Без пропусков</text>
+<text x="1026" y="279" font-size="18" fill="#06715f" font-weight="700" text-anchor="end">0</text>
+<text x="36" y="321" font-size="15" fill="#526474" font-weight="700" text-anchor="start">C</text>
+<text x="96" y="321" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Два буфера¹</text>
+<text x="357" y="321" font-size="16" fill="#193044" font-weight="400" text-anchor="end">1 с</text>
+<rect x="385" y="303" width="24" height="26" fill="#2165ae" rx="0"/>
+<text x="397" y="321" font-size="14" fill="white" font-weight="700" text-anchor="middle">2</text>
+<rect x="409" y="303" width="132" height="26" fill="#ce6103" rx="0"/>
+<text x="475" y="321" font-size="14" fill="white" font-weight="700" text-anchor="middle">11</text>
+<text x="1026" y="322" font-size="18" fill="#193044" font-weight="700" text-anchor="end">13</text>
+<text x="36" y="364" font-size="15" fill="#526474" font-weight="700" text-anchor="start">D1</text>
+<text x="96" y="364" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Общий писатель</text>
+<text x="357" y="364" font-size="16" fill="#193044" font-weight="400" text-anchor="end">1 с</text>
+<rect x="385" y="346" width="72" height="26" fill="#2165ae" rx="0"/>
+<text x="421" y="364" font-size="14" fill="white" font-weight="700" text-anchor="middle">6</text>
+<rect x="457" y="346" width="240" height="26" fill="#ce6103" rx="0"/>
+<text x="577" y="364" font-size="14" fill="white" font-weight="700" text-anchor="middle">20</text>
+<text x="1026" y="365" font-size="18" fill="#193044" font-weight="700" text-anchor="end">26</text>
+<text x="36" y="407" font-size="15" fill="#526474" font-weight="700" text-anchor="start">D2</text>
+<text x="96" y="407" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Общий писатель</text>
+<text x="357" y="407" font-size="16" fill="#193044" font-weight="400" text-anchor="end">2 с</text>
+<rect x="385" y="389" width="144" height="26" fill="#2165ae" rx="0"/>
+<text x="457" y="407" font-size="14" fill="white" font-weight="700" text-anchor="middle">12</text>
+<rect x="529" y="389" width="168" height="26" fill="#ce6103" rx="0"/>
+<text x="613" y="407" font-size="14" fill="white" font-weight="700" text-anchor="middle">14</text>
+<text x="1026" y="408" font-size="18" fill="#193044" font-weight="700" text-anchor="end">26</text>
+<text x="36" y="450" font-size="15" fill="#526474" font-weight="700" text-anchor="start">D5</text>
+<text x="96" y="450" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Общий писатель</text>
+<text x="357" y="450" font-size="16" fill="#193044" font-weight="400" text-anchor="end">5 с</text>
+<rect x="385" y="431" width="159" height="28" fill="#d8f3e8" rx="7"/>
+<text x="398" y="450" font-size="15" fill="#06715f" font-weight="700" text-anchor="start">Без пропусков</text>
+<text x="1026" y="451" font-size="18" fill="#06715f" font-weight="700" text-anchor="end">0</text>
+<text x="36" y="493" font-size="15" fill="#526474" font-weight="700" text-anchor="start">D10</text>
+<text x="96" y="493" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Общий писатель</text>
+<text x="357" y="493" font-size="16" fill="#193044" font-weight="400" text-anchor="end">10 с</text>
+<rect x="385" y="475" width="24" height="26" fill="#2165ae" rx="0"/>
+<text x="397" y="493" font-size="14" fill="white" font-weight="700" text-anchor="middle">2</text>
+<rect x="409" y="475" width="84" height="26" fill="#ce6103" rx="0"/>
+<text x="451" y="493" font-size="14" fill="white" font-weight="700" text-anchor="middle">7</text>
+<text x="1026" y="494" font-size="18" fill="#193044" font-weight="700" text-anchor="end">9</text>
+<text x="36" y="536" font-size="15" fill="#526474" font-weight="700" text-anchor="start">A2</text>
+<text x="96" y="536" font-size="15" fill="#193044" font-weight="400" text-anchor="start">Кольцо · повтор</text>
+<text x="357" y="536" font-size="16" fill="#193044" font-weight="400" text-anchor="end">1 с</text>
+<rect x="385" y="518" width="48" height="26" fill="#2165ae" rx="0"/>
+<text x="409" y="536" font-size="14" fill="white" font-weight="700" text-anchor="middle">4</text>
+<rect x="433" y="518" width="120" height="26" fill="#ce6103" rx="0"/>
+<text x="493" y="536" font-size="14" fill="white" font-weight="700" text-anchor="middle">10</text>
+<text x="1026" y="537" font-size="18" fill="#193044" font-weight="700" text-anchor="end">14</text>
+<text x="36" y="590" font-size="15" fill="#526474" font-weight="400" text-anchor="start">¹ В опыте C службы записывали журналы датчиков самостоятельно. В D их принимал общий писатель.</text>
+</g></svg>
