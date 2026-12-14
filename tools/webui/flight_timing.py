@@ -5,12 +5,15 @@ import csv
 import math
 
 
-def log_rows(path):
-    """@brief Прочитать завершённые строки журнала до нулевого хвоста после потери питания."""
+def log_rows(path, complete_lines=False):
+    """@brief Прочитать строки до нулевого хвоста после потери питания.
+    @param path Файл CSV. @param complete_lines Требовать перевод строки в конце записи.
+    @return Итератор по полным наборам полей.
+    """
     with path.open() as stream:
         def lines():
             for line in stream:
-                if "\0" in line:
+                if "\0" in line or (complete_lines and not line.endswith("\n")):
                     break
                 if not line.startswith("#"):
                     yield line
@@ -31,7 +34,18 @@ def recorded_frames(directory, frames, index_tail=False):
     by_id = {int(r['frame']): r for r in frames}
     last_logged = max(by_id,default=-1)
     result, previous, last_capture = [], -1, -1
-    for index, row in enumerate(log_rows(path)):
+    # Учитываем только пакет, целиком попавший на диск. Поддерживаем и каталоги одних журналов.
+    video = directory / 'video.h265'
+    size = video.stat().st_size if video.is_file() else None
+    end = 0
+    for index, row in enumerate(log_rows(path, complete_lines=True)):
+        if 'byte_offset' in row and 'byte_length' in row:
+            length = int(row['byte_length'])
+            if length <= 0 or int(row['byte_offset']) != end:
+                raise ValueError('Нарушены границы пакетов в video_index.csv')
+            end += length
+            if size is not None and end > size:
+                break
         frame = int(row['frame'])
         capture = int(row['capture_ns'])
         if int(row['video_index']) != index or frame <= previous or capture <= last_capture:

@@ -42,6 +42,28 @@ class TimingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     recorded_frames(path,frames,index_tail=True)
 
+    def test_torn_video_and_index(self):
+        """@brief После обрыва доверяем завершённым пакетам и строкам без сдвига номера."""
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            video = path/'video.h265'
+            index = path/'video_index.csv'
+            head = 'video_index,frame,capture_ns,byte_offset,byte_length,camera_sequence\n'
+            first, second = '0,0,100,0,3,8\n', '1,1,200,3,4,9\n'
+            index.write_text(head + first + second)
+            self.assertEqual(len(recorded_frames(path, [])), 2)
+            video.write_bytes(b'abcdef')
+            self.assertEqual(len(recorded_frames(path, [])), 1)
+            video.write_bytes(b'abcdefg')
+            self.assertEqual(len(recorded_frames(path, [])), 2)
+            for tail in (second.rstrip(), second[:7], second[:-1] + '\0\n'):
+                index.write_text(head + first + tail)
+                self.assertEqual(len(recorded_frames(path, [])), 1)
+            for tail in ('1,1,200,2,4,9\n', '1,1,200,4,2,9\n', '1,1,200,3,0,9\n'):
+                index.write_text(head + first + tail)
+                with self.assertRaises(ValueError):
+                    recorded_frames(path, [])
+
     def test_independent_capture(self):
         """@brief Снимок VO может отсутствовать в начале, середине и конце видео."""
         with tempfile.TemporaryDirectory() as name:
