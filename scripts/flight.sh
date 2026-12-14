@@ -111,7 +111,8 @@ get)
         tag=()
     fi
     if [[ -f "$local_dir/video_index.csv" ]]; then
-        cmake -S desktop -B desktop/build && cmake --build desktop/build --target flight_render -j"$(nproc)" || exit 1
+        ./scripts/build_guard.py -- cmake -S desktop -B desktop/build || exit $?
+        ./scripts/build_guard.py -- cmake --build desktop/build --target flight_render || exit $?
         ./desktop/build/flight_render "$local_dir" --camera-only || exit 1
     else
         # Старые записи без индекса времени камеры.
