@@ -47,12 +47,80 @@ static void *check_wrapped_blocks(void *arg)
     return NULL;
 }
 
+/** @brief Сверить видеопакеты, индексы и порции, перешедшие через границу области.
+ * @return 0 при прохождении проверок. */
+static int check_batches(void)
+{
+    unsigned char data[65536], readback[65536];
+    CHECK(record_start_mode(".", 0, 0) < 0 && errno == EINVAL);
+    CHECK(record_start_mode(".", 2000, 5000) == 0);
+    FILE *video = record_open("video", "wb");
+    FILE *index = record_open("index", "w");
+    CHECK(video && index && fputs("header\n", index) >= 0);
+    CHECK(!record_bind_video(video, index));
+    for (int i = 0; i < 170; ++i) {
+        char row[32];
+        int len = snprintf(row, sizeof(row), "%d\n", i);
+        memset(data, i, sizeof(data));
+        CHECK(record_video(data, sizeof(data), row, len) == 1);
+        // Писатель получает время для выгрузки даже на нагруженном CI.
+        if (i % 40 == 0) usleep(30000);
+    }
+    CHECK(record_finish() == 0);
+    video = fopen("video", "rb");
+    index = fopen("index", "r");
+    char line[32];
+    CHECK(video && index && fgets(line, sizeof(line), index) && !strcmp(line,"header\n"));
+    for (int i = 0; i < 170; ++i) {
+        int num;
+        memset(data, i, sizeof(data));
+        CHECK(fread(readback, 1, sizeof(data), video) == sizeof(data));
+        CHECK(!memcmp(readback, data, sizeof(data)));
+        CHECK(fscanf(index, "%d", &num) == 1 && num == i);
+    }
+    CHECK(fgetc(video) == EOF && fgetc(index) == '\n' && fgetc(index) == EOF);
+    fclose(video);
+    fclose(index);
+    CHECK(record_start_mode(".", 1000, 2000) == 0);
+    video = record_open("/dev/full", "wb");
+    index = record_open("index", "w");
+    CHECK(video && index && !record_bind_video(video, index));
+    CHECK(record_video(data, 100, "1\n", 2) == 1);
+    CHECK(record_finish() < 0 && errno == ENOSPC);
+    struct stat st;
+    CHECK(!stat("index", &st) && !st.st_size);
+
+    // Если писатель ждёт FIFO, производитель может заполнять вторую область.
+    CHECK(mkfifo("blocked", 0600) == 0);
+    int reader = open("blocked", O_RDONLY | O_NONBLOCK);
+    CHECK(reader >= 0 && !record_start_mode(".", 60000, 60000));
+    video = record_open("blocked", "wb");
+    index = record_open("index", "w");
+    CHECK(video && index && !record_bind_video(video, index));
+    int total = 0;
+    while (total < 160 && record_video(data, sizeof(data), "x", 1) == 1) ++total;
+    CHECK(total > 64 && total < 128 && record_error() == ENOBUFS);
+    CHECK(!fcntl(reader, F_SETFL, 0));
+    // На границе ошибки разрешаем принять только уже зарезервированные данные.
+    size_t left = (size_t)total * sizeof(data);
+    while (left) {
+        ssize_t n = read(reader, readback, sizeof(readback));
+        CHECK(n > 0 && (size_t)n <= left);
+        left -= (size_t)n;
+    }
+    CHECK(record_finish() < 0 && errno == ENOBUFS);
+    close(reader);
+    CHECK(!unlink("blocked"));
+    return 0;
+}
+
 /** @brief Проверить порядок блоков, полный сброс, границу памяти и ошибку записи.
  * @return 0 при успехе. */
 int main(void)
 {
     char dir[] = "/tmp/vo-record-test.XXXXXX";
     CHECK(mkdtemp(dir) && chdir(dir) == 0);
+    CHECK(!check_batches());
     CHECK(record_start(".") == 0);
     FILE *video = record_open("video", "wb");
     FILE *index = record_open("index", "w");

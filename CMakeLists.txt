@@ -35,6 +35,7 @@ target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-
 set(VO_SOURCES
     src/app/vo_arguments.cpp
     src/record/record_io.c src/record/record_writer.c
+    src/record/record_buffer.c
     src/app/vo_main.cpp
     src/app/vo_session.cpp
     src/hw/camera.cpp

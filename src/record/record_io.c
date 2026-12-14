@@ -12,10 +12,11 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include "record_writer.h"
+#include "record_buffer.h"
 #include <time.h>
 
 #define QUEUE_BYTES (8u * 1024 * 1024) ///< Лимит памяти очереди, включая блок в работе.
-#define OUTPUT_COUNT 10 ///< Видео, индекс, статистика и журналы одного трекера.
+#define OUTPUT_COUNT RECORD_CHANNELS ///< Видео, индекс, статистика и журналы одного трекера.
 
 typedef struct {
     uint32_t size; ///< Размер данных в байтах. Ноль, пока производитель копирует данные.
@@ -53,6 +54,131 @@ int record_error(void)
     return err;
 }
 
+static RecordBuffer banks[2]; ///< Две половины вместо кольца, суммарно 8 МиБ.
+static RecordBuffer *active, *pending; ///< Заполняемая и закрытая области под lock.
+static unsigned batch_ms; ///< Ноль оставляет прежний кольцевой режим.
+static unsigned batches; ///< Число закрытых порций за сеанс.
+static size_t bank_peak; ///< Наибольшее заполнение одной области.
+static Output *movie, *mapping; ///< Пара файлов, зарегистрированная до запуска кодера.
+
+/** @brief Закрыть порцию. После смены новые данные всегда идут в другую половину.
+ * Вызывается под lock при свободной второй области. */
+static void rotate(void)
+{
+    pending = active;
+    active = active == banks ? banks + 1 : banks;
+    ++batches;
+    pthread_cond_signal(&ready);
+}
+
+/** @brief Атомарно принять один блок или пакет вместе с индексом.
+ * @param a Файл. @param src Данные. @param size Длина данных.
+ * @param b Файл индекса либо NULL. @param row Строка индекса. @param len Длина строки.
+ * @return 0 или -1 с errno. */
+static int submit(Output *a, const void *src, size_t size, Output *b, const void *row, size_t len)
+{
+    size_t need = buffer_cost(size) + (b ? buffer_cost(len) : 0);
+    pthread_mutex_lock(&lock);
+    if (!failure && need <= RECORD_CAPACITY && need > RECORD_CAPACITY - active->used && !pending)
+        rotate();
+    if (need > RECORD_CAPACITY - active->used) fail(ENOBUFS);
+    if (failure) {
+        int err = failure;
+        pthread_mutex_unlock(&lock);
+        errno = err;
+        return -1;
+    }
+    RecordBuffer *bank = active;
+    ++bank->copying;
+    void *packet = buffer_reserve(bank, a - outputs, a->fd, size);
+    void *index = b ? buffer_reserve(bank, b - outputs, b->fd, len) : NULL;
+    used += need;
+    if (used > peak) peak = used;
+    if (bank->used > bank_peak) bank_peak = bank->used;
+    if (!pending && bank->used >= RECORD_CAPACITY * 3 / 4) rotate();
+    pthread_mutex_unlock(&lock);
+
+    memcpy(packet, src, size);
+    if (index) memcpy(index, row, len);
+
+    pthread_mutex_lock(&lock);
+    if (!--bank->copying && bank == pending) pthread_cond_signal(&ready);
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
+int record_bind_video(FILE *video, FILE *index)
+{
+    if (!batch_ms) return 0;
+    movie = mapping = NULL;
+    for (int i = 0; i < count; ++i) {
+        if (outputs[i].stream == video) movie = outputs + i;
+        if (outputs[i].stream == index) mapping = outputs + i;
+    }
+    if (!video || !index || !movie || !mapping || movie >= mapping) {
+        movie = mapping = NULL;
+        errno = EINVAL;
+        return -1;
+    }
+    // Заголовок индекса должен опередить первую строку даже при остановке сразу после старта.
+    return fflush(index);
+}
+
+int record_video(const void *src, size_t size, const char *row, size_t len)
+{
+    if (!batch_ms) return 0;
+    if (!movie || !mapping || !size || !len) { errno = EINVAL; return -1; }
+    return submit(movie, src, size, mapping, row, len) ? -1 : 1;
+}
+
+/** @brief Выгружать порции и подтверждать файлы по независимым таймерам.
+ * @param arg Не используется. @return NULL после опустошения обеих областей. */
+static void *batch_loop(void *arg)
+{
+    (void)arg;
+    prctl(PR_SET_NAME, "vo-record-io");
+    uint64_t now = writer_now();
+    const uint64_t period = (uint64_t)batch_ms * 1000000;
+    const uint64_t confirm = (uint64_t)sync_ms * 1000000;
+    uint64_t next = now + period, sync = now + confirm;
+    int err = 0;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        now = writer_now();
+        if (!pending && active->used && (stopping || now >= next || now >= sync ||
+                                       active->used >= RECORD_CAPACITY * 3 / 4)) rotate();
+        if (pending) {
+            RecordBuffer *bank = pending;
+            while (bank->copying) pthread_cond_wait(&ready, &lock);
+            next = writer_now() + period;
+            pthread_mutex_unlock(&lock);
+            if (!err) err = buffer_write(bank);
+            pthread_mutex_lock(&lock);
+            if (err) fail(err);
+            used -= bank->used;
+            *bank = (RecordBuffer){.data = bank->data};
+            pending = NULL;
+            // После истечения срока подтвердить эту порцию даже под непрерывной нагрузкой.
+            if (now < sync) continue;
+        }
+        if (stopping && !active->used) break;
+        if (now >= sync) {
+            pthread_mutex_unlock(&lock);
+            if (!err) err = writer_sync(directory);
+            sync = writer_now() + confirm;
+            pthread_mutex_lock(&lock);
+            if (err) fail(err);
+            continue;
+        }
+        if (now >= next) next = now + period;
+        uint64_t wake = next < sync ? next : sync;
+        struct timespec deadline = {wake / 1000000000, wake % 1000000000};
+        pthread_cond_timedwait(&ready, &lock, &deadline);
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
 /** @brief Найти место под заголовок и данные с округлением до границы следующего заголовка.
  * @param bytes Длина данных до QUEUE_BYTES. @return Число занятых байтов кольца. */
 static size_t block_span(size_t bytes)
@@ -74,6 +200,7 @@ static size_t contiguous(size_t pos, size_t bytes)
 static ssize_t enqueue(void *cookie, const char *data, size_t size)
 {
     if (!size) return 0;
+    if (batch_ms) return submit(cookie, data, size, NULL, NULL, 0) ? 0 : (ssize_t)size;
     pthread_mutex_lock(&lock);
     if (size > QUEUE_BYTES || block_span(size) > QUEUE_BYTES - used)
         fail(ENOBUFS);
@@ -190,9 +317,15 @@ int record_start(const char *dir)
 
 int record_start_timed(const char *dir, unsigned interval)
 {
+    return record_start_mode(dir, 0, interval);
+}
+
+int record_start_mode(const char *dir, unsigned batch, unsigned interval)
+{
     if (directory >= 0) { errno = EBUSY; return -1; }
-    if (!interval || interval > 60000) { errno = EINVAL; return -1; }
+    if (!interval || interval > 60000 || batch > 60000) { errno = EINVAL; return -1; }
     sync_ms = interval;
+    batch_ms = batch;
     writer_reset();
     directory = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return -1;
@@ -203,6 +336,12 @@ int record_start_timed(const char *dir, unsigned interval)
         errno = ENOMEM;
         return -1;
     }
+    _Static_assert(2 * RECORD_CAPACITY == QUEUE_BYTES, "buffer budget");
+    banks[0] = (RecordBuffer){.data = ring};
+    banks[1] = (RecordBuffer){.data = ring + RECORD_CAPACITY};
+    active = banks;
+    pending = NULL;
+    batches = bank_peak = 0;
     pthread_condattr_t attr;
     int rc = pthread_condattr_init(&attr);
     if (!rc) {
@@ -211,7 +350,7 @@ int record_start_timed(const char *dir, unsigned interval)
         pthread_condattr_destroy(&attr);
     }
     if (!rc) {
-        rc = pthread_create(&writer, NULL, write_loop, NULL);
+        rc = pthread_create(&writer, NULL, batch_ms ? batch_loop : write_loop, NULL);
         if (rc) pthread_cond_destroy(&ready);
     }
     if (rc) {
@@ -279,6 +418,9 @@ int record_finish(void)
     pthread_cond_destroy(&ready);
     fprintf(stderr, "vo: record queue peak %zu/%u bytes, %s\n", peak, QUEUE_BYTES,
             err ? strerror(err) : "drained");
+    fprintf(stderr, "record: batch_ms=%u sync_ms=%u batches=%u bank_peak=%zu\n",
+            batch_ms, sync_ms, batches, bank_peak);
+    movie = mapping = NULL;
     writer_report();
     count = stopping = failure = 0;
     head = used = peak = 0;

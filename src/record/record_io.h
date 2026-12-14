@@ -14,6 +14,17 @@ int record_start(const char *dir);
 /** @brief Начать запись с заданным периодом подтверждения.
  * @param dir Каталог. @param interval Период от 1 до 60000 мс. @return 0 или -1 с errno. */
 int record_start_timed(const char *dir, unsigned interval);
+/** @brief Начать сеанс в кольцевом или пакетном режиме.
+ * @param dir Каталог. @param batch Интервал порций в мс, 0 для кольца.
+ * @param interval Период syncfs в мс. @return 0 или -1 с errno. */
+int record_start_mode(const char *dir, unsigned batch, unsigned interval);
+/** @brief Связать пакет с индексом до первого кадра.
+ * @param video Видеопоток. @param index Поток индекса. @return 0 или -1 при ошибке. */
+int record_bind_video(FILE *video, FILE *index);
+/** @brief Скопировать кадр и индекс до возврата памяти аппаратному кодеру.
+ * @param src Пакет. @param size Размер. @param row Строка CSV. @param len Длина.
+ * @return 1 при успехе, 0 для обычного stdio, -1 при ошибке. */
+int record_video(const void *src, size_t size, const char *row, size_t len);
 /** @brief Открыть поток вывода. @param path Новый файл. @param mode Режим w или wb. @return Поток или NULL. */
 FILE *record_open(const char *path, const char *mode);
 /** @brief Перенаправить секундную статистику в очередь, если stdout — файл.

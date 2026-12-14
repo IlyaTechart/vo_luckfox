@@ -20,6 +20,9 @@
 #include "rk_mpi_mb.h"
 #include "rk_mpi_venc.h"
 #include "h265enc.h"
+#ifdef VO_RECORD_IO
+#include "../record/record_io.h"
+#endif
 #include "rga/im2d.h"
 
 #define VENC_CH  0  ///< номер канала кодера rockit
@@ -275,18 +278,28 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
         RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
         return result;
     }
-    size_t written = fwrite(data, 1, len, out);
-    int flushed=fflush(out);
-    int indexed=1;
-    if (index_file && written==len && !flushed) {
-        indexed= fprintf(index_file,"%llu,%d,%llu,%llu,%llu,%zu,%u\n",
+    char row[192];
+    int accepted = 0;
+    int chars = 0;
+    if (index_file) {
+        chars = snprintf(row, sizeof(row), "%llu,%d,%llu,%llu,%llu,%zu,%u\n",
             (unsigned long long)video_number,frame_id,(unsigned long long)capture_ns,
-            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len,sequence)>0;
-        if (fflush(index_file)) indexed=0;
+            (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len,sequence);
+        if (chars <= 0 || (size_t)chars >= sizeof(row)) accepted = -1;
+#ifdef VO_RECORD_IO
+        else accepted = record_video(data, len, row, (size_t)chars);
+#endif
     }
-    ++video_number; video_bytes+=written;
+    if (!accepted) {
+        // В режиме кольца сохраняем прежний порядок выдачи в stdio.
+        accepted = fwrite(data, 1, len, out) == len && !fflush(out) ? 1 : -1;
+        if (accepted > 0 && index_file &&
+            (fwrite(row, 1, chars, index_file) != (size_t)chars || fflush(index_file)))
+            accepted = -1;
+    }
+    if (accepted > 0) { ++video_number; video_bytes += len; }
     RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
-    return written == len && !flushed && indexed ? 0 : -1;
+    return accepted > 0 ? 0 : -1;
 }
 
 void h265enc_stop(void)

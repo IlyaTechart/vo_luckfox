@@ -117,7 +117,8 @@ target_include_directories(klt_lens_test PRIVATE ${SRC}/vo_klt ${OpenCV_INCLUDE_
 target_link_libraries(klt_lens_test ${OpenCV_LIBS})
 add_test(NAME klt_lens COMMAND klt_lens_test)
 
-add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/record/record_writer.c)
+add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/record/record_writer.c
+    ${SRC}/record/record_buffer.c)
 target_compile_definitions(record_io_test PRIVATE VO_RECORD_IO)
 target_link_libraries(record_io_test PRIVATE pthread)
 add_test(NAME record_io COMMAND record_io_test)

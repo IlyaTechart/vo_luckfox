@@ -93,6 +93,7 @@ static bool output_failed; ///< Пишет поток кодера, читает
 static FILE        *stream_out = NULL;  ///< настоящий stdout — сюда идёт видео (ключ -s)
 static int          dbg_kbps = 8000;    ///< битрейт отладочного видео, кбит/с (ключ -dbg-kbps)
 static std::string  rec_dir;            ///< папка записи полёта (ключ -rec), пусто — не писать
+static unsigned rec_batch_ms = 0; ///< Ноль выбирает штатное кольцо.
 static unsigned rec_sync_ms = 1000; ///< Период syncfs при записи.
 static int          rec_kbps = 4000;    ///< битрейт записи полёта, кбит/с (ключ -rec-kbps)
 static int          rec_points = 1;     ///< 1 — писать points.bin (снимки трекера для отладочного видео; ключ -rec-points)
@@ -621,14 +622,14 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
             ir_cut = v[0] == '1';
             continue;
         }
-        if (k == "rec-sync-ms") {
+        if (k == "rec-sync-ms" || k == "rec-batch-ms") {
             char *end = nullptr;
             long ms = strtol(v, &end, 10);
-            if (!*v || *end || ms < 1 || ms > 60000) {
+            if (!*v || *end || ms < (k == "rec-batch-ms" ? 0 : 1) || ms > 60000) {
                 fprintf(stderr, "vo: invalid -%s %s\n", k.c_str(), v);
                 return -1;
             }
-            rec_sync_ms = (unsigned)ms;
+            (k == "rec-sync-ms" ? rec_sync_ms : rec_batch_ms) = (unsigned)ms;
             continue;
         }
         if (k == "vo-mode") continue; // Метод уже выбран при запуске.
@@ -738,7 +739,7 @@ int main(int argc, char **argv)
         std::string vpath = rec_dir + "/video.h265", cpath = rec_dir + "/frames.csv";
         // Дочерние службы пишут в тот же каталог; их CSV попадут в общий syncfs.
         if (setenv("VO_RECORD_GROUP_SYNC", "1", 1)) { perror("record environment"); return 1; }
-        if (record_start_timed(rec_dir.c_str(), rec_sync_ms) < 0) { perror("record writer"); return 1; }
+        if (record_start_mode(rec_dir.c_str(), rec_batch_ms, rec_sync_ms) < 0) { perror("record writer"); return 1; }
         rec_video = record_open(vpath.c_str(), "wb");
         rec_csv = record_open(cpath.c_str(), "w");
 #ifdef VO_USE_CCORR
@@ -748,7 +749,7 @@ int main(int argc, char **argv)
 #endif
         rec_index=record_open((rec_dir+"/video_index.csv").c_str(),"w");
         h265enc_set_index(rec_index);
-        if (!rec_video || !rec_csv || !rec_index) {
+        if (!rec_video || !rec_csv || !rec_index || record_bind_video(rec_video, rec_index)) {
             fprintf(stderr, "vo: cannot write to %s: %s\n", rec_dir.c_str(), strerror(errno));
             return 1;
         }
