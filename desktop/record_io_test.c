@@ -3,6 +3,8 @@
  */
 #define _GNU_SOURCE
 #include "../src/record/record_io.h"
+#include "../src/record/record_ipc.h"
+#include <sys/socket.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -114,6 +116,50 @@ static int check_batches(void)
     return 0;
 }
 
+/** @brief Проверить два запуска, единственный заголовок, обрыв канала и нехватку места в сокете.
+ * @return 0 при успехе. */
+static int check_links(void)
+{
+    CHECK(!record_start_mode(".", 5000, 5000) && !record_links_start("."));
+    for (int i = 1; i <= 2; ++i) {
+        CHECK(!record_client_begin(dup(record_sender(REC_FC))));
+        FILE *f = record_client_open(REC_MAV);
+        CHECK(f && fputs("t,", f) >= 0 && !fflush(f));
+        CHECK(fprintf(f, "msg\n%d,GPS\n", i) > 0 && !fclose(f));
+        CHECK(!record_client_end(0));
+    }
+    record_links_stop();
+    CHECK(!record_finish());
+    FILE *f = fopen("mav.csv", "r");
+    char data[64] = {0};
+    const char expected[] = "t,msg\n1,GPS\n2,GPS\n";
+    CHECK(f && fread(data, 1, sizeof(data), f) == sizeof(expected) - 1);
+    CHECK(!strcmp(data, expected) && !fclose(f) && !unlink("mav.csv"));
+
+    CHECK(!record_start(".") && !record_links_start("."));
+    int fd = dup(record_sender(REC_RF));
+    CHECK(!record_client_begin(fd) && !close(fd));
+    record_links_stop();
+    CHECK(record_finish() < 0 && errno == EPIPE);
+
+    // Получатель не читает. После исчерпания буфера ожидаем ошибку вместо ожидания.
+    int pair[2], cap = 8192;
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    CHECK(!setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)));
+    CHECK(!record_client_begin(pair[1]));
+    f = record_client_open(REC_RANGE);
+    CHECK(f);
+    char block[4096] = {0};
+    for (int i = 0; i < 256 && !ferror(f); ++i) {
+        fwrite(block, 1, sizeof(block), f);
+        fflush(f);
+    }
+    CHECK(ferror(f));
+    fclose(f);
+    CHECK(record_client_end(0) < 0 && !close(pair[0]));
+    return 0;
+}
+
 /** @brief Проверить порядок блоков, полный сброс, границу памяти и ошибку записи.
  * @return 0 при успехе. */
 int main(void)
@@ -121,6 +167,7 @@ int main(void)
     char dir[] = "/tmp/vo-record-test.XXXXXX";
     CHECK(mkdtemp(dir) && chdir(dir) == 0);
     CHECK(!check_batches());
+    CHECK(!check_links());
     CHECK(record_start(".") == 0);
     FILE *video = record_open("video", "wb");
     FILE *index = record_open("index", "w");

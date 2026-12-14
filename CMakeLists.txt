@@ -35,7 +35,7 @@ target_link_options(flight_research PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-
 set(VO_SOURCES
     src/app/vo_arguments.cpp
     src/record/record_io.c src/record/record_writer.c
-    src/record/record_buffer.c
+    src/record/record_buffer.c src/record/record_ipc.c
     src/app/vo_main.cpp
     src/app/vo_session.cpp
     src/hw/camera.cpp
@@ -122,7 +122,7 @@ add_executable(m01_test tools/m01_test.c)
 target_include_directories(m01_test PRIVATE src/hw)
 target_link_libraries(m01_test PRIVATE pthread)
 
-add_executable(flight_controller src/app/flight_controller_main.cpp src/hw/mavlink_rx.cpp)
+add_executable(flight_controller src/record/record_client.c src/app/flight_controller_main.cpp src/hw/mavlink_rx.cpp)
 add_dependencies(vo flight_controller)
 
 add_executable(mav_test tools/mav_test.cpp src/hw/mavlink_rx.cpp)
@@ -140,6 +140,6 @@ target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO)
 target_include_directories(vo_replay PRIVATE src/vo_phase src/vo src/hw src/debug)
 target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
 
-add_executable(rangefinder src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
+add_executable(rangefinder src/record/record_client.c src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
 add_dependencies(vo rangefinder)
 add_dependencies(m01_test rangefinder)

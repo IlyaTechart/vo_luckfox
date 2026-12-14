@@ -35,6 +35,7 @@
  * высота, GPS. При записи полёта — `mav.csv` (все сообщения) и углы/высота в каждой строке frames.csv. Углы передаются трекеру на момент кадра. Порт не открылся — vo работает дальше без контроллера.
  */
 #include "../record/record_io.h"
+#include "../record/record_ipc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +94,7 @@ static bool output_failed; ///< Пишет поток кодера, читает
 static FILE        *stream_out = NULL;  ///< настоящий stdout — сюда идёт видео (ключ -s)
 static int          dbg_kbps = 8000;    ///< битрейт отладочного видео, кбит/с (ключ -dbg-kbps)
 static std::string  rec_dir;            ///< папка записи полёта (ключ -rec), пусто — не писать
+static bool rec_sensors = false; ///< Доставлять журналы служб в общий писатель.
 static unsigned rec_batch_ms = 0; ///< Ноль выбирает штатное кольцо.
 static unsigned rec_sync_ms = 1000; ///< Период syncfs при записи.
 static int          rec_kbps = 4000;    ///< битрейт записи полёта, кбит/с (ключ -rec-kbps)
@@ -622,6 +624,14 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
             ir_cut = v[0] == '1';
             continue;
         }
+        if (k == "rec-sensors") {
+            if (strcmp(v, "0") && strcmp(v, "1")) {
+                fprintf(stderr, "vo: invalid -rec-sensors %s\n", v);
+                return -1;
+            }
+            rec_sensors = *v == '1';
+            continue;
+        }
         if (k == "rec-sync-ms" || k == "rec-batch-ms") {
             char *end = nullptr;
             long ms = strtol(v, &end, 10);
@@ -792,6 +802,11 @@ int main(int argc, char **argv)
            stream ? "on" : "off", rec_dir.empty() ? "" : ", recording to ", rec_dir.c_str());
     int encode = stream || !rec_dir.empty();    // кодер нужен: отладочное видео или запись полёта
 
+    if (rec_csv && !(status_log = record_status_stream())) perror("record status log");
+    if (rec_csv && rec_sensors && record_links_start(rec_dir.c_str())) {
+        perror("record sensor channels");
+        return 1;
+    }
     const bool mav_on = session.start_sensors("/dev/ttyS3", RANGE_SOCKET,
                                               mav_dev.c_str(), mav_baud, mav_roll_sign, mav_pitch_sign);
     if (mav_on && mav_yaw) {
@@ -822,7 +837,6 @@ int main(int argc, char **argv)
     const bool encoder_started = encode && pthread_create(&th, NULL, stream_thread, NULL) == 0;    // сжатие и отправка/запись видео
     const bool draw_started = stream && encoder_started && pthread_create(&th_draw, NULL, draw_thread, NULL) == 0; // рисование пометок (только -s)
 
-    if (rec_csv && !(status_log = record_status_stream())) perror("record status log");
     bool failed = !status_log || (encode && !encoder_started) || (stream && !draw_started);
     if (failed) { fprintf(stderr, "vo: cannot start video threads\n"); running = false; }
 
@@ -1134,6 +1148,7 @@ int main(int argc, char **argv)
     rga_prep_close();
     camera_close();
     RK_MPI_SYS_Exit();
+    session.stop_sensors();
     if (record_finish() < 0) { perror("recording"); failed = true; }
     printf("vo: processed %d VO frames\n", processed);
     return failed || output_failed ? 1 : 0;

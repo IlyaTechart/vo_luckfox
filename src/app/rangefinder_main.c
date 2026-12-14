@@ -2,6 +2,7 @@
  * @brief Автономный процесс JC02-1. Запуск: rangefinder UART SOCKET RANGE_CSV [--trace-uart].
  */
 #define _POSIX_C_SOURCE 200809L
+#include "../record/record_ipc.h"
 #include "../rangefinder/range_reset.h"
 #include "../ipc/range_packet.h"
 #include "../rangefinder/range_service.h"
@@ -85,6 +86,7 @@ static void raw_bytes(void *ctx, uint64_t ns, const char *direction, const uint8
         s->raw_sync_ns = ns;
     }
     if (failed) {
+        if (fileno(s->raw_log) < 0) s->log_failed = 1;
         perror("rangefinder: write range_uart.log");
         fclose(s->raw_log);
         s->raw_log = NULL;
@@ -131,7 +133,13 @@ int main(int argc, char **argv)
     Service s = {0};
     s.group_sync = getenv("VO_RECORD_GROUP_SYNC") != NULL;
     int debug = argc == 5 && !strcmp(argv[4], "--trace-uart");
-    if ((argc != 4 && !debug) || strlen(argv[2]) >= sizeof(s.target.sun_path)) {
+    int logfd = -1;
+    if (argc == 5 && !debug) {
+        char *end;
+        long fd = strtol(argv[4], &end, 10);
+        if (!*end && fd > 3 && fd <= INT_MAX) logfd = (int)fd;
+    }
+    if ((argc != 4 && !debug && logfd < 0) || strlen(argv[2]) >= sizeof(s.target.sun_path)) {
         fprintf(stderr,"usage: rangefinder UART SOCKET RANGE_CSV [--trace-uart]\n");
         return 1;
     }
@@ -143,25 +151,38 @@ int main(int argc, char **argv)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     s.session = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-    if (strcmp(argv[3], "-")) {
+    signal(SIGALRM,on_signal);
+    signal(SIGINT,on_signal);
+    signal(SIGTERM,on_signal);
+    if (logfd >= 0) {
+        s.group_sync = 1;
+        if (record_client_begin(logfd)) return 1;
+        s.log = record_client_open(REC_RANGE);
+        if (!s.log) return 1;
+        fputs("session,seq,mono_ns,kind,result,mm,ipc_sent,hex\n",s.log);
+    } else if (strcmp(argv[3], "-")) {
         s.log = fopen(argv[3],"a");
         if (!s.log || flock(fileno(s.log), LOCK_EX | LOCK_NB) || fseeko(s.log,0,SEEK_END)) { perror(argv[3]); return 1; }
         if (ftello(s.log) == 0) fputs("session,seq,mono_ns,kind,result,mm,ipc_sent,hex\n",s.log);
     }
     if (s.log && (debug || access("/userdata/range_uart_debug.enable", F_OK) == 0)) {
-        s.raw_log = open_raw_log(argv[3]);
+        if (logfd >= 0) {
+            s.raw_log = record_client_open(REC_RAW);
+            if (s.raw_log) fputs("session,mono_ns,direction,bytes,hex\n",s.raw_log);
+        } else s.raw_log = open_raw_log(argv[3]);
         if (!s.raw_log) perror("rangefinder: open range_uart.log");
     }
-    signal(SIGALRM,on_signal);
-    signal(SIGINT,on_signal);
-    signal(SIGTERM,on_signal);
     range_run(argv[1],stopping,publish,s.raw_log ? raw_bytes : NULL,&s);
     if (s.raw_log) {
-        if (fflush(s.raw_log) || fsync(fileno(s.raw_log))) perror("rangefinder: sync range_uart.log");
-        if (fclose(s.raw_log)) perror("rangefinder: close range_uart.log");
+        if (fflush(s.raw_log) || (logfd < 0 && fsync(fileno(s.raw_log)))) {
+            perror("rangefinder: sync range_uart.log");
+            s.log_failed = 1;
+        }
+        if (fclose(s.raw_log)) { perror("rangefinder: close range_uart.log"); s.log_failed = 1; }
     }
-    if (s.log && (fflush(s.log) || fsync(fileno(s.log)))) s.log_failed = 1;
+    if (s.log && (fflush(s.log) || (logfd < 0 && fsync(fileno(s.log))))) s.log_failed = 1;
     if (s.log && fclose(s.log)) s.log_failed = 1;
+    if (logfd >= 0 && record_client_end(s.log_failed)) s.log_failed = 1;
     close(s.socket_fd);
     if (s.log_failed) fprintf(stderr,"rangefinder: failed to write %s\n",argv[3]);
     return s.log_failed;

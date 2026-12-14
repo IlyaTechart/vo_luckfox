@@ -135,9 +135,9 @@ static void flush_logs(bool final)
 {
     if (!log_dirty && !final) return;
     bool sync_files = final || !getenv("VO_RECORD_GROUP_SYNC");
-    if (log_f) { fflush(log_f); if (sync_files) fsync(fileno(log_f)); }
-    if (gps_f) { fflush(gps_f); if (sync_files) fsync(fileno(gps_f)); }
-    if (imu_f) { fflush(imu_f); if (sync_files) fsync(fileno(imu_f)); }
+    if (log_f) { fflush(log_f); if (sync_files && fileno(log_f)>=0) fsync(fileno(log_f)); }
+    if (gps_f) { fflush(gps_f); if (sync_files && fileno(gps_f)>=0) fsync(fileno(gps_f)); }
+    if (imu_f) { fflush(imu_f); if (sync_files && fileno(imu_f)>=0) fsync(fileno(imu_f)); }
     log_dirty=false;
 }
 
@@ -430,7 +430,8 @@ int mav_open(const char *dev, int baud,unsigned epoch)
 static bool needs_header(FILE *f)
 {
     struct stat st;
-    return f && !fstat(fileno(f),&st) && st.st_size==0;
+    // При IPC каждая служба присылает заголовок. Повтор отсекает получатель.
+    return f && (fileno(f)<0 || (!fstat(fileno(f),&st) && st.st_size==0));
 }
 
 void mav_set_log(FILE *f)
@@ -450,7 +451,7 @@ void mav_on_sample(void (*callback)(const FcTelemetry &,double))
 void mav_set_imu_log(FILE *f)
 {
     imu_f=f;
-    if (f && ftell(f)==0)
+    if (f && (fileno(f)<0 || ftell(f)==0))
         fputs("receive_s,boot_ms,epoch,ax_m_s2,ay_m_s2,az_m_s2,gx_rad_s,gy_rad_s,gz_rad_s\n",f);
 }
 

@@ -16,6 +16,7 @@ typedef struct {
 typedef struct {
     unsigned char *data; ///< Одна половина общей памяти.
     size_t used;         ///< Размер зарезервированной части.
+    uint64_t oldest_ns; ///< Время первой резервации этой порции.
     unsigned copying;    ///< Сколько производителей ещё копируют данные.
     RecordList files[RECORD_CHANNELS]; ///< Порядок блоков каждого канала.
 } RecordBuffer;

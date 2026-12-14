@@ -1,6 +1,7 @@
 /** @file flight_controller_main.cpp
  * @brief Сбор телеметрии ФК для vo. Один поток владеет UART, MAVLink, журналами и сокетом FC02.
  */
+#include "../record/record_ipc.h"
 #include "../hw/mavlink_rx.h"
 #include <cerrno>
 #include <csignal>
@@ -20,15 +21,16 @@ static void stop(int sig) { (void)sig; stopped=1; }
 
 /** @brief Освобождает унаследованные файлы vo, включая видео, устройства и блокировку автозапуска.
  * @param[in] lease Блокировка текущей записи или -1.
+ * @param[in] logfd Канал журналов или -1 при самостоятельной записи.
  * @return Истина, если каталог дескрипторов доступен.
  */
-static bool close_inherited(int lease)
+static bool close_inherited(int lease,int logfd)
 {
     DIR *d=opendir("/proc/self/fd");
     if (!d) return false;
     while (dirent *e=readdir(d)) {
         int fd=atoi(e->d_name);
-        if (fd>FC_CHANNEL && fd!=lease && fd!=dirfd(d)) close(fd);
+        if (fd>FC_CHANNEL && fd!=lease && fd!=logfd && fd!=dirfd(d)) close(fd);
     }
     closedir(d);
     return true;
@@ -65,18 +67,22 @@ int main(int argc,char **argv)
 {
     int type=0;
     socklen_t len=sizeof(type);
-    if ((argc!=7 && argc!=8) || getsockopt(FC_CHANNEL,SOL_SOCKET,SO_TYPE,&type,&len) || type!=SOCK_SEQPACKET) {
+    if ((argc<7 || argc>9) || getsockopt(FC_CHANNEL,SOL_SOCKET,SO_TYPE,&type,&len) || type!=SOCK_SEQPACKET) {
         fprintf(stderr,"usage: flight_controller DEV BAUD ROLL_SIGN PITCH_SIGN DIR EPOCH (socket on fd 3)\n");
         return 2;
     }
-    if (!close_inherited(argc==8 ? atoi(argv[7]) : -1)) return 1;
+    int logfd=argc==9 ? atoi(argv[8]) : -1;
+    if (!close_inherited(argc>=8 ? atoi(argv[7]) : -1,logfd)) return 1;
     signal(SIGINT,stop);
     signal(SIGTERM,stop);
     mav_set_signs(atoi(argv[3]),atoi(argv[4]));
     if (mav_open(argv[1],atoi(argv[2]),strtoul(argv[6],nullptr,10))) return 1;
-    FILE *log=open_log(argv[5],"mav.csv");
-    FILE *gps=open_log(argv[5],"gps_track.csv");
-    FILE *imu=getenv("VO_RECORD_IMU") ? open_log(argv[5],"imu.csv") : nullptr;
+    if (logfd>=0 && record_client_begin(logfd)) return 1;
+    FILE *log=logfd>=0 ? record_client_open(REC_MAV) : open_log(argv[5],"mav.csv");
+    FILE *gps=logfd>=0 ? record_client_open(REC_GPS) : open_log(argv[5],"gps_track.csv");
+    FILE *imu=nullptr;
+    if (getenv("VO_RECORD_IMU"))
+        imu=logfd>=0 ? record_client_open(REC_IMU) : open_log(argv[5],"imu.csv");
     mav_set_imu_log(imu);
     mav_set_log(log);
     mav_set_gps_log(gps);
@@ -98,8 +104,13 @@ int main(int argc,char **argv)
     }
     unlink(MAV_LIVE_PATH);
     mav_close();
-    if (log) fclose(log);
-    if (gps) fclose(gps);
-    if (imu) fclose(imu);
-    return 0;
+    int failed=0;
+    FILE *files[]={log,gps,imu};
+    for (FILE *file: files) {
+        if (!file) continue;
+        if (ferror(file)) failed=1;
+        if (fclose(file)) failed=1;
+    }
+    if (logfd>=0 && record_client_end(failed)) return 1;
+    return failed;
 }

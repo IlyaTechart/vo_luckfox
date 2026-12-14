@@ -6,6 +6,8 @@
 #include "../src/hw/m01.h"
 #include <csignal>
 #include <cstdio>
+#include "../src/record/record_io.h"
+#include "../src/record/record_ipc.h"
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
@@ -21,11 +23,16 @@ static void stop(int sig) { (void)sig; stopping = 1; }
  */
 int main(int argc, char **argv)
 {
+    // Автозапуск передаёт сохранённую копию vo.cfg перед флагом записи.
+    if (argc == 4 && !strcmp(argv[2], "-rec")) { ++argv; --argc; }
     if (argc != 3 || strcmp(argv[1], "-rec")) return 1;
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     VoSession session;
     if (!session.acquire(getenv("PROBE_LOCK"), argv[2])) return 1;
+    if (getenv("PROBE_IPC") && *argv[2]) {
+        if (record_start_mode(argv[2], 5000, 5000) || record_links_start(argv[2])) return 1;
+    }
     if (!session.start_sensors(getenv("PROBE_RANGE"), getenv("PROBE_ENDPOINT"),
                                getenv("PROBE_FC"), 115200, 1, 1)) return 1;
     bool reported = false;
@@ -41,5 +48,6 @@ int main(int argc, char **argv)
         }
         usleep(10000);
     }
-    return 0;
+    session.stop_sensors();
+    return record_finish() ? 1 : 0;
 }

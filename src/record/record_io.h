@@ -32,6 +32,8 @@ FILE *record_open(const char *path, const char *mode);
 FILE *record_status_stream(void);
 /** @brief Проверить состояние очереди. @return Первая ошибка записи (errno) или 0. */
 int record_error(void);
+/** @brief Сообщить об ошибке доставки из потока-посредника. @param err Код errno. */
+void record_fail(int err);
 /** @brief После остановки производителей дописать очередь, подтвердить запись и закрыть файлы.
  * @return 0 при успехе, -1 с errno при ошибке. */
 int record_finish(void);

@@ -52,8 +52,8 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for directory in ('flights', 'userdata', 'led', 'run', 'tmp'):
         (root / directory).mkdir()
-    for name in ('rangefinder', 'flight_controller', 'vo'):
-        (root / 'userdata' / name).symlink_to(probe if name == 'vo' else probe.parent / name)
+    for name in ('rangefinder', 'flight_controller', 'vo', 'vo_phase', 'vo_klt', 'vo_ccorr'):
+        (root / 'userdata' / name).symlink_to(probe if name.startswith('vo') else probe.parent / name)
     (root / 'userdata/vo.cfg').touch()
     # Изменяются только системные пути. Штатные процессы и flock остаются настоящими.
     for name in ('flight_run.sh', 'flight_control.sh'):

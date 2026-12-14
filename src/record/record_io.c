@@ -46,6 +46,13 @@ static void fail(int err)
     if (!failure) failure = err;
 }
 
+void record_fail(int err)
+{
+    pthread_mutex_lock(&lock);
+    fail(err);
+    pthread_mutex_unlock(&lock);
+}
+
 int record_error(void)
 {
     pthread_mutex_lock(&lock);
@@ -59,6 +66,8 @@ static RecordBuffer *active, *pending; ///< Заполняемая и закры
 static unsigned batch_ms; ///< Ноль оставляет прежний кольцевой режим.
 static unsigned batches; ///< Число закрытых порций за сеанс.
 static size_t bank_peak; ///< Наибольшее заполнение одной области.
+static uint64_t unconfirmed_ns; ///< Самая ранняя резервация среди записанных после syncfs порций.
+static uint64_t max_age_ns; ///< Наибольший возраст порции к концу успешного syncfs.
 static Output *movie, *mapping; ///< Пара файлов, зарегистрированная до запуска кодера.
 
 /** @brief Закрыть порцию. После смены новые данные всегда идут в другую половину.
@@ -89,6 +98,7 @@ static int submit(Output *a, const void *src, size_t size, Output *b, const void
         return -1;
     }
     RecordBuffer *bank = active;
+    if (!bank->used) bank->oldest_ns = writer_now();
     ++bank->copying;
     void *packet = buffer_reserve(bank, a - outputs, a->fd, size);
     void *index = b ? buffer_reserve(bank, b - outputs, b->fd, len) : NULL;
@@ -131,6 +141,19 @@ int record_video(const void *src, size_t size, const char *row, size_t len)
     return submit(movie, src, size, mapping, row, len) ? -1 : 1;
 }
 
+/** @brief Подтвердить записанные порции и измерить их возраст без учёта буферов stdio.
+ * @return 0 или код ошибки. */
+static int confirm_batches(void)
+{
+    int err = writer_sync(directory);
+    if (!err && unconfirmed_ns) {
+        uint64_t age = writer_now() - unconfirmed_ns;
+        if (age > max_age_ns) max_age_ns = age;
+        unconfirmed_ns = 0;
+    }
+    return err;
+}
+
 /** @brief Выгружать порции и подтверждать файлы по независимым таймерам.
  * @param arg Не используется. @return NULL после опустошения обеих областей. */
 static void *batch_loop(void *arg)
@@ -152,6 +175,7 @@ static void *batch_loop(void *arg)
             while (bank->copying) pthread_cond_wait(&ready, &lock);
             next = writer_now() + period;
             pthread_mutex_unlock(&lock);
+            if (!unconfirmed_ns) unconfirmed_ns = bank->oldest_ns;
             if (!err) err = buffer_write(bank);
             pthread_mutex_lock(&lock);
             if (err) fail(err);
@@ -164,7 +188,7 @@ static void *batch_loop(void *arg)
         if (stopping && !active->used) break;
         if (now >= sync) {
             pthread_mutex_unlock(&lock);
-            if (!err) err = writer_sync(directory);
+            if (!err) err = confirm_batches();
             sync = writer_now() + confirm;
             pthread_mutex_lock(&lock);
             if (err) fail(err);
@@ -342,6 +366,7 @@ int record_start_mode(const char *dir, unsigned batch, unsigned interval)
     active = banks;
     pending = NULL;
     batches = bank_peak = 0;
+    unconfirmed_ns = max_age_ns = 0;
     pthread_condattr_t attr;
     int rc = pthread_condattr_init(&attr);
     if (!rc) {
@@ -409,7 +434,7 @@ int record_finish(void)
     free(ring);
     ring = NULL;
     if (failure) err = failure;
-    int sync_error = writer_sync(directory);
+    int sync_error = batch_ms ? confirm_batches() : writer_sync(directory);
     if (sync_error && !err) err = sync_error;
     for (int i = 0; i < count; i++)
         if (close(outputs[i].fd) < 0 && !err) err = errno;
@@ -420,6 +445,7 @@ int record_finish(void)
             err ? strerror(err) : "drained");
     fprintf(stderr, "record: batch_ms=%u sync_ms=%u batches=%u bank_peak=%zu\n",
             batch_ms, sync_ms, batches, bank_peak);
+    if (batch_ms) fprintf(stderr, "record: max_batch_age_ms=%.2f\n", max_age_ns / 1e6);
     movie = mapping = NULL;
     writer_report();
     count = stopping = failure = 0;

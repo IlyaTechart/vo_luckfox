@@ -76,7 +76,7 @@ add_executable(imu_geometry_probe imu_geometry_probe.cpp ../src/vo/phase_masked.
 target_include_directories(imu_geometry_probe PRIVATE ../src/vo ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(imu_geometry_probe ${OpenCV_LIBS})
 
-add_executable(flight_controller ../src/app/flight_controller_main.cpp ../src/hw/mavlink_rx.cpp)
+add_executable(flight_controller ../src/record/record_client.c ../src/app/flight_controller_main.cpp ../src/hw/mavlink_rx.cpp)
 add_executable(mav_sync_test mav_sync_test.cpp ../src/flight_controller/fc_client.cpp
     ../src/flight_controller/fc_history.cpp)
 add_dependencies(mav_sync_test flight_controller)
@@ -84,7 +84,7 @@ target_include_directories(mav_sync_test PRIVATE ../src/hw)
 target_link_libraries(mav_sync_test pthread)
 add_test(NAME mav_sync COMMAND mav_sync_test)
 
-add_executable(rangefinder ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/range_reset.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
+add_executable(rangefinder ../src/record/record_client.c ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/range_reset.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME desktop_camera_timing COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/board_timing_test.py $<TARGET_FILE:vo_desktop>)
@@ -105,11 +105,17 @@ if(Python3_Interpreter_FOUND)
     add_executable(session_probe session_probe.cpp ${SRC}/app/vo_session.cpp
         ${SRC}/flight_controller/fc_client.cpp ${SRC}/flight_controller/fc_history.cpp
         ${SRC}/hw/m01.c ${SRC}/ipc/range_packet.c)
+    target_compile_definitions(session_probe PRIVATE VO_RECORD_IO)
+    target_sources(session_probe PRIVATE ${SRC}/record/record_io.c ${SRC}/record/record_writer.c
+        ${SRC}/record/record_buffer.c ${SRC}/record/record_ipc.c)
     target_link_libraries(session_probe PRIVATE pthread)
     add_dependencies(session_probe flight_controller rangefinder)
     add_test(NAME flight_session COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/session_test.py
         $<TARGET_FILE:session_probe>)
-    set_tests_properties(flight_session mav_sync PROPERTIES RESOURCE_LOCK mav_live)
+    add_test(NAME flight_session_ipc COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/session_test.py
+        $<TARGET_FILE:session_probe>)
+    set_tests_properties(flight_session_ipc PROPERTIES ENVIRONMENT "PROBE_IPC=1;VO_RECORD_IMU=1" TIMEOUT 45)
+    set_tests_properties(flight_session flight_session_ipc mav_sync PROPERTIES RESOURCE_LOCK mav_live)
 endif()
 
 add_executable(klt_lens_test klt_lens_test.cpp ${SRC}/vo_klt/lens.cpp)
@@ -118,7 +124,7 @@ target_link_libraries(klt_lens_test ${OpenCV_LIBS})
 add_test(NAME klt_lens COMMAND klt_lens_test)
 
 add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/record/record_writer.c
-    ${SRC}/record/record_buffer.c)
+    ${SRC}/record/record_buffer.c ${SRC}/record/record_ipc.c ${SRC}/record/record_client.c)
 target_compile_definitions(record_io_test PRIVATE VO_RECORD_IO)
 target_link_libraries(record_io_test PRIVATE pthread)
 add_test(NAME record_io COMMAND record_io_test)

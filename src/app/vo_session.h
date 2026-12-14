@@ -28,6 +28,8 @@ public:
      */
     bool start_sensors(const char *range_uart, const char *endpoint,
                        const char *fc_uart, int baud, int roll, int pitch);
+    /** @brief Завершить службы и доставить остатки журналов до закрытия файлов. */
+    void stop_sensors();
 private:
     std::string rec_dir;       ///< Единый каталог для обоих поставщиков.
     int lock_fd = -1;          ///< Удерживается до выхода всех писателей.
