@@ -144,7 +144,7 @@ async function loadFlightTables() {
       <td><button class="danger" data-fl-local-delete="${f.name}">Удалить с ПК</button></td><td>
       <button data-fl-plot="${f.name}">Графики</button>
       ${f.compare ? `<button class="primary" data-fl-cmp-open="${f.name}" title="траектории vo и GPS контроллера, путь, расхождение — откроется в новой вкладке">Сравнение с GPS</button>` : ""}
-      ${f.board_replay ? `<a target="_blank" rel="noopener" href="/flightfile/${encodeURIComponent(f.name)}/board_replay_compare.html">Повтор на RV1106 и GPS</a>` : ""}
+      ${f.board_replay ? `<a target="_blank" rel="noopener" href="/flightfile/${encodeURIComponent(f.name)}/board_replay_compare.html">${f.pc_replay ? "Повторы ФК и GPS" : "Повтор на RV1106 и GPS"}</a>` : ""}
       ${f.board_gps || f.mav ? `<button data-fl-cmp="${f.name}" data-board-gps="${!!f.board_gps}" title="${f.board_gps ? "GPS из gps_track.csv этого полёта" : "GPS из внешнего лога контроллера (.bin)"}">${f.compare ? "Пересчитать с GPS" : "Сравнить с GPS"}</button>` : ""}
       ${f.debug ? `<button class="primary" data-fl-play="${f.name}/video_debug.mp4">▶ Отладочное видео</button>` : ""}
       ${f.mp4 ? `<button data-fl-play="${f.name}/video.mp4">▶ Видео</button>` : ""}

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<!-- @file replay_reports.html
+     @brief Выбор сохранённого сравнения VO и GPS на вкладке «Полёт». -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPS и VO · {{ reports[selected][0] }}</title>
+<style>
+body {margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:#f3f6f9;font:16px "Segoe UI",sans-serif}
+nav {display:flex;gap:8px;overflow:auto;padding:10px max(12px,calc((100% - 1400px)/2));background:white;border-bottom:1px solid #d5e1eb}
+a {padding:8px 12px;border-radius:7px;color:#145888;white-space:nowrap;text-decoration:none}
+a:hover {background:#eaf2f8}
+a[aria-current] {background:#105d92;color:white}
+iframe {width:100%;flex:1;min-height:0;border:0}
+</style>
+<nav aria-label="Варианты повтора">
+  {% for key, item in reports.items() %}
+  <a href="?view={{ key }}" {% if key == selected %}aria-current="page"{% endif %}>{{ item[0] }}</a>
+  {% endfor %}
+</nav>
+<iframe title="{{ reports[selected][0] }}" src="?view={{ selected }}&amp;raw=1"></iframe>
+</html>

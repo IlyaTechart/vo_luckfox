@@ -1254,6 +1254,22 @@ def api_flight_compare():
                    else "уже выполняется: " + job.name)
 
 
+def replay_reports(name):
+    """@brief Собирает доступные отчёты повтора, не меняя каталог записи.
+    @param name Проверенное локальное имя полёта.
+    @return Словарь вариантов с подписью и путём к автономному HTML.
+    """
+    flight = Path(FLIGHTS_LOCAL) / name
+    reports = {}
+    # Результаты эксперимента относятся только к этой записи. Пути задаёт сервер.
+    if name == "2026-12-10_17-16-13__003_0101_1200" and flight.is_dir():
+        root = Path(LOG_DIR) / "goal_3pct"
+        reports["pc"] = ("ПК · эксперимент с IMU0", root / "hybrid_6of6/index.html")
+        reports["board"] = ("RV1106 · с гироскопом", root / "reports/gyro_board_all/index.html")
+    reports["original"] = ("RV1106 · исходный повтор", flight / "board_replay_compare.html")
+    return {key: item for key, item in reports.items() if item[1].is_file()}
+
+
 @app.route("/flightfile/<name>/<fname>")
 def flight_file(name, fname):
     """
@@ -1263,6 +1279,15 @@ def flight_file(name, fname):
     if not LOCAL_FLIGHT.fullmatch(name) or fname not in (
             "video.mp4", "video_debug.mp4", "track_compare.html", "trajectory_compare.html", "board_replay_compare.html"):
         return "", 404
+    if fname == "board_replay_compare.html":
+        reports = replay_reports(name)
+        key = request.args.get("view", next(iter(reports), None))
+        if key not in reports:
+            return "", 404
+        if len(reports) > 1 and "raw" not in request.args:
+            return render_template("replay_reports.html", reports=reports, selected=key)
+        path = reports[key][1]
+        return send_from_directory(path.parent, path.name, conditional=True)
     return send_from_directory(os.path.join(FLIGHTS_LOCAL, name), fname, conditional=True)
 
 
@@ -1277,11 +1302,13 @@ def api_flight_local():
         if not LOCAL_FLIGHT.fullmatch(name) or not os.path.isdir(d):
             continue
         mp4 = os.path.join(d, "video.mp4")
+        reports = replay_reports(name)
         out.append({"name": name, "mp4": mp4 if os.path.exists(mp4) else "",
                     "debug": os.path.exists(os.path.join(d, "video_debug.mp4")),   # отладочное видео собрано
                     "points": os.path.exists(os.path.join(d, "points.bin")),       # есть из чего собрать
                     "compare": os.path.exists(os.path.join(d, "track_compare.html")),  # сравнение с GPS построено
-                    "board_replay": os.path.isfile(os.path.join(d, "board_replay_compare.html")),
+                    "board_replay": bool(reports),
+                    "pc_replay": "pc" in reports,
                     "board_gps": has_board_gps(os.path.join(d, "gps_track.csv")),
                     "mav": os.path.exists(os.path.join(d, "mav.csv")),             # без mav.csv не свести время с логом
                     "size_mb": round(sum(os.path.getsize(f) for f in glob.glob(d + "/*")) / 1048576, 1),
