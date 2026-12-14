@@ -1,1 +1,0 @@
-select='between(n,386,12370)',extractplanes=y
