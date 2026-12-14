@@ -2,7 +2,7 @@
  * @file snaplog.cpp
  * @brief Журнал снимков трекера points.bin (см. snaplog.h): запись на плате, чтение на ПК.
  */
-#include "../app/record_io.h"
+#include "../record/record_io.h"
 #include <string.h>
 #include <unistd.h>
 #include <math.h>

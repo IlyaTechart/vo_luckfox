@@ -1,7 +1,7 @@
 /** @file phase_trace.cpp
  * @brief Покадровая диагностика фазовой корреляции при запуске vo -vo-mode phase -rec DIR.
  */
-#include "../app/record_io.h"
+#include "../record/record_io.h"
 #include "../vo/capture_id.h"
 #include "phase_trace.h"
 #include <cstdio>

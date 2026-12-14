@@ -29,12 +29,12 @@
  *  - `track.csv` — **трекер в метрах**, строка на кадр: смещение от точки включения по X (вправо по кадру) и Y
  *    (к верхнему краю кадра), пройденный путь, высота. Метры = приращение пути vo в пикселях × H / f, где
  *    H — подтверждённая дальность JC02-1 или свежая относительная высота ФК, f — фокусное в пикселях из угла обзора -cam-hfov.
- * Данные передаются писателю в ОЗУ. Он раз в секунду запускает синхронизацию файловой системы. «Голый» H.265 (не MP4) не портится от обрыва. Запускает обычно scripts/board/flight_run.sh.
+ * Данные передаются писателю в ОЗУ. По умолчанию он раз в секунду запускает синхронизацию файловой системы. «Голый» H.265 (не MP4) не портится от обрыва. Запускает обычно scripts/board/flight_run.sh.
  *
  * Полётный контроллер: `-mav /dev/ttyS0 -mav-baud 115200` — приём MAVLink процессом flight_controller: крен, тангаж, курс,
  * высота, GPS. При записи полёта — `mav.csv` (все сообщения) и углы/высота в каждой строке frames.csv. Углы передаются трекеру на момент кадра. Порт не открылся — vo работает дальше без контроллера.
  */
-#include "record_io.h"
+#include "../record/record_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +93,7 @@ static bool output_failed; ///< Пишет поток кодера, читает
 static FILE        *stream_out = NULL;  ///< настоящий stdout — сюда идёт видео (ключ -s)
 static int          dbg_kbps = 8000;    ///< битрейт отладочного видео, кбит/с (ключ -dbg-kbps)
 static std::string  rec_dir;            ///< папка записи полёта (ключ -rec), пусто — не писать
+static unsigned rec_sync_ms = 1000; ///< Период syncfs при записи.
 static int          rec_kbps = 4000;    ///< битрейт записи полёта, кбит/с (ключ -rec-kbps)
 static int          rec_points = 1;     ///< 1 — писать points.bin (снимки трекера для отладочного видео; ключ -rec-points)
 static FILE *rec_index=NULL; ///< подтверждённый индекс видео
@@ -620,6 +621,16 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
             ir_cut = v[0] == '1';
             continue;
         }
+        if (k == "rec-sync-ms") {
+            char *end = nullptr;
+            long ms = strtol(v, &end, 10);
+            if (!*v || *end || ms < 1 || ms > 60000) {
+                fprintf(stderr, "vo: invalid -%s %s\n", k.c_str(), v);
+                return -1;
+            }
+            rec_sync_ms = (unsigned)ms;
+            continue;
+        }
         if (k == "vo-mode") continue; // Метод уже выбран при запуске.
         int parsed=tracker_option(k.c_str(),v);
         if (parsed<0) { fprintf(stderr,"vo: invalid -%s value %s\n",k.c_str(),v); return -1; }
@@ -727,7 +738,7 @@ int main(int argc, char **argv)
         std::string vpath = rec_dir + "/video.h265", cpath = rec_dir + "/frames.csv";
         // Дочерние службы пишут в тот же каталог; их CSV попадут в общий syncfs.
         if (setenv("VO_RECORD_GROUP_SYNC", "1", 1)) { perror("record environment"); return 1; }
-        if (record_start(rec_dir.c_str()) < 0) { perror("record writer"); return 1; }
+        if (record_start_timed(rec_dir.c_str(), rec_sync_ms) < 0) { perror("record writer"); return 1; }
         rec_video = record_open(vpath.c_str(), "wb");
         rec_csv = record_open(cpath.c_str(), "w");
 #ifdef VO_USE_CCORR

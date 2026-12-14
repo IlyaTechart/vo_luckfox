@@ -11,7 +11,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
+#include "record_writer.h"
 #include <time.h>
 
 #define QUEUE_BYTES (8u * 1024 * 1024) ///< Лимит памяти очереди, включая блок в работе.
@@ -36,6 +36,7 @@ static pthread_cond_t ready;         ///< Пробуждение на посту
 static unsigned char *ring;          ///< Кольцо для всех файлов, выделяется один раз на сеанс.
 static size_t head;                  ///< Начало старейшей записи, включая передаваемую ядру.
 static size_t used, peak;            ///< Занятые байты и максимум за сеанс.
+static unsigned sync_ms; ///< Период подтверждения данных в миллисекундах.
 static int stopping, failure;         ///< Завершение и первая ошибка сеанса под lock.
 
 /** @brief Сохранить первую причину ошибки. Вызывается под lock. @param err Код errno. */
@@ -117,33 +118,33 @@ static int close_stream(void *cookie)
 static int write_block(int fd, size_t pos, size_t size)
 {
     while (size) {
-        ssize_t n = write(fd, ring + pos, contiguous(pos, size));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return n < 0 ? errno : EIO;
-        pos = (pos + (size_t)n) % QUEUE_BYTES;
-        size -= (size_t)n;
+        size_t len = contiguous(pos, size);
+        struct iovec vec = {ring + pos, len};
+        int err = writer_send(fd, &vec, 1);
+        if (err) return err;
+        pos = (pos + len) % QUEUE_BYTES;
+        size -= len;
     }
     return 0;
 }
 
-/** @brief Подтвердить данные каталога и файлов одной файловой системы.
- * @return 0 при успехе, иначе код errno. */
-static int sync_volume(void)
+/** @brief Вычислить следующую границу синхронизации.
+ * @param deadline Метка в шкале CLOCK_MONOTONIC. */
+static void next_sync(struct timespec *deadline)
 {
-    long rc;
-    do { rc = syscall(SYS_syncfs, directory); } while (rc < 0 && errno == EINTR);
-    return rc < 0 ? errno : 0;
+    uint64_t ns = writer_now() + (uint64_t)sync_ms * 1000000;
+    deadline->tv_sec = ns / 1000000000;
+    deadline->tv_nsec = ns % 1000000000;
 }
 
-/** @brief Записывать блоки по порядку и раз в секунду синхронизировать накопитель.
+/** @brief Записывать блоки по порядку и периодически синхронизировать накопитель.
  * @param arg Не используется. @return NULL. */
 static void *write_loop(void *arg)
 {
     (void)arg;
     prctl(PR_SET_NAME, "vo-record-io");
     struct timespec deadline, now;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec++;
+    next_sync(&deadline);
     int io_error = 0;
     pthread_mutex_lock(&lock);
     for (;;) {
@@ -160,9 +161,8 @@ static void *write_loop(void *arg)
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec > deadline.tv_sec ||
             (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
-            if (!io_error) io_error = sync_volume();
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
-            deadline.tv_sec++;
+            if (!io_error) io_error = writer_sync(directory);
+            next_sync(&deadline);
         }
         pthread_mutex_lock(&lock);
         if (io_error) fail(io_error);
@@ -185,6 +185,15 @@ static void finish_on_exit(void)
 
 int record_start(const char *dir)
 {
+    return record_start_timed(dir, 1000);
+}
+
+int record_start_timed(const char *dir, unsigned interval)
+{
+    if (directory >= 0) { errno = EBUSY; return -1; }
+    if (!interval || interval > 60000) { errno = EINVAL; return -1; }
+    sync_ms = interval;
+    writer_reset();
     directory = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return -1;
     ring = malloc(QUEUE_BYTES);
@@ -261,7 +270,7 @@ int record_finish(void)
     free(ring);
     ring = NULL;
     if (failure) err = failure;
-    int sync_error = sync_volume();
+    int sync_error = writer_sync(directory);
     if (sync_error && !err) err = sync_error;
     for (int i = 0; i < count; i++)
         if (close(outputs[i].fd) < 0 && !err) err = errno;
@@ -270,6 +279,7 @@ int record_finish(void)
     pthread_cond_destroy(&ready);
     fprintf(stderr, "vo: record queue peak %zu/%u bytes, %s\n", peak, QUEUE_BYTES,
             err ? strerror(err) : "drained");
+    writer_report();
     count = stopping = failure = 0;
     head = used = peak = 0;
     if (err) { errno = err; return -1; }

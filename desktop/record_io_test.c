@@ -2,7 +2,7 @@
  * @brief Проверяет очередь записи с задержанным потребителем и ошибкой диска. Запуск через CTest record_io.
  */
 #define _GNU_SOURCE
-#include "../src/app/record_io.h"
+#include "../src/record/record_io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>

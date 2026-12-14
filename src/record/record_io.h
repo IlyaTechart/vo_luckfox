@@ -11,6 +11,9 @@ extern "C" {
 #ifdef VO_RECORD_IO
 /** @brief Запустить писателя. @param dir Каталог записи. @return 0 при успехе. */
 int record_start(const char *dir);
+/** @brief Начать запись с заданным периодом подтверждения.
+ * @param dir Каталог. @param interval Период от 1 до 60000 мс. @return 0 или -1 с errno. */
+int record_start_timed(const char *dir, unsigned interval);
 /** @brief Открыть поток вывода. @param path Новый файл. @param mode Режим w или wb. @return Поток или NULL. */
 FILE *record_open(const char *path, const char *mode);
 /** @brief Перенаправить секундную статистику в очередь, если stdout — файл.

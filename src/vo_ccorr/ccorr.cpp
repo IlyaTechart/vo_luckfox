@@ -1,6 +1,6 @@
 /** @file ccorr.cpp
  * @brief Поиск переноса текстуры на CPU через OpenCV, режим vo -vo-mode ccorr. */
-#include "../app/record_io.h"
+#include "../record/record_io.h"
 #include "../vo/capture_id.h"
 #include "ccorr.h"
 #include "ccorr_trace.h"
