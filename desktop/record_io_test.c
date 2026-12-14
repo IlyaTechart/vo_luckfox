@@ -5,6 +5,7 @@
 #include "../src/record/record_io.h"
 #include "../src/record/record_ipc.h"
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,6 +16,30 @@
 
 /** @brief Завершает тест с указанием нарушенного условия. @param expr Условие. */
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #expr, strerror(errno)); return 1; } } while (0)
+
+static unsigned injections; ///< Число воспроизведённых сбоев первого writev до join.
+
+/** @brief Вызвать настоящий writev через компоновщик теста.
+ * @param fd Файл. @param v Фрагменты. @param n Число фрагментов. @return Число байт или -1. */
+ssize_t __real_writev(int fd, const struct iovec *v, int n);
+
+/** @brief Один раз прервать writev и один раз записать лишь начало второго фрагмента.
+ * @param fd Файл. @param v Фрагменты. @param n Число фрагментов. @return Число байт или -1. */
+ssize_t __wrap_writev(int fd, const struct iovec *v, int n)
+{
+    if (!injections) {
+        ++injections;
+        errno = EINTR;
+        return -1;
+    }
+    if (injections == 1 && n > 1 && v[1].iov_len > 7) {
+        struct iovec short_write[2] = {v[0], v[1]};
+        short_write[1].iov_len = 7;
+        ++injections;
+        return __real_writev(fd, short_write, 2);
+    }
+    return __real_writev(fd, v, n);
+}
 
 typedef struct {
     FILE *out;     ///< Производитель пишет в свой файл через общее кольцо.
@@ -69,6 +94,7 @@ static int check_batches(void)
         if (i % 40 == 0) usleep(30000);
     }
     CHECK(record_finish() == 0);
+    CHECK(injections == 2);
     video = fopen("video", "rb");
     index = fopen("index", "r");
     char line[32];
@@ -160,6 +186,37 @@ static int check_links(void)
     return 0;
 }
 
+/** @brief Сверить каждый блок двух потоков в кольце и при частых сменах областей.
+ * @param batch Период закрытия области, мс. @return 0 при успехе. */
+static int check_concurrent(unsigned batch)
+{
+    // Вместе производители делают более двух оборотов кольца, включая блоки на стыке.
+    CHECK(!record_start_mode(".", batch, 1000));
+    const char *paths[] = {"pipe_a", "pipe_b"};
+    PipeTest pipes[2] = {0};
+    pthread_t threads[2];
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(mkfifo(paths[i], 0600) == 0);
+        pipes[i].reader = open(paths[i], O_RDONLY | O_NONBLOCK);
+        CHECK(pipes[i].reader >= 0);
+        pipes[i].out = record_open(paths[i], "wb");
+        CHECK(pipes[i].out && setvbuf(pipes[i].out, NULL, _IONBF, 0) == 0);
+        CHECK(fcntl(pipes[i].reader, F_SETFL, 0) == 0);
+        pipes[i].seed = i ? 31 : 17;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(pthread_create(&threads[i], NULL, check_wrapped_blocks, &pipes[i]) == 0);
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(pthread_join(threads[i], NULL) == 0 && pipes[i].ok);
+    CHECK(record_finish() == 0);
+    for (unsigned i = 0; i < 2; i++) {
+        close(pipes[i].reader);
+        CHECK(unlink(paths[i]) == 0);
+    }
+
+    return 0;
+}
+
 /** @brief Проверить порядок блоков, полный сброс, границу памяти и ошибку записи.
  * @return 0 при успехе. */
 int main(void)
@@ -189,29 +246,7 @@ int main(void)
     fclose(video);
     fclose(index);
 
-    // Вместе производители делают более двух оборотов кольца, включая блоки на стыке.
-    CHECK(record_start(".") == 0);
-    const char *paths[] = {"pipe_a", "pipe_b"};
-    PipeTest pipes[2] = {0};
-    pthread_t threads[2];
-    for (unsigned i = 0; i < 2; i++) {
-        CHECK(mkfifo(paths[i], 0600) == 0);
-        pipes[i].reader = open(paths[i], O_RDONLY | O_NONBLOCK);
-        CHECK(pipes[i].reader >= 0);
-        pipes[i].out = record_open(paths[i], "wb");
-        CHECK(pipes[i].out && setvbuf(pipes[i].out, NULL, _IONBF, 0) == 0);
-        CHECK(fcntl(pipes[i].reader, F_SETFL, 0) == 0);
-        pipes[i].seed = i ? 31 : 17;
-    }
-    for (unsigned i = 0; i < 2; i++)
-        CHECK(pthread_create(&threads[i], NULL, check_wrapped_blocks, &pipes[i]) == 0);
-    for (unsigned i = 0; i < 2; i++)
-        CHECK(pthread_join(threads[i], NULL) == 0 && pipes[i].ok);
-    CHECK(record_finish() == 0);
-    for (unsigned i = 0; i < 2; i++) {
-        close(pipes[i].reader);
-        CHECK(unlink(paths[i]) == 0);
-    }
+    CHECK(!check_concurrent(0) && !check_concurrent(1));
 
     // Заблокировать только писателя, оставив читатель FIFO открытым. Производитель должен получить ENOBUFS.
     CHECK(mkfifo("slow", 0600) == 0);

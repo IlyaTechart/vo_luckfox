@@ -127,6 +127,7 @@ add_executable(record_io_test record_io_test.c ${SRC}/record/record_io.c ${SRC}/
     ${SRC}/record/record_buffer.c ${SRC}/record/record_ipc.c ${SRC}/record/record_client.c)
 target_compile_definitions(record_io_test PRIVATE VO_RECORD_IO)
 target_link_libraries(record_io_test PRIVATE pthread)
+target_link_options(record_io_test PRIVATE -Wl,--wrap=writev)
 add_test(NAME record_io COMMAND record_io_test)
 set_tests_properties(record_io PROPERTIES TIMEOUT 20)
 
