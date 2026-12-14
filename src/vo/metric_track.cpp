@@ -186,12 +186,19 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
 void MetricTrack::update_prediction(const Step &step)
 {
     const double dt = step.frame.t - step.begin;
-    // ФК может сменить опору после 200 мс. За пределами десяти периодов
-    // камеры (25 Гц) экстраполяция на манёвре уже ненадёжна.
-    constexpr double max_gap = 0.4; ///< Предельный горизонт прогноза ФК, с.
-    if (predict_phase && (!step.same_epoch || step.frame.t - last_ok_t > max_gap ||
-                          (step.frame.initialized && dt <= 0.2)))
+    constexpr double max_gap = 0.4; ///< Горизонт серии прогнозов ФК, с.
+    constexpr double max_pause = 1.0; ///< Предел одиночной паузы между экспозициями, с.
+    // При единичном разрыве перед новой опорой берём только две последние
+    // измеренные скорости. На разгоне среднее за десять кадров быстро устаревает.
+    const bool pause = predict_phase && step.same_epoch && dt > max_gap && dt <= max_pause &&
+                       step.frame.initialized && step.frame.mode == TM_LOST &&
+                       step.begin == last_ok_t && measured.size() >= 2;
+    if (pause) {
+        while (measured.size() > 2) measured.pop_front();
+    } else if (predict_phase && (!step.same_epoch || step.frame.t - last_ok_t > max_gap ||
+                                 (step.frame.initialized && dt <= 0.2))) {
         measured.clear();
+    }
     if (!(dt > 0) || (!predict_phase && (step.frame.initialized || dt > 0.2))) {
         measured.clear();
         return;
@@ -221,5 +228,5 @@ void MetricTrack::update_prediction(const Step &step)
         total.mode = TM_PRED;
         total.reason = "mean_ok_speed";
     }
-    if (step.frame.mode != TM_LOST) measured.clear();
+    if (pause || step.frame.mode != TM_LOST) measured.clear();
 }

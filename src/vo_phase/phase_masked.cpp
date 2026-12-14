@@ -95,7 +95,7 @@ static cv::Rect phase_valid_rect(const cv::Mat &mask)
 
 #ifndef VO_USE_CCORR
 /** @brief Найти сдвиг, отклик и PSR по уже вырезанной общей области.
- * @param previous предыдущий кадр CV_8U @param current выровненный кадр CV_8U
+ * @param previous предыдущий кадр CV_8U или CV_32F @param current выровненный кадр того же типа
  * @param scale_x масштаб по x @param scale_y масштаб по y @param[out] result результат
  * @param state пороги оценки отклика и PSR
  * @param debug 1 — сохранить цветную корреляционную поверхность. */
@@ -105,16 +105,17 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
 {
     // Окно Ханна само образует пик даже на совершенно однотонной паре.
     // Такая пара не содержит информации о сдвиге и не должна считаться измерением.
-    cv::Scalar input_mean, sigma_a, sigma_b;
-    cv::meanStdDev(previous,input_mean,sigma_a);
-    cv::meanStdDev(current,input_mean,sigma_b);
+    cv::Scalar mean_a, mean_b, sigma_a, sigma_b;
+    cv::meanStdDev(previous,mean_a,sigma_a);
+    cv::meanStdDev(current,mean_b,sigma_b);
 #ifdef VO_PHASE_TRACE
     phase_trace_contrast(sigma_a[0],sigma_b[0]);
 #endif
     if (sigma_a[0]<1e-6 || sigma_b[0]<1e-6) return;
     cv::Mat a,b,window;
-    previous.convertTo(a,CV_32F);
-    current.convertTo(b,CV_32F);
+    // Убираем фон до окна Ханна, чтобы его неподвижный рисунок не тянул пик к нулю.
+    previous.convertTo(a,CV_32F,1,-mean_a[0]);
+    current.convertTo(b,CV_32F,1,-mean_b[0]);
     cv::createHanningWindow(window,a.size(),CV_32F);
     cv::multiply(a,window,a);
     cv::multiply(b,window,b);
@@ -315,7 +316,23 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 #ifdef VO_PHASE_ORTHO
         if (ortho) {
             reference.release();
-            phase_ortho_pair(state.previous,small,state.previous_r,r,state.yaw,full,size,
+            cv::Mat a=state.previous, b=small;
+            if (size==cv::Size(64,36) && small.size()==cv::Size(128,72)) {
+                // При сдвиге меньше пикселя входной копии мелкие полосы после
+                // прореживания могут дать ложный пик около нуля. Вдоль оси
+                // с большим сдвигом оставляем детали для поиска совпадения.
+                const int kx=fabs(prediction.x)*small.cols<full.width ? 7 : 1;
+                const int ky=fabs(prediction.y)*small.rows<full.height ? 7 : 1;
+                // Один и тот же фильтр для пары. Храним исходную опору,
+                // поскольку для следующей пары прогноз может измениться.
+                state.previous.convertTo(a,CV_32F);
+                small.convertTo(b,CV_32F);
+                if (kx>1 || ky>1) {
+                    cv::GaussianBlur(a,a,{kx,ky},0);
+                    cv::GaussianBlur(b,b,{kx,ky},0);
+                }
+            }
+            phase_ortho_pair(a,b,state.previous_r,r,state.yaw,full,size,
                              focal,prediction,reference,aligned,mask);
             result.overlap=cv::countNonZero(mask)/double(size.area());
         } else
@@ -350,8 +367,8 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         result.roi=roi;
         result.crop=roi.area()/(double)size.area();
         if (debug) {
-            reference.copyTo(result.previous);
-            aligned.copyTo(result.aligned);
+            reference.convertTo(result.previous,CV_8U);
+            aligned.convertTo(result.aligned,CV_8U);
             if (mask.empty()) mask=cv::Mat(small.size(),CV_8U,cv::Scalar(255));
             mask.copyTo(result.mask);
         }

@@ -177,6 +177,23 @@ static int ortho_self_test()
     if (!check.accepted || cv::norm(check.delta-cv::Point2d(-10,15))>2) return 1;
     masked_phase_update(ortho,moved,480,0,0,0,0,check,0,{},{});
     if (check.ready || check.accepted) return 1;
+
+    // Один пиксель копии 128×72 равен половине шага ортосетки.
+    // У случайной текстуры много деталей мельче сетки. Проверяем, что
+    // неточная подсказка не подменяет измерение, а опора остаётся исходной.
+    MaskedPhaseState fine;
+    masked_phase_init(fine,64,.2,.5,.2,0);
+    cv::Mat noise(72,130,CV_8U);
+    cv::RNG(73).fill(noise,cv::RNG::UNIFORM,0,256);
+    for (int i=0; i<3; ++i) {
+        const cv::Mat input=noise(cv::Rect(i,0,128,72));
+        const cv::Point2d hint(i==1 ? -10 : 0,0);
+        masked_phase_update(fine,{},1440,1,0,0,0,check,1,hint,{},input,{1920,1080});
+        if (cv::norm(fine.previous,input,cv::NORM_INF)!=0) return 2;
+        if (!i) continue;
+        if (!check.accepted || check.previous.type()!=CV_8U || check.aligned.type()!=CV_8U ||
+            cv::norm(check.delta-cv::Point2d(-15,0))>2) return 3;
+    }
     return 0;
 }
 

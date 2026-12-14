@@ -89,6 +89,34 @@ static void test_phase_gap()
     check(step(2.33,10,true,true,2).mode == TM_LOST);
 }
 
+/** @brief Одна пауза камеры допускает прогноз по двум свежим шагам без повторного счёта. */
+static void test_phase_pause()
+{
+    MetricTrack track(2, false, true);
+    M01History laser{};
+    int frame = 0;
+    auto step = [&](double t, double x, bool lost=false, unsigned epoch=1) {
+        track.update({frame++,lost ? TM_LOST : TM_OK,t,x,0,2,epoch,!lost,lost},laser,nullptr);
+        return track.result();
+    };
+    step(1,0,true);
+    step(1.04,1);
+    step(1.08,3);
+    step(1.16,7);
+    // Два последних шага дают 6 м за 120 мс. Первый медленный шаг не входит.
+    const auto p = step(1.76,7,true);
+    check(!p.measured && p.mode == TM_PRED && std::abs(p.x-37)<1e-9 &&
+          std::abs(p.dist-37)<1e-9);
+    check(std::abs(step(1.80,9).x-39)<1e-9);
+    check(step(2.30,9,true).mode == TM_LOST);
+    step(2.34,10);
+    step(2.38,11);
+    check(step(3.40,11,true).mode == TM_LOST);
+    step(3.44,12);
+    step(3.48,13);
+    check(step(4.00,13,true,2).mode == TM_LOST);
+}
+
 /** @brief Проверить усреднение по времени, восстановление по старой опоре и сброс истории. */
 static void test_zncc_prediction()
 {
@@ -185,6 +213,7 @@ int main()
     test_phase_heading();
     test_phase_metric();
     test_phase_gap();
+    test_phase_pause();
     test_zncc_prediction();
     test_laser_tilt();
     test_late_laser();
