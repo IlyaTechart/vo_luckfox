@@ -156,10 +156,48 @@ def ensure_flight_cache(flight):
     return cache_dir, info
 
 
-def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5):
+def december4_schedule(flight, info):
+    """@brief Восстановить шкалу и шесть участков отчёта RV1106 от 4 декабря.
+    @param flight Каталог полёта с индексом исходного видео.
+    @param info Сведения об экспозициях из кэша повтора.
+    @return Обновлённая шкала кадров и интервалы движения.
+    """
+    ns = np.array([int(r['capture_ns']) for r in log_rows(flight / 'video_index.csv')])
+    if len(ns) != info['captures'] or not len(ns) or np.any(np.diff(ns) <= 0):
+        raise ValueError('Нарушена последовательность экспозиций 4 декабря')
+    # Старый HTML содержит лишь общую часть треков. Гироскопу нужна вся шкала.
+    origin = ns[0] * 1e-9
+    times = (ns - ns[0]) * 1e-9
+    motion = [float(r['t']) - origin for r in log_rows(flight / 'mav.csv')
+              if r['msg'] == 'HUD' and float(r['groundspeed']) >= 1.0]
+    if len(motion) < 2 or not 0 <= motion[0] < motion[-1] <= times[-1]:
+        raise ValueError('Невозможно определить интервал движения по HUD')
+    cuts = np.linspace(motion[0], motion[-1], 7)
+    segments = {f'S{i+1}': (a, b, 'Равные интервалы движения 4 декабря')
+                for i, (a, b) in enumerate(zip(cuts, cuts[1:]))}
+    return dict(info, origin_t=origin, capture_video_s=times.tolist(),
+                rot_real=1.0, rot_imag=0.0), segments
+
+
+def december4_reference(flight, info):
+    """@brief Загрузить 3D-фиксации для оценки готовой траектории 4 декабря.
+    @param flight Каталог записи.
+    @param info Шкала времени от первой экспозиции.
+    @return Координаты в метрах и время на шкале исходного видео.
+    """
+    from webui.flight_gps import board_gps_points
+    gt, lat, lon, _ = np.array(list(board_gps_points(flight / 'gps_track.csv'))).T
+    gx = np.deg2rad(lon - lon[0]) * 6378137 * math.cos(math.radians(lat[0]))
+    gy = np.deg2rad(lat - lat[0]) * 6378137
+    times = info['capture_video_s']
+    return dict(gt=gt - info['origin_t'], gx=gx, gy=gy, t=times, video=times)
+
+
+def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5, segments=SEGMENTS):
     """@brief Найти диапазон индексов видео [start_ord, end_ord] с прогревом опоры перед началом участка.
     @param info Словарь timeline.json.
     @param segment_keys Список имён участков ('S1'..'S6') или ['all'].
+    @param segments Границы участков выбранного полёта.
     @param warmup_s Запас времени до начала участка для стабилизации опоры и фильтра наклона, с.
     @param pad_end_s Запас после конца участка для закрытия буфера MetricTrack, с.
     @return Пара (start_ord, end_ord).
@@ -168,8 +206,8 @@ def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5):
     if 'all' in segment_keys:
         return 0, n - 1
     v = np.asarray(info['capture_video_s'])
-    t_min = min(SEGMENTS[k][0] for k in segment_keys) - warmup_s
-    t_max = max(SEGMENTS[k][1] for k in segment_keys) + pad_end_s
+    t_min = min(segments[k][0] for k in segment_keys) - warmup_s
+    t_max = max(segments[k][1] for k in segment_keys) + pad_end_s
     start_ord = max(0, int(np.searchsorted(v, t_min, side='left')))
     end_ord = min(n - 1, int(np.searchsorted(v, t_max, side='right')))
     return start_ord, end_ord
@@ -480,23 +518,29 @@ def main():
     if not (flight / 'video.mp4').exists():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
 
+    cache_dir, info = ensure_flight_cache(flight)
+    dec4 = flight.name == '2026-12-04_15-59-01__003_0101_1201'
+    segments = SEGMENTS
+    if dec4:
+        info, segments = december4_schedule(flight, info)
+
     if args.segment == 'all':
-        seg_keys = list(SEGMENTS.keys())
+        seg_keys = list(segments.keys())
         run_all = True
     else:
         seg_keys = [s.strip() for s in args.segment.split(',') if s.strip()]
         for k in seg_keys:
-            if k not in SEGMENTS:
-                raise ValueError(f'Неизвестный участок {k}; допустимы: all или {", ".join(SEGMENTS)}')
+            if k not in segments:
+                raise ValueError(f'Неизвестный участок {k}; допустимы: all или {", ".join(segments)}')
         run_all = False
 
-    overrides = []
+    # В старом профиле от 4 декабря ещё нет ключей орто-ФК.
+    overrides = ['-phase-ortho', '1', '-phase-undistort', '1'] if dec4 else []
     for k, v in args.set:
         key = k if k.startswith('-') else f'-{k}'
         overrides.extend([key, v])
 
-    cache_dir, info = ensure_flight_cache(flight)
-    start_ord, end_ord = ordinal_range_for_segments(info, ['all'] if run_all else seg_keys)
+    start_ord, end_ord = ordinal_range_for_segments(info, ['all'] if run_all else seg_keys, segments=segments)
 
     stamp_str = time.strftime('%Y%m%d_%H%M%S')
     tag = args.tag or f"{args.where}_{'all' if run_all else '-'.join(seg_keys)}_{stamp_str}"
@@ -528,20 +572,20 @@ def main():
     vo_modes = np.array([int(r['mode']) for r in rows])
     vo_ms = np.array([float(r['ms']) for r in rows])
 
-    board_data = json.JSONDecoder().raw_decode(
+    board_data = december4_reference(flight, info) if dec4 else json.JSONDecoder().raw_decode(
         (flight / 'track_compare.html').read_text(encoding='utf-8').split('const D = ', 1)[1]
     )[0]
 
     evaluated = {}
     for k in seg_keys:
-        a, b, desc = SEGMENTS[k]
+        a, b, desc = segments[k]
         m = evaluate_segment(board_data, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, a, b)
         m['description'] = desc
         evaluated[k] = m
 
     if run_all:
-        full_a = SEGMENTS['S1'][0]
-        full_b = SEGMENTS['S6'][1]
+        full_a = segments['S1'][0]
+        full_b = segments['S6'][1]
         m_full = evaluate_segment(board_data, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, full_a, full_b)
         m_full['description'] = 'Весь активный полёт S1..S6 (общий старт и начальный курс на взлёте)'
         evaluated['FULL'] = m_full
