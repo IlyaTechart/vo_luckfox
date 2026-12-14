@@ -34,6 +34,28 @@ resolve_ip() {
     ssh -G "$host" | awk '$1 == "hostname" { print $2; exit }'
 }
 
+# На некоторых прошивках ps по SSH выводит только короткое имя процесса.
+# Читаем аргументы через /proc и проверяем отдельный ключ -rec без обрезки строки.
+vo_scan='
+    scan_vo() {
+        [ -r /proc/self/comm ] || return 1
+        for dir in /proc/[0-9]*; do
+            read -r name 2>/dev/null < "$dir/comm" || continue
+            case "$name" in
+                vo|vo_phase|vo_klt|vo_ccorr|vo_replay|vo_synth|flight_research) ;;
+                *) continue ;;
+            esac
+            args=$(tr "\000" "\n" < "$dir/cmdline") || return 1
+            [ -n "$args" ] || continue
+            role=live
+            case "$name" in vo_replay|vo_synth|flight_research) role=test ;; esac
+            if printf "%s\n" "$args" | grep -qx -e "-rec"; then role=recording; fi
+            printf "%s %s %s\n" "${dir##*/}" "$name" "$role"
+        done
+    }
+    active=$(scan_vo) || { echo "Ошибка чтения процессов платы" >&2; exit 2; }
+'
+
 cmd=${1:-status}
 
 case "$cmd" in
@@ -47,7 +69,7 @@ case "$cmd" in
         host=$(resolve_host)
         ip=$(ssh -G "$host" | awk '$1 == "hostname" { print $2; exit }')
         echo "SSH host: $host ($ip)"
-        ssh $SSH_COMMON "$host" '
+        ssh $SSH_COMMON "$host" "$vo_scan"'
             printf "DT model: "
             tr -d "\000" </proc/device-tree/model 2>/dev/null || printf "unknown"
             echo
@@ -56,20 +78,28 @@ case "$cmd" in
             df -h /userdata /tmp 2>/dev/null || df -h
             ls -l /dev/rga /dev/rve 2>/dev/null || true
             echo "Active VO/test processes:"
-            ps | grep -E "vo_replay|vo_synth|flight_research|/userdata/vo" | grep -v grep || echo "  (none)"
+            echo "${active:-  (none)}"
         '
         ;;
     ensure-idle)
         host=$(resolve_host)
-        ssh $SSH_COMMON "$host" '
-            if ps | grep -v grep | grep -q "/userdata/vo.*-rec"; then
+        ssh $SSH_COMMON "$host" "$vo_scan"'
+            if echo "$active" | grep -q " recording$" || ! flock -n /run/vo-flight.lock true; then
                 echo "Ошибка: на плате идёт штатная запись полёта (vo -rec), прерывать нельзя!" >&2
                 exit 2
             fi
-            killall -q vo_replay vo_synth flight_research 2>/dev/null || true
-            if ps | grep -v grep | grep -q "/userdata/vo"; then
-                killall -INT vo 2>/dev/null || true
+            if [ -n "$active" ]; then
+                echo "$active" | while read -r pid name role; do
+                    # Сигнал адресован только найденному процессу с тем же именем.
+                    [ "$(cat /proc/$pid/comm 2>/dev/null)" = "$name" ] || continue
+                    if [ "$role" = test ]; then kill -TERM "$pid"; else kill -INT "$pid"; fi
+                done
                 sleep 1
+            fi
+            active=$(scan_vo) || exit 2
+            if [ -n "$active" ]; then
+                echo "Плата занята: $active" >&2
+                exit 2
             fi
         '
         echo "Board $host is idle and ready for exclusive single-process test."
@@ -77,7 +107,7 @@ case "$cmd" in
     deploy-replay)
         host=$(resolve_host)
         BUILD_TYPE=Release "$PROJECT_DIR/scripts/build.sh"
-        "$0" ensure-idle
+        BOARD_HOST="$host" "$0" ensure-idle
         ssh $SSH_COMMON "$host" "mkdir -p /userdata/bench"
         scp $SSH_COMMON "$PROJECT_DIR/build/vo_replay" "$host:/userdata/bench/vo_replay"
         local_sha=$(sha256sum "$PROJECT_DIR/build/vo_replay" | awk '{print $1}')

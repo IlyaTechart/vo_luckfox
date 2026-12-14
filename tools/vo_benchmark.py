@@ -330,7 +330,10 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
         f'{host}:/userdata/bench/',
     ], check=True)
 
+    # Бортовой VO захватывает эту же блокировку. Защищаем и промежуток
+    # между проверкой свободной платы и фактическим стартом повтора.
     remote_args = ' '.join(shlex.quote(x) for x in [
+        'flock', '-n', '/run/vo-session.lock',
         '/userdata/bench/vo_replay',
         '/userdata/bench/vo.cfg', '/userdata/bench/meta.txt', '/userdata/bench/laser.txt',
         *(['--gyro', '/userdata/bench/gyro.txt'] if gyro else []),
