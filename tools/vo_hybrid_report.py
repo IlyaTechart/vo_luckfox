@@ -1,17 +1,22 @@
 """@file vo_hybrid_report.py
 @brief Сравнение GPS с готовым прогоном орто-ФК или экспериментом H1 + H3.
-Для бортовых координат передайте --run gyro_board_all после полного vo_benchmark.py.
+Для бортовых координат передайте --run ИМЯ после полного vo_benchmark.py.
+Запись за 4 или 10 декабря выбирается из summary.json. Ключ --web открывает
+доступ к одному готовому отчёту на локальном сервере через /static/vo-replays/.
 Запуск из корня проекта после прогона и выгрузки IMU0 из 00000056.BIN
 командой tools/webui/.venv/bin/python tools/vo_hybrid_report.py.
 """
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 
 import numpy as np
 
-from vo_benchmark import DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT, evaluate_segment
+from vo_benchmark import (DECEMBER4_FLIGHT, DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT,
+                          december4_reference, december4_schedule, evaluate_segment)
+from webui.flight_timing import log_rows
 
 
 def corrected_track(metric, meta, video, imu):
@@ -84,24 +89,51 @@ def make_view(board, track, start, end):
     })
 
 
+def check_exposures(flight, metric):
+    """@brief Сверить идентификаторы и метки экспозиций с индексом исходного видео.
+    @param flight Папка исходной записи.
+    @param metric Результат полного повтора в исходном порядке.
+    @return Ничего. При пропуске или перестановке кадров выдаёт ошибку.
+    """
+    index = list(log_rows(flight / 'video_index.csv'))
+    if (not np.array_equal(metric['frame'], [int(r['frame']) for r in index]) or
+            not np.array_equal(np.rint(metric['t'] * 1e9).astype(np.int64),
+                               [int(r['capture_ns']) for r in index])):
+        raise ValueError('Прогон не совпадает с video_index.csv по кадрам или времени')
+
+
 def main():
     """@brief Собрать автономную страницу для полёта 003. @return Ничего."""
-    cache = WORK_ROOT / '_cache' / DEFAULT_FLIGHT.name
-    info = json.loads((cache / 'timeline.json').read_text(encoding='utf-8'))
     parser = argparse.ArgumentParser(description='Сравнение GPS и орто-ФК полёта 003')
     parser.add_argument('--run', help='Имя полного прогона с гироскопом в runs/')
-    tag = parser.parse_args().run
+    parser.add_argument('--web', action='store_true', help='Сделать HTML доступным в локальном веб-интерфейсе')
+    args = parser.parse_args()
+    tag = args.run
+    if args.web and not tag:
+        parser.error('Для --web укажите --run')
     if tag is not None and not re.fullmatch(r'[a-zA-Z0-9_-]+', tag):
         parser.error('Укажите имя прогона без пути')
     run = WORK_ROOT / 'runs' / (tag or 'h4_pc_all')
-    metric = np.genfromtxt(run / 'metric.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
+    flight = DEFAULT_FLIGHT
     if tag:
         summary = json.loads((run / 'summary.json').read_text(encoding='utf-8'))
-        if (summary['flight'] != DEFAULT_FLIGHT.name or summary['overrides'] or
+        if summary['flight'] == DECEMBER4_FLIGHT.name:
+            flight = DECEMBER4_FLIGHT
+    cache = WORK_ROOT / '_cache' / flight.name
+    info = json.loads((cache / 'timeline.json').read_text(encoding='utf-8'))
+    segments = SEGMENTS
+    overrides = []
+    if flight == DECEMBER4_FLIGHT:
+        info, segments = december4_schedule(flight, info)
+        overrides = ['-phase-ortho', '1', '-phase-undistort', '1']
+    metric = np.genfromtxt(run / 'metric.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
+    if tag:
+        if (summary['flight'] != flight.name or summary['overrides'] != overrides or
                 summary['processed_frames'] != len(metric) or len(metric) != len(info['capture_video_s']) or
                 'FULL' not in summary['segments'] or 'rotation_rad' not in metric.dtype.names or
                 not (run / 'gyro.txt').is_file()):
             parser.error('Нужен полный прогон полёта 003 с гироскопом и штатными настройками')
+        check_exposures(flight, metric)
         # Все поправки уже применены до записи metric.csv на устройстве.
         xy = metric['x'] + 1j * metric['y']
         xy -= xy[0]
@@ -123,28 +155,45 @@ def main():
     track = metric['t'] - info['origin_t'], xy, dist, metric['mode'], metric['ms']
 
     # GPS нужен лишь для оценки уже готового маршрута.
-    html = (DEFAULT_FLIGHT / 'track_compare.html').read_text(encoding='utf-8')
-    board = json.JSONDecoder().raw_decode(html.split('const D = ', 1)[1])[0]
-    views = {'FULL': make_view(board, track, SEGMENTS['S1'][0], SEGMENTS['S6'][1])}
+    if flight == DECEMBER4_FLIGHT:
+        board = december4_reference(flight, info)
+    else:
+        html = (flight / 'track_compare.html').read_text(encoding='utf-8')
+        board = json.JSONDecoder().raw_decode(html.split('const D = ', 1)[1])[0]
+    views = {'FULL': make_view(board, track, segments['S1'][0], segments['S6'][1])}
     if tag:
         start, end = np.interp(views['FULL']['stats']['span_video_s'], board['video'], board['t'])
         times = metric['ms'][(track[0] >= start) & (track[0] <= end)]
         note += f' Дольше 40 мс обрабатывались {int((times > 40).sum())} из {len(times)} кадров.'
-    for key, (start, end, _) in SEGMENTS.items():
+    for key, (start, end, _) in segments.items():
         views[key] = make_view(board, track, start, end)
     for key, view in views.items():
         if tag and any(view['stats'][k] != summary['segments'][key][k] for k in
                        ('gps_m', 'vo_m', 'rmse_m', 'end_err_m', 'max_err_m', 'pass_3pct')):
             raise ValueError(f'Метрики {key} расходятся с summary.json')
         print(key, view['stats'])
+    # На всей записи, включая стоянки, начальное направление может отличаться.
+    # Этот дополнительный вид не входит в шесть зачётных участков.
+    if tag:
+        bounds = np.interp([max(track[0][0], board['gt'][0]), min(track[0][-1], board['gt'][-1])],
+                           board['t'], board['video'])
+        views['ALL'] = make_view(board, track, *bounds)
     output = WORK_ROOT / ('reports/' + tag if tag else 'hybrid_6of6')
     output.mkdir(parents=True, exist_ok=True)
     template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
     plotly = (Path(__file__).parent / 'vendor/plotly-2.35.2.min.js').read_text(encoding='utf-8')
     template = template.replace('__HOST__', host).replace('__METHOD__', note)
-    page = template.replace('__FLIGHT__', DEFAULT_FLIGHT.name).replace('__VIEWS__', json.dumps(
+    page = template.replace('__FLIGHT__', flight.name).replace('__VIEWS__', json.dumps(
         views, allow_nan=False, separators=(',', ':'))).replace('__PLOTLY__', plotly)
-    (output / 'index.html').write_text(page, encoding='utf-8')
+    report = output / 'index.html'
+    report.write_text(page, encoding='utf-8')
+    if args.web:
+        # Публикуем только HTML, не открывая доступ к остальным журналам.
+        link = Path(__file__).resolve().parent / 'webui/static/vo-replays' / (tag + '.html')
+        link.parent.mkdir(exist_ok=True)
+        if not link.is_symlink() or link.resolve() != report:
+            link.symlink_to(os.path.relpath(report, link.parent))
+        print('/static/vo-replays/' + link.name)
 
 
 if __name__ == '__main__':

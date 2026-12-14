@@ -5,7 +5,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Полёт 003 · GPS и орто-ФК</title>
+<title>__FLIGHT__ · GPS и орто-ФК</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f3f6f9;color:#182f46;font:16px/1.45 "Segoe UI",Arial,sans-serif}
@@ -21,6 +21,7 @@ button,select{font:inherit;color:inherit;background:white;border:1px solid #c8d6
 button:hover,select:hover{border-color:#1373ac}
 button[aria-pressed=true]{background:#115b8c;border-color:#115b8c;color:white}
 .badge{background:#dbf3e9;color:#076148;font-weight:600;border-radius:20px;padding:6px 15px}
+.badge.warn{background:#fff0d8;color:#87440a}
 section,#metrics{background:white;border:1px solid #d6e1eb;border-radius:13px;margin:14px 0;overflow:hidden}
 section{padding:16px 22px}
 #metrics{display:grid;grid-template-columns:repeat(4,1fr)}
@@ -82,7 +83,7 @@ p{margin:8px 0}
 <p class="hint">Для каждого участка отдельно совмещены старт и начальное направление. Допуск для RMSE и ошибки в конце составляет 3% от пути GPS на участке.</p>
 <div style="overflow:auto"><table><thead><tr><th>Участок</th><th>Видео</th><th>Путь GPS</th><th>Путь VO</th><th>RMSE</th><th>В конце</th><th>Максимум</th><th>Допуск</th></tr></thead><tbody id="results"></tbody></table></div>
 <p>__METHOD__</p>
-<p>Поворот шага учитывает разницу между изменением курса контроллера и интегралом гироскопа IMU0 из 00000056.BIN. Вес 0,8 выбран на этом полёте. При отказе дальномера учитывается последняя подтверждённая разность высот JC02 и контроллера. GPS используется для оценки и начального совмещения. Масштаб равен единице.</p>
+<p>Поворот шага учитывает разницу между изменением курса контроллера и интегралом гироскопа IMU0. Вес 0,8 выбран на полёте 10 декабря. При отказе дальномера учитывается последняя подтверждённая разность высот JC02 и контроллера. GPS используется для оценки и начального совмещения. Масштаб равен единице.</p>
 </section>
 </main>
 <script>
@@ -156,7 +157,9 @@ function show(key){
   const i=previous>=t[0] && previous<=t.at(-1)?lower(previous):peak;
   for(const btn of el('views').children)btn.setAttribute('aria-pressed',btn.dataset.key===key);
   for(const row of el('results').children)row.classList.toggle('active',row.dataset.key===key);
-  el('rule').textContent=s.span_label+' · '+(key==='FULL'?'Единый старт и одно совмещение курса на весь маршрут.':'Собственный старт и начальный курс участка '+key+'.')+
+  const rule=key==='ALL'?'Весь общий интервал GPS и VO, включая стоянки.':key==='FULL'?
+    'Единый старт и одно совмещение курса на все шесть участков.':'Собственный старт и начальный курс участка '+key+'.';
+  el('rule').textContent=s.span_label+' · '+rule+
     ' Для совмещения в осях отчёта VO повёрнут на '+s.align_deg.toFixed(2).replace('.',',')+'°. Масштаб 1:1.';
   el('metrics').innerHTML=[['Путь GPS',s.gps_m],['Путь VO',s.vo_m],['RMSE положения',s.rmse_m,s.rmse_pct],
     ['Расхождение в конце',s.end_err_m,s.end_err_pct]].map(([label,m,p])=>
@@ -168,7 +171,7 @@ function show(key){
     {x:[],y:[],mode:'markers+lines',hoverinfo:'skip',line:{color:'#526c82',dash:'dot',width:2},
      marker:{color:[blue,orange],symbol:['circle','diamond'],size:13,line:{color:'white',width:2}}}],
     {...layout,xaxis:{...axis,title:'Восток, м'},yaxis:{...axis,title:'Север, м',scaleanchor:'x',scaleratio:1}},config);
-  const ticks=[t[0]], step=key==='FULL'?60:10;
+  const ticks=[t[0]], step=key.startsWith('S')?10:60;
   for(let k=Math.ceil((t[0]+step*.48)/step)*step;k<t.at(-1)-step*.48;k+=step)ticks.push(k);
   ticks.push(t.at(-1));
   Plotly.react(error,[{x:t,y:data.err,text:data.labels,mode:'lines',line:{color:purple,width:2.3},
@@ -180,16 +183,18 @@ function show(key){
   if(!+el('window').value)fit(i);
 }
 
-const segments=Object.keys(views).filter(k=>k!=='FULL');
-el('score').textContent=segments.filter(k=>views[k].stats.pass_3pct).length+' из '+segments.length+' участков в пределах 3%';
+const segments=Object.keys(views).filter(k=>k.startsWith('S'));
+const passed=segments.filter(k=>views[k].stats.pass_3pct).length;
+el('score').textContent=passed+' из '+segments.length+' участков в пределах 3%';
+el('score').classList.toggle('warn',passed<segments.length);
 for(const [key,{stats:s}] of Object.entries(views)){
   const btn=document.createElement('button');
   btn.dataset.key=key;
-  btn.textContent=key==='FULL'?'Весь маршрут':key;
+  btn.textContent=key==='FULL'?'В движении · S1–S6':key==='ALL'?'Вся запись с GPS':key;
   btn.title=s.span_label;
   btn.onclick=()=>show(key);
   el('views').append(btn);
-  if(key==='FULL')continue;
+  if(!segments.includes(key))continue;
   const row=el('results').insertRow();
   row.dataset.key=key;
   row.innerHTML='<td><button>'+key+'</button></td>'+[s.span_label,meters(s.gps_m),meters(s.vo_m),

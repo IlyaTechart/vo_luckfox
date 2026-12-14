@@ -27,6 +27,7 @@ experiments/
 # Веб-интерфейс: окружение Python (создаёт ./scripts/webui.sh) и кэш превью снимков
 tools/webui/.venv/
 tools/webui/.cache/
+tools/webui/static/vo-replays/
 __pycache__/
 *.pyc
 

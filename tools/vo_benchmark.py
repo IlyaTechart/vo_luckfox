@@ -29,6 +29,7 @@ from track_compare import read_flight  # noqa: E402
 from webui.flight_timing import interpolate, log_rows, measurement_time, recorded_frames  # noqa: E402
 
 DEFAULT_FLIGHT = ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200'  ##< Эталонный полный полёт.
+DECEMBER4_FLIGHT = ROOT / 'video/flights/2026-12-04_15-59-01__003_0101_1201'  ##< Запись со шкалой времени от первой экспозиции.
 WORK_ROOT = ROOT / 'desktop/logs/goal_3pct'  ##< Папка кэша и результатов экспериментов (вне папки полёта).
 TARGET_PCT = 3.0  ##< Целевой порог ошибки положения (% от пути GPS).
 
@@ -522,7 +523,7 @@ def main():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
 
     cache_dir, info = ensure_flight_cache(flight)
-    dec4 = flight.name == '2026-12-04_15-59-01__003_0101_1201'
+    dec4 = flight.name == DECEMBER4_FLIGHT.name
     segments = SEGMENTS
     if dec4:
         info, segments = december4_schedule(flight, info)
