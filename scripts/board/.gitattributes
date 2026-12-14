@@ -1,0 +1,2 @@
+# Строки контекста unified diff начинаются с пробела перед отступом ядра.
+rv1106-emmc-poll.patch whitespace=-space-before-tab

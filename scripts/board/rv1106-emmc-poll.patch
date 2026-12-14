@@ -1,0 +1,28 @@
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -39,2 +39,3 @@
+ #include <linux/idr.h>
++#include <linux/of.h>
+ #include <linux/debugfs.h>
+@@ -419,2 +420,4 @@
+ 	int err = 0;
++	unsigned int busy_replies = 0;
++	bool throttle = false;
+ 	u32 status;
+@@ -441,2 +444,16 @@
+ 				*resp_errs |= status;
++
++			/*
++			 * После четырёх ответов «занято» отдаём единственное ядро
++			 * RV1106 другим задачам между опросами eMMC по CMD13.
++			 */
++			if (!done && !mmc_ready_for_data(status)) {
++				if (++busy_replies == 4 && mmc_dev(card->host))
++					throttle = mmc_card_mmc(card) &&
++						of_device_is_compatible(
++							mmc_dev(card->host)->of_node,
++							"rockchip,rv1106-dw-mshc");
++				if (throttle)
++					usleep_range(100, 150);
++			}
+ 		}
