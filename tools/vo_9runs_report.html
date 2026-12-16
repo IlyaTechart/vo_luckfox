@@ -1,0 +1,276 @@
+<!doctype html>
+<!-- @file vo_9runs_report.html
+     @brief Шаблон сравнения готовых треков GPS и VO. Собирается tools/vo_9runs_report.py. -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS и визуальная одометрия · __HOST__</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f8;color:#172f43;font:16px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1450px;margin:auto;padding:26px clamp(9px,2.8vw,42px) 48px}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,3vw,38px);letter-spacing:-.03em}h2,summary{font-size:20px;font-weight:680}
+header{margin-bottom:18px}.row,nav,.choices{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.row{justify-content:space-between}.choices,nav{gap:6px}nav{margin:12px 0}
+.tag{color:#40627a;font-size:14px;overflow-wrap:anywhere}
+button,select{background:white;border:1px solid #bdcdd9;color:#153951;border-radius:7px;padding:8px 13px;font:inherit;cursor:pointer}
+select{max-width:100%}button:hover,select:hover{background:#eaf4fa}button[aria-pressed=true]{background:#105b88;border-color:#105b88;color:white}
+section,details,.controls{background:white;border:1px solid #d6e1e9;border-radius:14px;padding:16px 20px;margin:14px 0}
+.controls{position:sticky;top:0;z-index:3;box-shadow:0 3px 12px #24455b0c;padding:10px 20px}
+.controls select{font-size:14px;padding:5px}.controls .row{gap:5px}
+input{width:100%;accent-color:#056c94;height:18px;margin:6px 0;cursor:ew-resize}
+.note{color:#536e83;font-size:14px;margin-top:8px}
+#cursor{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:14px}
+#route{height:clamp(360px,50vh,610px)}#errors{height:520px}
+.scroll{overflow:auto;margin:10px 0}
+table{font-size:14px;width:100%;white-space:nowrap;border-collapse:collapse;text-align:right}
+th{font-weight:550;background:#f4f8fb;color:#45647a}td,th{padding:9px 12px;border-bottom:1px solid #e2e9ef}
+.PASS td:nth-child(9){color:#047458;font-weight:bold}.FAIL td:nth-child(9){color:#ae3d18;font-weight:bold}
+summary{cursor:pointer}
+.key{display:inline-block;background:var(--color);height:3px;width:24px;vertical-align:middle;margin-right:6px}
+#legend{display:flex;gap:16px;flex-wrap:wrap}#legend span{white-space:nowrap}
+@media(max-width:700px){body{font-size:14px}section,details,.controls{padding:10px}button{padding:7px 9px}#cursor{font-size:12px;gap:1px 10px}.controls{position:static}}
+</style>
+<script>__PLOTLY__</script>
+</head>
+<body>
+<main>
+<header>
+<div class="row"><h1>GPS и визуальная одометрия</h1><div class="choices" id="days"></div></div>
+<div class="tag">__HOST__ · <span id="name"></span></div>
+</header>
+<div class="row"><div class="choices" id="modes"></div><nav id="zones" aria-label="Интервал"></nav></div>
+<p class="note">__DETAIL__</p>
+<p id="explain" class="note"></p>
+<div class="controls">
+<div class="row"><strong id="moment"></strong><select aria-label="Шкала ползунка" id="axis"><option value="t">По времени</option><option value="distance">По пути GPS</option></select></div>
+<input type="range" id="seek" min="0" max="100" aria-label="Положение на маршруте">
+<div id="cursor"></div>
+</div>
+<section>
+<div class="row"><h2>Траектория сверху</h2><div id="legend"></div><button id="reset">Вписать в экран</button></div>
+<div id="highlights" class="scroll"></div>
+<div id="route"></div>
+<p class="note">Выберите точку на линии или сдвиньте ползунок. Метки S1–S6 обозначают начало участков по GPS.</p>
+</section>
+<section>
+<div class="row"><h2>Расхождение по пути GPS</h2>
+<div class="choices">
+<select id="kind" aria-label="Способ расчёта RMSE"><option value="samples">RMSE по отсчётам</option><option value="integral" selected>RMSE по времени · зачёт</option></select>
+<select id="units" aria-label="Единицы графика"><option value="m">Метры</option><option value="pct">% пройденного пути</option></select>
+</div></div>
+<div id="errors"></div>
+<p class="note" id="formula"></p>
+</section>
+<section>
+<h2>Результаты на активном маршруте · FULL</h2>
+<p class="note">PASS означает, что и RMSE по времени, и расхождение в конце укладываются в 3 % пути GPS. Столбец S1–S6 показывает число участков, прошедших проверку отдельно.</p>
+<div class="scroll">__FULL__</div>
+<p class="note">Время обработки относится к расчёту VO на __HOST__. Последний столбец даёт RMSE с равным весом отсчётов. Расхождение в процентах рассчитано от длины указанного интервала.</p>
+</section>
+<details><summary>Результаты отдельных участков S1–S6</summary><div class="scroll">__ZONES__</div></details>
+<p id="source" class="tag"></p>
+</main>
+<script>
+'use strict';
+const flights=__FLIGHTS__; ///< Данные проверенных прогонов без внешних запросов.
+const get=id=>document.getElementById(id); ///< Поиск элемента по идентификатору.
+const labels={gps:'GPS',phase:'ФК',klt:'KLT',ccorr:'CCORR',overlay:'Все алгоритмы'}; ///< Названия серий.
+const colors={gps:'#146dc1',phase:'#c95a0b',klt:'#00816b',ccorr:'#804bb8'}; ///< Цвета совпадают на всех графиках.
+const zones=['S1','S2','S3','S4','S5','S6']; ///< Границы участков на активном маршруте.
+const days=Object.keys(flights).sort(); ///< Дни съёмки по порядку.
+const modes=Object.keys(flights[days[0]].runs); ///< Набор доступных алгоритмов.
+const state={day:days[0],mode:modes.length>1?'overlay':modes[0],zone:'FULL',index:0}; ///< Выбор страницы.
+const options={responsive:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']}; ///< Управление Plotly.
+const axis={gridcolor:'#dce6ed',zerolinecolor:'#b6c7d3',automargin:true}; ///< Общая сетка.
+const base={font:{family:'system-ui, sans-serif',size:13,color:'#284961'},showlegend:false}; ///< Оформление графиков.
+const fmt=n=>n==null?'—':n.toLocaleString('ru-RU',{maximumFractionDigits:2,minimumFractionDigits:2}); ///< Значение с единицами в подписи рядом.
+let view,active,bounds,paths,curves,scheduled=false; ///< Видимые ряды и флаг запроса перерисовки.
+
+/** @brief Время видео с десятыми секунды. @param t Секунды. @return Строка мин:с,д. */
+function time(t){
+    const k=Math.round(t*10);
+    return Math.floor(k/600)+':'+String(Math.floor(k/10)%60).padStart(2,'0')+','+k%10;
+}
+
+/** @brief Найти ближайшую общую точку. @param arr Упорядоченные отсчёты. @param x Запрос. @return Индекс. */
+function nearest(arr,x){
+    let a=0,b=arr.length-1;
+    while(a<b){const m=(a+b)>>1;if(arr[m]<x)a=m+1;else b=m;}
+    return a>0 && Math.abs(arr[a-1]-x)<Math.abs(arr[a]-x)?a-1:a;
+}
+
+/** @brief Создать переключатели. @param id Блок. @param field Поле состояния. @param items Значения с подписями. */
+function buttons(id,field,items){
+    for(const [key,label] of items){
+        const btn=document.createElement('button');
+        btn.textContent=label;
+        btn.value=key;
+        btn.onclick=()=>{if(state[field]!==key){state[field]=key;if(field!=='mode')state.index=0;draw();}};
+        get(id).appendChild(btn);
+    }
+}
+
+/** @brief Вернуть отсчёт в единицах графика. @param n Ошибка в метрах. @param i Индекс. @return Число либо пропуск. */
+function units(n,i){
+    if(get('units').value==='m')return n;
+    return view.distance[i]>0 ? 100*n/view.distance[i] : null;
+}
+
+/** @brief Настроить шкалу общего ползунка. */
+function scale(){
+    const seek=get('seek'),values=view[get('axis').value];
+    seek.min=values[0];
+    seek.max=values.at(-1);
+    seek.step='any';
+    seek.value=values[state.index];
+}
+
+/** @brief Метки текущего положения. @param name Имя ряда. @param x Абсцисса. @param y Ордината. @return Точечная серия. */
+function marker(name,x,y){
+    return {type:'scatter',mode:'markers',x:[x],y:[y],hoverinfo:'skip',
+            marker:{color:colors[name],size:name==='gps'?15:11,symbol:name==='gps'?'circle':'diamond',line:{width:1.5,color:'white'}}};
+}
+
+/** @brief Отобразить время, дистанцию и синхронные показатели при перемещении ползунка. */
+function readout(){
+    const i=state.index;
+    get('moment').textContent='Видео '+time(view.t[i])+' · '+fmt(view.distance[i])+' из '+fmt(view.distance.at(-1))+' м';
+    get('seek').setAttribute('aria-valuetext',get('moment').textContent);
+    get('cursor').innerHTML=active.map(m=>{
+        const s=curves[m],suffix=get('units').value==='m'?' м':' %';
+        return '<span><strong style="color:'+colors[m]+'">'+labels[m]+'</strong> · ошибка '+fmt(s.error[i])+suffix+
+               ' · RMSE '+fmt(s.rmse[i])+suffix+'</span>';
+    }).join('');
+}
+
+/** @brief Синхронизировать точечные маркеры и курсор по выбранному узлу. @param i Индекс времени. */
+function selectPoint(i){
+    state.index=i;
+    scale();
+    readout();
+    if(scheduled)return;
+    scheduled=true;
+    requestAnimationFrame(()=>{
+        scheduled=false;
+        const idx=state.index,x=view.distance[idx];
+        const lines=Object.values(paths);
+        Plotly.restyle('route',{x:lines.map(s=>[s.x[idx]]),y:lines.map(s=>[s.y[idx]])},lines.map((_,j)=>j+lines.length));
+        const y=active.map(m=>[curves[m].rmse[idx]]).concat(active.map(m=>[curves[m].error[idx]]));
+        Plotly.update('errors',{x:y.map(()=>[x]),y},{'shapes[0].x0':x,'shapes[0].x1':x},y.map((_,k)=>y.length+k));
+    });
+}
+
+/** @brief Открыть узел при щелчке на линии. @param id Идентификатор графика. @param count Число полных рядов. */
+function bind(id,count){
+    const el=get(id);
+    el.removeAllListeners('plotly_click');
+    el.on('plotly_click',e=>{
+        const p=e.points[0];
+        if(p.curveNumber<count)selectPoint(p.pointNumber);
+    });
+}
+
+/** @brief Построить треки с одинаковым масштабом по востоку и северу. */
+function map(){
+    const names=Object.keys(paths),i=state.index;
+    const traces=names.map(m=>({type:'scatter',mode:'lines',x:paths[m].x,y:paths[m].y,name:labels[m],
+        line:{color:colors[m],width:m==='gps'?3:2.2,dash:m==='gps'?'solid':'dash'},
+        hovertemplate:'%{x:.1f} м · %{y:.1f} м<extra>'+labels[m]+'</extra>'}));
+    for(const m of names)traces.push(marker(m,paths[m].x[i],paths[m].y[i]));
+    const annotations=bounds.map(([label,j],k)=>({x:view.gx[j],y:view.gy[j],text:label,arrowwidth:1,
+        arrowcolor:'#688599',ax:k%2?20:-20,ay:k%2?22:-22,bgcolor:'#f1f6fa',borderpad:3}));
+    get('legend').innerHTML=names.map(m=>'<span><i class="key" style="--color:'+colors[m]+'"></i>'+labels[m]+'</span>').join('');
+    Plotly.react('route',traces,{...base,margin:{l:60,r:20,t:20,b:50},annotations,
+         xaxis:{...axis,title:'Восток, м'},yaxis:{...axis,title:'Север, м',scaleanchor:'x',scaleratio:1}},options);
+    bind('route',names.length);
+}
+
+/** @brief Две кривые с общей осью пути и одновременным горизонтальным масштабированием. */
+function errors(){
+    const kind=get('kind').value,pct=get('units').value==='pct',suffix=pct?'%':'м',i=state.index;
+    curves={};
+    for(const m of active){
+        const s=view.series[m];
+        const error=s.x.map((x,j)=>units(Math.hypot(x-view.gx[j],s.y[j]-view.gy[j]),j));
+        curves[m]={error,rmse:s[kind].map(units)};
+    }
+    const lines=[],points=[];
+    for(const key of ['rmse','error']){
+        const yaxis=key==='rmse'?'y':'y2';
+        for(const m of active){
+            const y=curves[m][key];
+            lines.push({type:'scatter',mode:'lines',x:view.distance,y,yaxis,name:labels[m],
+                line:{color:colors[m],width:key==='rmse'?2.5:1.8},
+                hovertemplate:'%{x:.1f} м · %{y:.2f} '+suffix+'<extra>'+labels[m]+'</extra>'});
+            points.push({...marker(m,view.distance[i],y[i]),yaxis});
+        }
+    }
+    const cursor=(x,color)=>({type:'line',xref:'x',yref:'paper',x0:x,x1:x,y0:0,y1:1,line:{color,width:1.5,dash:'dot'}});
+    const shapes=[cursor(view.distance[i],'#223348')];
+    const annotations=[];
+    for(const [label,j] of bounds){
+        const x=view.distance[j];
+        shapes.push(cursor(x,'#9aadbb'));
+        annotations.push({xref:'x',yref:'paper',x,y:1.01,yanchor:'bottom',text:label,showarrow:false});
+    }
+    const y={...axis,fixedrange:true,rangemode:'tozero'};
+    Plotly.react('errors',lines.concat(points),{...base,margin:{l:65,r:24,t:35,b:54},shapes,annotations,
+        xaxis:{...axis,title:'Путь GPS, м',anchor:'y2',range:[0,view.distance.at(-1)||1]},
+        yaxis:{...y,title:'RMSE, '+suffix,domain:[0.55,1]},
+        yaxis2:{...y,title:'Ошибка, '+suffix,domain:[0,0.45]}},options);
+    bind('errors',lines.length);
+    get('formula').textContent=(kind==='samples'?
+        'RMSE по отсчётам равна √(Σ ошибок² / k). Каждый из k узлов общей шкалы GPS и кадров имеет одинаковый вес.':
+        'Зачётная RMSE учитывает время между отсчётами. Судья интегрирует квадрат ошибки на каждом интервале и делит сумму на время от старта перед извлечением корня.')+
+        (pct?' Обе кривые делятся на пройденный к этому моменту путь GPS. При нулевом пути процент не определён.':'');
+    readout();
+}
+
+/** @brief Обновить вид при выборе полёта, набора алгоритмов или интервала. */
+function draw(){
+    const f=flights[state.day];
+    view=f.views[state.zone];
+    active=state.mode==='overlay'?modes:[state.mode];
+    bounds=zones.filter(z=>['FULL','ALL',z].includes(state.zone)).map(z=>[z,nearest(view.t,f.views[z].t[0])]);
+    paths={gps:{x:view.gx,y:view.gy}};
+    for(const m of active)paths[m]=view.series[m];
+    for(const [id,field] of [['days','day'],['modes','mode'],['zones','zone']]){
+        for(const b of get(id).children)b.setAttribute('aria-pressed',String(b.value===state[field]));
+    }
+    get('name').textContent=f.name;
+    get('source').textContent=active.map(m=>{
+        const r=f.runs[m], p=r.spatial;
+        return r.tag+' · '+r.time+(p?' · применено поправок '+p.applied+' из '+p.pairs+' проверок пар':'');
+    }).join('   /   ');
+    get('explain').textContent=time(view.t[0])+'–'+time(view.t.at(-1))+' · '+
+        (state.zone==='ALL'?'Вся общая запись, включая стоянки. Вне зачёта.':
+         state.zone==='FULL'?'Единый старт и начальное направление на всём активном маршруте.':
+         'Отдельное совмещение старта и направления на выбранном участке.')+' Масштаб 1:1.';
+    const rows=active.map(m=>{
+        const s=view.series[m].stats;
+        const cells=[labels[m],fmt(s.gps_m),fmt(s.vo_m),fmt(s.rmse_m)+' / '+fmt(s.rmse_pct),
+                     fmt(s.end_err_m)+' / '+fmt(s.end_err_pct),fmt(s.ms_p95)];
+        return '<tr>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+    });
+    get('highlights').innerHTML='<table><thead><tr><th>'+state.zone+'</th><th>GPS, м</th><th>VO, м</th>'+
+        '<th>RMSE по времени, м / %</th><th>Конец, м / %</th><th>p95, мс</th></tr></thead><tbody>'+
+        rows.join('')+'</tbody></table>';
+    scale();
+    map();
+    errors();
+}
+
+buttons('days','day',days.map(day=>[day,day+'.12']));
+buttons('modes','mode',(modes.length>1?['overlay',...modes]:modes).map(m=>[m,labels[m]]));
+buttons('zones','zone',[['FULL','Весь маршрут'],...zones.map(z=>[z,z]),['ALL','Вся запись']]);
+get('seek').oninput=e=>selectPoint(nearest(view[get('axis').value],+e.target.value));
+get('axis').onchange=scale;
+get('kind').onchange=errors;
+get('units').onchange=errors;
+get('reset').onclick=()=>Plotly.relayout('route',{'xaxis.autorange':true,'yaxis.autorange':true});
+draw();
+</script>
+</body>
+</html>
