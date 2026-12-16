@@ -136,7 +136,14 @@ add_executable(tcp_bench tools/tcp_bench.cpp)
 add_executable(vo_replay tools/vo_replay.cpp
     src/vo_phase/tracker.cpp src/vo_phase/phase_masked.cpp src/vo_phase/ortho.cpp src/vo_phase/phase_trace.cpp
     src/vo_klt/lens.cpp src/vo/metric_track.cpp src/hw/m01_scale.c src/debug/overlay.cpp)
-target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO)
+target_sources(vo_replay PRIVATE src/hw/replay_dma.cpp src/hw/rga_prep.cpp src/hw/rve_lk.cpp src/vo_klt/ortho_lk.cpp src/vo_ccorr/ortho_zncc.cpp)
+target_compile_definitions(vo_replay PRIVATE VO_PHASE_TRACE VO_PHASE_ORTHO VO_MULTI_REPLAY VO_RVE_ORTHO VO_REPLAY_DMA)
+add_executable(ive_probe EXCLUDE_FROM_ALL tools/ive_probe.cpp)
+foreach(t vo_replay ive_probe)
+    target_include_directories(${t} PRIVATE ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+    target_link_libraries(${t} PRIVATE ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librve.so ${MEDIA_DIR}/lib/librga.so)
+    target_link_options(${t} PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+endforeach()
 target_include_directories(vo_replay PRIVATE src/vo_phase src/vo src/hw src/debug)
 target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
 

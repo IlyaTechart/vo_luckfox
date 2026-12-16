@@ -1,6 +1,6 @@
 /**
  * @file vo_main.cpp
- * @brief Бортовой регистратор визуальной одометрии (ФК или KLT).
+ * @brief Бортовой регистратор визуальной одометрии (ФК, KLT или ZNCC).
  * Камера выдаёт UYVY. RGA выделяет яркость в DMA-буфер, выбранный трекер
  * измеряет сдвиг, а MetricTrack использует дальномер или высоту контроллера для масштаба.
  * С ключом `-s` кадр камеры 1920×1080 с цветными пометками
@@ -10,7 +10,7 @@
  * копируют его в /userdata/vo.cfg), потом ключи командной строки — они побеждают.
  *
  * Запуск:
- *  - на плате: `./vo` — только статистика раз в секунду; `./vo -cpu` — всё на процессоре;
+ *  - на плате: `./vo` — только статистика раз в секунду; `./vo -cpu` — подготовка яркости на процессоре;
  *    `./vo -small` — обработка в уменьшенном кадре 320×180;
  *    `./vo -color` — не включать на камере
  *    чёрно-белый режим (по умолчанию включается: цвет не нужен, а сенсору без ИК-фильтра больше света);
@@ -69,9 +69,7 @@
 #include "overlay.h"
 #include "tracker.h"
 #include "snaplog.h"
-#ifdef VO_USE_CCORR
-#include "ccorr_trace.h"
-#elif defined(VO_PHASE_TRACE)
+#ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
 #include "phase_masked.h"
 #endif
@@ -114,9 +112,8 @@ static int          mav_roll_sign = 1;  ///< знак крена контрол�
 static int          mav_pitch_sign = 1; ///< знак тангажа контроллера (ключ -mav-pitch-sign, ±1): +1 — нос вверх положителен
 
 static std::string camera_model = "imx462"; ///< Профиль CSI, выбираемый при загрузке платы.
-static bool phase_undistort = false; ///< Коррекция малой яркости в обычной ФК.
+static bool phase_undistort = false; ///< Коррекция малой яркости вне ортопроекции.
 static bool phase_ortho = false; ///< Ортокарта на горизонтальную землю для IMX290.
-static bool klt_undistort = true; ///< Применять калибровку точек, если задан профиль.
 static std::string lens_imx290 = "0", lens_imx462 = "0"; ///< Профили KLT из vo.cfg.
 static float imx290_hfov = 83.0f; ///< Номинальный горизонтальный угол штатной оптики Waveshare.
 static float        cam_hfov = 90.0f;   ///< угол обзора объектива по ширине кадра, градусы (ключ -cam-hfov) — для метров
@@ -609,7 +606,7 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
                 fprintf(stderr, "vo: -klt-undistort expects 0 or 1\n");
                 return -1;
             }
-            klt_undistort = v[0] == '1';
+            // Ключ прежнего трекера точек. На общей сетке калибровку задают phase-ortho и phase-undistort.
             continue;
         }
         if (k == "klt-lens-imx290" || k == "klt-lens-imx462") {
@@ -698,7 +695,6 @@ int main(int argc, char **argv)
     // BusyBox pidof/killall и регистратор используют имя штатной точки входа.
     if (prctl(PR_SET_NAME, "vo") < 0) { perror("prctl"); return 1; }
     if (apply_args(args, stream, use_cpu, small, ir_cut) < 0) return 1;
-    if (!mav_yaw) engine_option("mav-heading", "0");
     signal(SIGINT, on_signal);      // Ctrl+C
     signal(SIGTERM, on_signal);     // kill / killall
     signal(SIGPIPE, on_signal);     // ПК закрыл соединение — выходим, а не падаем
@@ -712,14 +708,14 @@ int main(int argc, char **argv)
     int out_h = small ? SMALL_H : CAM_H;
     const double focal = out_w / (2.0*tan(cam_hfov*M_PI/360.0));
     const std::string &lens = camera_model == "imx290" ? lens_imx290 : lens_imx462;
-    if (phase_ortho && !strcmp(engine_name(),"phase")) {
+    if (phase_ortho) {
         if (camera_model!="imx290" || lens=="0" || !mav_tilt || !mav_yaw ||
             engine_option("phase-ortho-profile",lens.c_str())!=1) {
             fprintf(stderr,"vo: phase-ortho requires IMX290 calibration, mav-tilt and mav-yaw\n");
             return 1;
         }
         fprintf(stderr,"vo: phase-ortho on (IMX290, common height per pair)\n");
-    } else if (phase_undistort && !strcmp(engine_name(),"phase")) {
+    } else if (phase_undistort) {
         if (engine_option("phase-rectify-profile",lens.c_str())!=1) {
             fprintf(stderr,"vo: invalid phase lens profile for %s\n",camera_model.c_str());
             return 1;
@@ -727,19 +723,13 @@ int main(int argc, char **argv)
         fprintf(stderr,"vo: phase undistort %s (%s)\n",
                 lens=="0" ? "off: no profile" : "on",camera_model.c_str());
     }
-    int lens_status = engine_option("klt-lens", klt_undistort ? lens.c_str() : "0");
-    if (lens_status < 0) {
-        fprintf(stderr, "vo: invalid -klt-lens-%s calibration\n", camera_model.c_str());
-        return 1;
-    }
-    if (lens_status > 0)
-        fprintf(stderr, "vo: KLT lens correction %s\n", klt_undistort && lens != "0" ? "on" : "off");
     tracker_set_focal(focal);
-    MetricTrack metric(focal, strcmp(engine_name(), "ccorr") == 0, strcmp(engine_name(), "phase") == 0);
+    // Во всех трёх режимах одинаково учитываем высоту, гироскоп и краткие потери опоры.
+    MetricTrack metric(focal, false, true);
     const MetricResult &tk = metric.result();
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};
-    const bool use_gyro = phase_ortho && mav_yaw && mav_tilt && !strcmp(engine_name(),"phase");
+    const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;
     if (use_gyro)
         setenv("VO_RECORD_IMU","1",1);
     else
@@ -760,9 +750,7 @@ int main(int argc, char **argv)
         if (rec_binary && record_binary_start()) { perror("flight.bin"); return 1; }
         rec_video = record_open(vpath.c_str(), "wb");
         rec_csv = record_open(cpath.c_str(), "w");
-#ifdef VO_USE_CCORR
-        if (!ccorr_trace_open(rec_dir.c_str())) return 1;
-#elif defined(VO_PHASE_TRACE)
+#ifdef VO_PHASE_TRACE
         if (!phase_trace_open(rec_dir.c_str())) return 1;
 #endif
         rec_index=record_open((rec_dir+"/video_index.csv").c_str(),"w");
@@ -827,7 +815,7 @@ int main(int argc, char **argv)
     if (RK_MPI_SYS_Init() != RK_SUCCESS) { fprintf(stderr, "RK_MPI_SYS_Init failed\n"); return 1; }
 
     const bool auto_exposure = camera_model == "imx290";
-    const bool buffered_phase = rec_csv && auto_exposure && !strcmp(engine_name(), "phase");
+    const bool buffered_phase = rec_csv && auto_exposure;
     int stride = camera_open(buffered_phase);
     // При включении питания камера сбрасывает режим. Установить фильтр до обработки первого кадра.
     if (stride >= 0 && camera_model == "imx462" && ir_cut >= 0 && camera_set_mono(!ir_cut) < 0)
@@ -961,9 +949,7 @@ int main(int argc, char **argv)
         t_work += prep_ms*0.001;
 
         // 3. Алгоритм: измерение сдвига и накопление пути.
-#ifdef VO_USE_CCORR
-        ccorr_trace_frame(frame);
-#elif defined(VO_PHASE_TRACE)
+#ifdef VO_PHASE_TRACE
         phase_trace_frame(frame);
 #endif
         double t1 = now_sec();
@@ -1122,9 +1108,7 @@ int main(int argc, char **argv)
                    tk.x, tk.y, sqrt(tk.x * tk.x + tk.y * tk.y), tk.dist, tk.h, tk.src);
             fflush(status_log);
             if (rec_csv) {      // Передаём последние строки из stdio в очередь писателя.
-#ifdef VO_USE_CCORR
-                ccorr_trace_flush();
-#elif defined(VO_PHASE_TRACE)
+#ifdef VO_PHASE_TRACE
                 if (!phase_trace_flush()) { perror("phase_attempts.csv"); failed=true; running=false; }
 #endif
                 fflush(rec_csv);
@@ -1167,9 +1151,7 @@ int main(int argc, char **argv)
         h265enc_close();
     }
     if (rec_index) { fclose(rec_index); }
-#ifdef VO_USE_CCORR
-    ccorr_trace_close();
-#elif defined(VO_PHASE_TRACE)
+#ifdef VO_PHASE_TRACE
     if (!phase_trace_close()) { perror("phase_attempts.csv"); failed=true; }
 #endif
     if (rec_csv) { fclose(rec_csv); }

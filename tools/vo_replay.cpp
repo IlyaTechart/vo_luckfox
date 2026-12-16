@@ -1,6 +1,6 @@
 /**
  * @file vo_replay.cpp
- * @brief Единый покадровый повтор бортового VO (орто-ФК / обычная ФК) для ПК и платы RV1106.
+ * @brief Единый покадровый повтор бортового VO (ФК, ФК с KLT или ZNCC) для ПК и платы RV1106.
  *
  * Читает настройки из vo.cfg (плюс необязательные переопределения -ключ значение из командной строки),
  * расписание экспозиций и телеметрию контроллера из meta.txt, поток дальномера из laser.txt,
@@ -41,6 +41,15 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef VO_MULTI_REPLAY
+#include "ortho_method.h"
+#include "../src/vo_klt/ortho_lk.h"
+#endif
+#ifdef VO_REPLAY_DMA
+#include "replay_dma.h"
+#include "rve_lk.h"
+#endif
+static FILE *csv=stdout; ///< Отдельный дескриптор без служебных сообщений библиотек Rockchip.
 
 /// Текущие оптические показатели кадра для совместной записи с выходом MetricTrack.
 struct FrameOptical {
@@ -137,6 +146,14 @@ static bool apply_setting(const std::string &key, const std::string &value,
                           std::string &lens_imx290, std::string &lens_imx462,
                           double &hfov_imx290, double &hfov_imx462)
 {
+#ifdef VO_REPLAY_DMA
+    if (key=="-rve-mineig") {
+        char *end=nullptr;
+        const long thr=strtol(value.c_str(),&end,10);
+        if (value.empty() || *end || thr<0 || thr>65535) return false;
+        rve_lk_set_min_eig(int(thr));
+    }
+#endif
     if (tracker_option(key.c_str(), value.c_str()) < 0) return false;
     if (key == "-camera") camera = value;
     else if (key == "-phase-ortho") ortho = (value == "1");
@@ -163,7 +180,7 @@ static void emit_csv(const MetricResult &r)
         opt = g_opt_queue.front().second;
         g_opt_queue.pop_front();
     }
-    printf("%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s\n",
+    fprintf(csv,"%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s\n",
            r.frame, r.t, r.x, r.y, r.dist, r.mode, r.h, r.reason,
            opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms, opt.rotation, r.src);
 }
@@ -177,11 +194,12 @@ static void emit_csv(const MetricResult &r)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--legacy|--spatial-only] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
         return 1;
     }
 
     // Раздельные исполняемые файлы изолируют глобальные состояния полевых трекеров.
+    bool legacy=false, spatial_only=false;
     const char *mode = "phase";
     int listen_port = 0;
     bool frame_ack = false;
@@ -193,7 +211,9 @@ int main(int argc, char **argv)
     std::vector<std::pair<std::string, std::string>> overrides;
 
     for (int i = 4; i < argc; i++) {
-        if (!strcmp(argv[i], "--mode") && i+1 < argc) {
+        if (!strcmp(argv[i],"--legacy")) legacy=true;
+        else if (!strcmp(argv[i],"--spatial-only")) spatial_only=true;
+        else if (!strcmp(argv[i], "--mode") && i+1 < argc) {
             mode = argv[++i];
             if (strcmp(mode,"phase") && strcmp(mode,"klt") && strcmp(mode,"ccorr")) return 1;
         } else if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
@@ -217,8 +237,13 @@ int main(int argc, char **argv)
         }
     }
 
+    if ((legacy || spatial_only) && !strcmp(mode,"phase")) return 1;
+    if (legacy && spatial_only) return 1;
 #if !defined(BASE_KLT) && !defined(BASE_CCORR)
-    if (strcmp(mode,"phase")) {
+#ifdef VO_REPLAY_DMA
+    if (legacy) return 1;
+#endif
+    if (legacy && strcmp(mode,"phase")) {
         char file[4096];
         ssize_t n = readlink("/proc/self/exe",file,sizeof(file)-1);
         if (n<1 || n>=ssize_t(sizeof(file)-1)) return 2;
@@ -228,6 +253,16 @@ int main(int argc, char **argv)
         perror(target.c_str());
         return 2;
     }
+#endif
+#ifdef VO_MULTI_REPLAY
+    ortho_stats().spatial_only=spatial_only;
+    ortho_method()=!strcmp(mode,"klt") ? VO_KLT : !strcmp(mode,"ccorr") ? VO_CCORR : VO_PHASE;
+#ifdef VO_REPLAY_DMA
+    csv=fdopen(dup(STDOUT_FILENO),"w");
+    if (!csv || dup2(STDERR_FILENO,STDOUT_FILENO)<0 || !replay_dma_open({1920,1080})) return 8;
+    atexit(replay_dma_close);
+    rve_lk_set_min_eig(40);
+#endif
 #endif
     fprintf(stderr,"MODE %s\n",mode);
     if (frame_ack && listen_port<=0) return 1;
@@ -268,6 +303,12 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef VO_MULTI_REPLAY
+    if (ortho_method()==VO_KLT) {
+        if (tracker_params()->phase_width>128 || !ortho_lk_open()) return 8;
+        atexit(ortho_lk_close);
+    }
+#endif
     const bool is_imx290 = (camera == "imx290");
     const double hfov = is_imx290 ? hfov_imx290 : hfov_imx462;
     const std::string &lens_str = is_imx290 ? lens_imx290 : lens_imx462;
@@ -300,8 +341,8 @@ int main(int argc, char **argv)
     tracker_reset();
     tracker_set_focal(focal);
 
-    // predict_zncc=false, phase=true — штатный режим MetricTrack для фазовой корреляции.
-    MetricTrack metric(focal, !strcmp(mode,"ccorr"), !strcmp(mode,"phase"));
+    // Резервная высота и прогноз пауз одинаковы для трёх современных режимов.
+    MetricTrack metric(focal,legacy && !strcmp(mode,"ccorr"),!legacy);
     M01Reading reading{};
     M01History history{};
     auto read_laser = [&]() {
@@ -329,7 +370,7 @@ int main(int argc, char **argv)
     double t = 0, roll = 0, pitch = 0, yaw = 0, height = 0, tilt_t = 0;
     double continuous_yaw = NAN;
 
-    puts("frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms,rotation_rad,src");
+    fprintf(csv,"frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms,rotation_rad,src\n");
 
     while (fscanf(meta, "%d%d%lf%d%lf%lf%lf%lf%d%lf",
                   &ordinal, &id, &t, &valid, &roll, &pitch, &yaw, &height, &epoch, &tilt_t) == 10) {
@@ -380,7 +421,12 @@ int main(int argc, char **argv)
 
         if (ordinal == start_ord) g_min_emit_id = id;
 
-        if (!read_exact(stream_fd, gray.data, gray.total())) {
+#ifdef VO_REPLAY_DMA
+        unsigned char *dst=replay_dma_begin();
+#else
+        unsigned char *dst=gray.data;
+#endif
+        if (!dst || !read_exact(stream_fd,dst,gray.total())) {
             fprintf(stderr, "vo_replay: premature EOF on frame ordinal %d (id %d)\n", ordinal, id);
             fclose(meta);
             if (listen_port > 0) close(stream_fd);
@@ -402,6 +448,10 @@ int main(int argc, char **argv)
         PhaseProfile &prof = phase_profile();
         prof = {};
         const double t0 = monotonic_ms();
+#ifdef VO_REPLAY_DMA
+        gray=replay_dma_finish();
+        if (gray.empty()) return 8;
+#endif
         double stamp = phase_clock();
         const double rotation = gyro && ortho ? phase_heading_update(heading, exposure,
             epoch, roll*rad, pitch*rad, valid ? yaw*rad : NAN, samples, n,
@@ -454,7 +504,14 @@ int main(int argc, char **argv)
     unsigned char extra = 0;
     const bool at_eof = (read(stream_fd, &extra, 1) == 0);
     if (listen_port > 0) close(stream_fd);
-    const bool ok = (processed > 0 && feof(meta) && at_eof && fflush(stdout) == 0);
+    const bool ok = (processed > 0 && feof(meta) && at_eof && fflush(csv) == 0);
     fclose(meta);
+#ifdef VO_MULTI_REPLAY
+    const OrthoStats &stats=ortho_stats();
+    fprintf(stderr,"SPATIAL pairs=%u valid=%u applied=%u\n",stats.pairs,stats.valid,stats.applied);
+#ifdef VO_REPLAY_DMA
+    if (fclose(csv)) return 7;
+#endif
+#endif
     return ok ? 0 : 7;
 }

@@ -189,3 +189,11 @@ foreach(t vo_replay_klt vo_replay_ccorr)
     target_link_libraries(${t} PRIVATE ${OpenCV_LIBS} pthread)
 endforeach()
 add_dependencies(vo_replay vo_replay_klt vo_replay_ccorr)
+target_sources(vo_replay PRIVATE ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
+target_compile_definitions(vo_replay PRIVATE VO_MULTI_REPLAY)
+
+add_executable(ortho_motion_test ortho_motion_test.cpp
+    ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
+target_include_directories(ortho_motion_test PRIVATE ${SRC}/vo ${SRC}/vo_phase ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ortho_motion_test PRIVATE ${OpenCV_LIBS})
+add_test(NAME ortho_motion COMMAND ortho_motion_test)

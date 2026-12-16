@@ -377,8 +377,10 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             tracker_use_rve(rve.full,rve.small);
         }
         slot = tracker_next_slot();
-        gray.copyTo(rve_lk_slot_mat(rve.full,slot));
-        rve_lk_slot_written(rve.full,slot);
+        cv::Mat dst = rve_lk_slot_mat(rve.full,slot);
+        if (dst.empty() || !rve_lk_slot_begin_write(rve.full,slot)) return 19;
+        gray.copyTo(dst);
+        if (!rve_lk_slot_written(rve.full,slot)) return 19;
         gray = rve_lk_slot_mat(rve.full,slot);
 #endif
         if (core) {

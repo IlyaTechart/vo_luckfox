@@ -73,15 +73,22 @@ cv::Mat rve_lk_slot_mat(RveLk *lk, int slot);
  */
 void rve_lk_set_min_eig(int thr);
 
+/** @brief Открыть интервал записи кадра CPU через ранее полученный rve_lk_slot_mat().
+ * @param lk Владелец памяти. @param slot Индекс ячейки.
+ * @return true при успехе. После заполнения требуется парный rve_lk_slot_written().
+ */
+bool rve_lk_slot_begin_write(RveLk *lk, int slot);
+
 /**
  * @brief Процессор записал кадр в ячейку (через rve_lk_slot_mat) — вытолкнуть его из кэша в память,
  *        чтобы RVE и RGA увидели новые данные (они читают память мимо кэша процессора).
  *
- * Нужно, только когда кадр пишет процессор (стенд vo_synth); в vo кадр пишет RGA.
+ * Вызывается после rve_lk_slot_begin_write(), включая подготовку ортокадра.
+ * @return true при успешной передаче RVE.
  * @param lk   экземпляр
  * @param slot номер ячейки, от 0 до 1 (до 2 при spare)
  */
-void rve_lk_slot_written(RveLk *lk, int slot);
+bool rve_lk_slot_written(RveLk *lk, int slot);
 
 /**
  * @brief Найти точки кадра из одной ячейки в кадре из другой.

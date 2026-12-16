@@ -4,7 +4,7 @@ int tracker_option(const char *key, const char *value)
 {
     while (*key == '-') key++;
     if (!strcmp(key, "vo-mode")) {
-#ifdef VO_USE_CCORR
+#if defined(VO_USE_CCORR) || defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT) || defined(VO_ORTHO_ZNCC)
         // На стенде двоичный файл уже выбран. Исторический vo.cfg может содержать другой метод.
         return !strcmp(value,"ccorr") || !strcmp(value,"phase") || !strcmp(value,"height") ||
                !strcmp(value,"klt") ? 1 : -1;

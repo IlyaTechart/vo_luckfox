@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """@file vo_benchmark.py
-@brief Эталонный бенчмарк точности VO (цель <= 3% от пройденного пути) на полёте 003 (ПК и плата RV1106).
+@brief Эталонный бенчмарк точности VO (цель <= 3% от пройденного пути) на трёх записях декабря (ПК и плата RV1106).
 
 Строго read-only по отношению к папке полёта video/flights/2026-12-10_17-16-13__003_0101_1200.
 Разбивает активный полёт на 6 последовательных участков по времени. На каждом участке совмещает
@@ -9,10 +9,11 @@ VO и GPS только в начальной точке и по начально
 Примеры запуска из корня проекта:
   tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --tag baseline_pc
   tools/webui/.venv/bin/python tools/vo_benchmark.py --where board --segment S5 --tag board_check_s5
-  tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --segment S2 --set -phase-width 128
+  tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --segment S2 --set phase-width 128
 """
 import os
 import argparse
+import fcntl
 import re
 from bisect import bisect_left
 import csv
@@ -454,7 +455,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
         '-i', str(flight / 'video.mp4'),
         '-map', '0:v:0', '-vf', vf,
         '-fps_mode', 'passthrough', '-pix_fmt', 'gray',
-        '-threads', '1', '-f', 'rawvideo', f'tcp://{ip}:{port}',
+        '-threads', '1','-frames:v',str(end_ord-start_ord+1), '-f', 'rawvideo', f'tcp://{ip}:{port}',
     ]
 
     t0 = time.monotonic()
@@ -652,7 +653,9 @@ def main():
     """@brief Точка входа CLI эталонного бенчмарка."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--flight', type=Path, default=DEFAULT_FLIGHT, help='Путь к эталонному полёту (только чтение)')
-    ap.add_argument('--mode', choices=('phase','klt','ccorr'), default='phase', help='Движок повтора')
+    ap.add_argument('--spatial-only',action='store_true',help='Проверить KLT или ZNCC без опорной оценки ФК')
+    ap.add_argument('--legacy',action='store_true',help='На ПК сравнить с исходным KLT или CCORR')
+    ap.add_argument('--mode', choices=('phase','klt','ccorr'), default=None, help='Движок повтора, по умолчанию phase')
     ap.add_argument('--where', choices=('pc', 'board'), default='pc', help='Где исполнять трекер: pc или board (RV1106)')
     ap.add_argument('--segment', default='all',
                     help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
@@ -669,7 +672,12 @@ def main():
     if args.pc_25fps and args.where != 'pc':
         ap.error('--pc-25fps применяется только с --where pc')
     global WORK_ROOT
-    WORK_ROOT = ROOT / 'desktop/logs/klt_ccorr_dev'
+    if args.mode:
+        WORK_ROOT = ROOT / 'desktop/logs/klt_ccorr_dev'
+    else:
+        args.mode = 'phase'
+    if args.spatial_only and (args.legacy or args.mode == 'phase'):
+        ap.error('--spatial-only требует современного KLT или CCORR')
     flight = args.flight.resolve()
     if not (flight / 'video.mp4').exists():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
@@ -701,13 +709,28 @@ def main():
 
     start_ord, end_ord = ordinal_range_for_segments(info, ['all'] if run_all else seg_keys, segments=segments)
 
-    options = ['--mode',args.mode,*overrides]
+    if args.legacy and (args.where != 'pc' or args.mode == 'phase'):
+        ap.error('--legacy поддерживает только KLT и CCORR на ПК')
+    options = ['--mode', args.mode]
+    if args.legacy:
+        options.append('--legacy')
+    if args.spatial_only:
+        options.append('--spatial-only')
+    options.extend(overrides)
     stamp_str = time.strftime('%Y%m%d_%H%M%S')
     tag = args.tag or f"{args.mode}_{args.where}_{'all' if run_all else '-'.join(seg_keys)}_{stamp_str}"
     out_dir = WORK_ROOT / 'runs' / tag
     if not re.fullmatch(r'[a-zA-Z0-9_-]+',tag) or not out_dir.resolve().is_relative_to((WORK_ROOT / 'runs').resolve()):
         raise RuntimeError('Запрещена запись внутрь папки полёта')
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Дескриптор живёт до конца main. Защищаем результат от конкурирующего запуска.
+    run_lock = (out_dir / '.run.lock').open('a')
+    try:
+        fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        ap.error(f'Идёт другой прогон с именем {tag}')
+    if (out_dir / 'summary.json').exists():
+        ap.error(f'Прогон {tag} уже завершён. Задайте уникальный --tag')
 
     gyro = prepare_gyro(flight, out_dir, info['capture_video_s'])
     board_host, board_ip = None, None
@@ -754,7 +777,7 @@ def main():
     only_segs = [evaluated[k] for k in seg_keys]
     summary = {
         'tag': tag,
-        'mode': args.mode,
+        'mode': args.mode, 'legacy': args.legacy, 'spatial_only': args.spatial_only,
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
         'frame_ack': bool(board_host and args.frame_ack),
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
@@ -777,6 +800,12 @@ def main():
         },
     }
 
+    if args.mode != 'phase' and not args.legacy:
+        match = re.search(r'SPATIAL pairs=(\d+) valid=(\d+) applied=(\d+)',
+                          (out_dir / 'replay.err').read_text(errors='replace'))
+        if not match:
+            raise RuntimeError('Стенд не подтвердил запуск измерителя сдвига')
+        summary['spatial'] = dict(zip(('pairs', 'valid', 'applied'), map(int, match.groups())))
     if args.pc_25fps:
         # Отделяем время подачи от запуска ffmpeg и закрытия файлов.
         with (out_dir / 'replay.err').open() as stream:

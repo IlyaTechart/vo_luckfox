@@ -4,6 +4,7 @@
  */
 #include "../vo/capture_id.h"
 #include "tracker.h"
+#include "../vo_phase/ortho_method.h"
 #ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
 #endif
@@ -104,11 +105,7 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
                          cv::Rect spot, const cv::Mat &scaled)
 {
     st.phase_min_response=NAN;
-#ifdef VO_USE_CCORR
-    st.algorithm=VO_CCORR;
-#else
-    st.algorithm=VO_PHASE;
-#endif
+    st.algorithm=ortho_method();
     const bool valid_imu=imu && imu->valid && focal>0 && std::isfinite(imu->roll) &&
                          std::isfinite(imu->pitch) && std::isfinite(imu->yaw);
     if (!std::isfinite(t)) {
@@ -259,6 +256,8 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
     st.vx=st.vy=st.vth=0; st.psi=yaw;
     if (st.algorithm==VO_CCORR)
         st.ref_why=st.initialized?"ccorr-init":recovered?"ccorr-recov":"ccorr-pair";
+    else if (st.algorithm==VO_KLT)
+        st.ref_why=st.initialized?"lk-init":recovered?"lk-recov":"lk-pair";
     else st.ref_why=st.initialized?"phase-init":recovered?"phase-recov":"phase-pair";
     st.ref_age=span;
     if (st.initialized) st.refs++;
@@ -332,7 +331,7 @@ void tracker_draw(Overlay &ov)
     int r = ov.y.cols / 240;                        // радиус точки: 8 px на 1920
     float w = ov.y.cols / ov.scale, h = ov.y.rows / ov.scale;   // размер кадра алгоритма
 
-    if (snap_st.algorithm==VO_PHASE || snap_st.algorithm==VO_CCORR) {
+    if (snap_st.algorithm==ortho_method()) {
         // Вектор движения камеры в осях предыдущего кадра: противоположен сдвигу текстуры.
         if (snap_st.phase.ready && !snap_st.no_height) {
             cv::Point2f a(w/2,h/2), d(-snap_st.phase.dx,-snap_st.phase.dy);
@@ -386,8 +385,8 @@ void tracker_text(Overlay &ov, int first)
     TrackerState st = snap_st;                      // пишем снимок, а не живое состояние
     pthread_mutex_unlock(&snap_mtx);
     char text[128];
-    if (st.algorithm==VO_PHASE || st.algorithm==VO_CCORR) {
-        snprintf(text,sizeof(text),"%s %s  IMU %s  %.2f ms",st.algorithm==VO_CCORR?"ZNCC":"PHASE",st.no_height?"NO_HEIGHT":st.initialized?"INIT":st.ok?(st.ref_age>1?"RECOVERED":"OK"):"LOST",st.imu?"ON":"OFF",st.phase.ms);
+    if (st.algorithm==ortho_method()) {
+        snprintf(text,sizeof(text),"%s %s  IMU %s  %.2f ms",st.algorithm==VO_CCORR?"ZNCC":st.algorithm==VO_KLT?"LK":"PHASE",st.no_height?"NO_HEIGHT":st.initialized?"INIT":st.ok?(st.ref_age>1?"RECOVERED":"OK"):"LOST",st.imu?"ON":"OFF",st.phase.ms);
         ov_text(ov,first,text,st.ok?OV_GREEN:OV_RED);
         snprintf(text,sizeof(text),"texture dx %+.2f dy %+.2f px | camera arrow = -texture",st.phase.dx,st.phase.dy);
         ov_text(ov,first+1,text,OV_WHITE);

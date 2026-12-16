@@ -66,26 +66,28 @@ static int n_open = 0;                              ///< сколько экзе
  * @brief Выделить блок памяти CMA и обнулить его.
  * @param m      куда записать описание блока
  * @param size   размер, байт
- * @param cached 1 — кэшируемая память, кэш сбрасывается явно (кадры, точки, ответ); 0 — «некэшируемая» (пирамида)
  * @return 0 — успех, -1 — ошибка
  */
-static int cma_alloc(CmaMem &m, RK_U32 size, int cached = 0)
+static int cma_alloc(CmaMem &m, RK_U32 size)
 {
     memset(&m, 0, sizeof(m));
-    RK_U32 flags = RK_MMZ_ALLOC_TYPE_CMA | (cached ? RK_MMZ_ALLOC_CACHEABLE : RK_MMZ_ALLOC_UNCACHEABLE);
-    if (RK_MPI_MMZ_Alloc(&m.blk, size, flags) != 0) {
+    RK_U32 flags = RK_MMZ_ALLOC_TYPE_CMA | RK_MMZ_ALLOC_CACHEABLE;
+    if (!size || RK_MPI_MMZ_Alloc(&m.blk, size, flags) != 0 || !m.blk) {
+        m = {};
         fprintf(stderr, "rve_lk: MMZ_Alloc(%u) failed\n", size);
         return -1;
     }
     m.vir  = RK_MPI_MB_Handle2VirAddr(m.blk);
     m.phy  = RK_MPI_MB_Handle2PhysAddr(m.blk);
     m.size = size;
-    memset(m.vir, 0, size);
-    if (cached) {   // вытолкнуть нули из кэша в память, чтобы потом они не затёрли кадр от RGA
-        RK_MPI_MMZ_FlushCacheStart(m.blk, 0, size, RK_MMZ_SYNC_RW);
-        RK_MPI_MMZ_FlushCacheEnd(m.blk, 0, size, RK_MMZ_SYNC_RW);
+    // Даже рабочая область пирамиды должна быть чистой до первого запуска DMA.
+    if (m.vir && m.phy && !RK_MPI_MMZ_FlushCacheStart(m.blk, 0, size, RK_MMZ_SYNC_RW)) {
+        memset(m.vir, 0, size);
+        if (!RK_MPI_MMZ_FlushCacheEnd(m.blk, 0, size, RK_MMZ_SYNC_RW)) return 0;
     }
-    return 0;
+    RK_MPI_MMZ_Free(m.blk);
+    m = {};
+    return -1;
 }
 
 static int min_eig_thr = 100;  ///< порог «цепкости» точки для новых экземпляров (rve_lk_set_min_eig)
@@ -179,7 +181,7 @@ static bool init_pyramids(RveLk *lk)
             bytes += aligned64(levels[i].au32Stride[0] * levels[i].u32Height);
         }
     }
-    if (cma_alloc(lk->cache, bytes, 1)) return false;
+    if (cma_alloc(lk->cache, bytes)) return false;
     unsigned offset = 0;
     assign_region(lk->filtered, lk->cache, offset);
     for (int slot = 0; slot < lk->slots; ++slot)
@@ -211,14 +213,14 @@ RveLk *rve_lk_open(int w, int h, bool reuse, bool spare)
 
     // Ячейки — с запасом под NV12 (w×h×1,5): RGA может выдать NV12 вместо Y400 (см. rga_prep.cpp).
     for (int i = 0; i < lk->slots; ++i) {
-        if (cma_alloc(lk->m_slot[i], w * h * 3 / 2, 1)) {
+        if (cma_alloc(lk->m_slot[i], w * h * 3 / 2)) {
             rve_lk_close(lk);
             return NULL;
         }
         make_image(lk->i_slot[i], lk->m_slot[i], w, h);
     }
-    if (cma_alloc(lk->m_pts, sizeof(IVE_POINT_S25Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM, 1) ||   // кэш — явно
-        cma_alloc(lk->m_mv,  sizeof(IVE_MV_S9Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM, 1) ||       // (см. rve_lk_track)
+    if (cma_alloc(lk->m_pts, sizeof(IVE_POINT_S25Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM) ||   // кэш — явно
+        cma_alloc(lk->m_mv,  sizeof(IVE_MV_S9Q7_S) * LK_OPTICAL_FLOW_MAX_POINT_NUM) ||       // (см. rve_lk_track)
         cma_alloc(lk->m_pyr, pyr_size * 2)) {
         rve_lk_close(lk);
         return NULL;
@@ -255,21 +257,23 @@ int rve_lk_slot_read_fd(RveLk *lk, int slot)
     return RK_MPI_MMZ_Handle2Fd(lk->m_slot[slot].blk);
 }
 
-void rve_lk_slot_written(RveLk *lk, int slot)
+bool rve_lk_slot_begin_write(RveLk *lk, int slot)
 {
     lk->valid[slot] = false;
-    // RK_MMZ_SYNC_RW: записанные процессором строки кэша уходят в память.
-    int n = lk->fw * lk->fh;
-    RK_MPI_MMZ_FlushCacheStart(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_RW);
-    RK_MPI_MMZ_FlushCacheEnd(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_RW);
+    return !RK_MPI_MMZ_FlushCacheStart(lk->m_slot[slot].blk, 0, lk->fw * lk->fh, RK_MMZ_SYNC_RW);
+}
+
+bool rve_lk_slot_written(RveLk *lk, int slot)
+{
+    return !RK_MPI_MMZ_FlushCacheEnd(lk->m_slot[slot].blk, 0, lk->fw * lk->fh, RK_MMZ_SYNC_RW);
 }
 
 cv::Mat rve_lk_slot_mat(RveLk *lk, int slot)
 {
     // RGA писал в память мимо кэша процессора: убираем из кэша старые данные этой ячейки.
     int n = lk->fw * lk->fh;
-    RK_MPI_MMZ_FlushCacheStart(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_READONLY);
-    RK_MPI_MMZ_FlushCacheEnd(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_READONLY);
+    if (RK_MPI_MMZ_FlushCacheStart(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_READONLY) ||
+        RK_MPI_MMZ_FlushCacheEnd(lk->m_slot[slot].blk, 0, n, RK_MMZ_SYNC_READONLY)) return {};
     return cv::Mat(lk->fh, lk->fw, CV_8UC1, lk->m_slot[slot].vir, lk->fw);
 }
 
@@ -367,11 +371,7 @@ static int track_pyramids(RveLk *lk, int prev, int cur)
     IVE_HANDLE job{};
     int rc = RK_MPI_IVE_LKOpticalFlowPyr(&job, lk->pyr[prev], lk->pyr[cur], &lk->i_pts,
         &lk->i_mv, &lk->flags, &lk->errors, &cfg, true);
-    if (wait_ive(rc, job)) return -1;
-    unsigned offset = (unsigned)(lk->flags.u64PhyAddr - lk->cache.phy);
-    if (RK_MPI_MMZ_FlushCacheStart(lk->cache.blk, offset, cfg.u16PtsNum, RK_MMZ_SYNC_READONLY))
-        return -1;
-    return RK_MPI_MMZ_FlushCacheEnd(lk->cache.blk, offset, cfg.u16PtsNum, RK_MMZ_SYNC_READONLY);
+    return wait_ive(rc, job);
 }
 
 int rve_lk_track(RveLk *lk, int prev_slot, int cur_slot, const std::vector<cv::Point2f> &pts, cv::Point guess,
@@ -395,30 +395,31 @@ int rve_lk_track(RveLk *lk, int prev_slot, int cur_slot, const std::vector<cv::P
     make_window(lk, win_cur, cur_slot, x0 + sx, y0 + sy, ww, wh);
 
     // 2. Точки — в координатах окна, в формате S25Q7 (× 128). Точки вне окна не отправляем.
-    IVE_POINT_S25Q7_S *p = (IVE_POINT_S25Q7_S *)lk->m_pts.vir;
-    std::vector<int> idx;           // idx[k] — номер точки в pts для k-й отправленной
-    idx.reserve(n);
+    // Сохраняем исходные координаты для разности с выходом Pyr без повторного чтения CMA.
+    IVE_POINT_S25Q7_S p[LK_OPTICAL_FLOW_MAX_POINT_NUM];
+    int idx[LK_OPTICAL_FLOW_MAX_POINT_NUM]; // Соответствие между выходами RVE и исходными точками.
+    int used = 0;
     for (int i = 0; i < n; i++) {
         float x = pts[i].x - x0, y = pts[i].y - y0;
         if (x < 0 || y < 0 || x > ww - 1 || y > wh - 1) continue;
-        int k = (int)idx.size();
+        int k = used;
         p[k].s25q7X = (IVE_S25Q7)(x * 128.0f + 0.5f);
         p[k].s25q7Y = (IVE_S25Q7)(y * 128.0f + 0.5f);
-        idx.push_back(i);
+        idx[used++] = i;
     }
-    if (idx.empty()) return 0;
-    lk->ctrl.u16PtsNum = (RK_U16)idx.size();
+    if (used == 0) return 0;
+    lk->ctrl.u16PtsNum = (RK_U16)used;
 
     // 3. Кэш (найдено 09.11.2026): память «без кэша» от MMZ на деле кэшируется — RVE иногда читал строки
     //    (по 64 байта = 8 точек) от ПРОШЛОГО вызова, и результат на одних и тех же кадрах каждый раз был
     //    разным (сдвиг до нескольких пикселей у групп по 8 точек). Поэтому память точек и ответа — кэшируемая,
     //    и кэш сбрасывается явно, как у кадров: точки — вытолкнуть в память, ответ — убрать из кэша старое.
-    RK_U32 n_bytes_pts = (RK_U32)(idx.size() * sizeof(IVE_POINT_S25Q7_S));
-    RK_U32 n_bytes_mv = (RK_U32)(idx.size() * sizeof(IVE_MV_S9Q7_S));
-    RK_MPI_MMZ_FlushCacheStart(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW);
-    RK_MPI_MMZ_FlushCacheEnd(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW);
-    RK_MPI_MMZ_FlushCacheStart(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_RW);     // ни одной «грязной» строки поверх ответа
-    RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_RW);
+    RK_U32 n_bytes_pts = (RK_U32)(used * sizeof(IVE_POINT_S25Q7_S));
+    RK_U32 n_bytes_mv = (RK_U32)(used * sizeof(IVE_MV_S9Q7_S));
+    if (RK_MPI_MMZ_FlushCacheStart(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW)) return -1;
+    memcpy(lk->m_pts.vir, p, n_bytes_pts);
+    if (RK_MPI_MMZ_FlushCacheEnd(lk->m_pts.blk, 0, n_bytes_pts, RK_MMZ_SYNC_RW)) return -1;
+    // После обнуления при выделении CPU только читает m_mv. Грязных строк в нём нет.
 
     // 4. Запуск и ожидание конца: bInstant = true — «blocks the next operation», а дождаться — RK_MPI_IVE_Query.
     bool cached = lk->cache.blk && sx == 0 && sy == 0;
@@ -429,12 +430,16 @@ int rve_lk_track(RveLk *lk, int prev_slot, int cur_slot, const std::vector<cv::P
         int rc = RK_MPI_IVE_LKOpticalFlow(&job, &win_prev, &win_cur, &lk->i_pts, &lk->i_mv, &lk->ctrl, true);
         if (wait_ive(rc, job)) return -1;
     }
-    RK_MPI_MMZ_FlushCacheStart(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);   // читать ответ из памяти
-    RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);
+    const unsigned offset = cached ? (unsigned)(lk->flags.u64PhyAddr - lk->cache.phy) : 0;
+    if (RK_MPI_MMZ_FlushCacheStart(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY)) return -1;
+    if (cached && RK_MPI_MMZ_FlushCacheStart(lk->cache.blk, offset, used, RK_MMZ_SYNC_READONLY)) {
+        RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);
+        return -1;
+    }
 
     // 5. Результат: новое место = старое + сдвиг окон (подсказка) + найденный остаток MV (× 128).
     const IVE_MV_S9Q7_S *mv = (const IVE_MV_S9Q7_S *)lk->m_mv.vir;
-    for (int k = 0; k < (int)idx.size(); k++) {
+    for (int k = 0; k < used; k++) {
         int i = idx[k];
         if (cached) {
             const auto *dst = (const IVE_POINT_S25Q7_S *)lk->m_mv.vir;
@@ -450,7 +455,9 @@ int rve_lk_track(RveLk *lk, int prev_slot, int cur_slot, const std::vector<cv::P
         next[i].y = pts[i].y + sy + mv[k].s9q7Y / 128.0f;
         status[i] = mv[k].s32Statys != 0;   // на практике 1 — нашёл, 0 — потерял
     }
-    return 0;
+    const int flags_rc = cached ? RK_MPI_MMZ_FlushCacheEnd(lk->cache.blk, offset, used, RK_MMZ_SYNC_READONLY) : 0;
+    const int mv_rc = RK_MPI_MMZ_FlushCacheEnd(lk->m_mv.blk, 0, n_bytes_mv, RK_MMZ_SYNC_READONLY);
+    return flags_rc || mv_rc ? -1 : 0;
 }
 
 void rve_lk_close(RveLk *lk)
