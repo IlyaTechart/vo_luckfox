@@ -725,7 +725,8 @@ int main(int argc, char **argv)
     }
     tracker_set_focal(focal);
     // Во всех трёх режимах одинаково учитываем высоту, гироскоп и краткие потери опоры.
-    MetricTrack metric(focal, false, true);
+    MetricTrack metric(focal, false, true, !strcmp(engine_name(),"klt") ? MetricTrack::KLT :
+                       !strcmp(engine_name(),"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE);
     const MetricResult &tk = metric.result();
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};

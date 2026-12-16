@@ -41,6 +41,11 @@ def load_run(tag, where, day, mode, flight):
     if (src['tag'] != name or src['flight'] != DAYS[day].name or src['mode'] != mode or
             not src['where'].startswith(where)):
         raise ValueError(f'{name} не соответствует заказанному полёту, алгоритму или платформе')
+    if not src.get('legacy'):
+        if mode == 'phase' and not src.get('phase_pairs'):
+            raise ValueError(f'{name} не содержит счётчика измерений ФК')
+        if mode != 'phase' and (src.get('phase_pairs') != 0 or not src.get('spatial', {}).get('valid')):
+            raise ValueError(f'{name} не подтверждает независимую оценку сдвига')
     hr.WORK_ROOT = WORK
     with contextlib.redirect_stdout(io.StringIO()):
         data = hr.load_views(name, distance=True)
@@ -115,8 +120,8 @@ def page(path, template, flights, where):
     """
     payload = json.dumps(flights, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     text = template.replace('__HOST__', 'ПК' if where == 'pc' else 'RV1106')
-    mixed = any(r['spatial'] for f in flights.values() for r in f['runs'].values())
-    text = text.replace('__DETAIL__', 'ФК даёт опорный сдвиг. KLT уточняет направление, ZNCC уточняет длину шага.' if mixed
+    independent = any(r['spatial'] for f in flights.values() for r in f['runs'].values())
+    text = text.replace('__DETAIL__', 'ФК, KLT и CCORR независимо измеряют обе координаты сдвига. В KLT и CCORR вызовов ФК нет.' if independent
                         else 'Показаны исходные методы без дополнительной взаимной проверки сдвига.')
     text = text.replace('__FULL__', table(flights, ('FULL',))).replace('__ZONES__', table(flights, ZONES))
     path.write_text(text.replace('__FLIGHTS__', payload.replace('<', r'\u003c')), encoding='utf-8')
@@ -156,12 +161,13 @@ def markdown_report(flights, tag):
                     f"{run['frames'] / run['seconds']:.2f} кадр/с с передачей по сети")
             if run['spatial']:
                 counts = run['spatial']
-                line += f" · применено поправок {counts['applied']} из {counts['pairs']} проверок пар"
+                line += f" · принято пар {counts['valid']} из {counts['pairs']} · вызовов ФК {counts['phase_pairs']}"
             sources.append(line)
     return f"""# RV1106. Сравнение фазовой корреляции, KLT и CCORR
 
-В двух гибридных режимах ФК измеряет опорное смещение. KLT уточняет его направление,
-а CCORR уточняет длину с помощью ZNCC. При расхождении оценок сохраняется опорное смещение.
+Все три метода самостоятельно измеряют обе координаты сдвига. KLT использует
+четыре окна LK, CCORR ищет максимум пространственной нормированной корреляции.
+Для каждого прогона KLT и CCORR проверен нулевой счётчик вызовов ФК.
 Статистика пар учитывает попытки с резервной опорой до окончательного выбора шага.
 
 По каждому полёту проверены кадры и метки экспозиций. GPS служит эталоном при оценке
@@ -197,8 +203,10 @@ def main():
     """@brief Сгенерировать отчёт только после проверки всех девяти повторов. @return Ничего."""
     parser = argparse.ArgumentParser(description='Траектории GPS и VO для трёх алгоритмов в трёх полётах')
     parser.add_argument('--where', choices=('pc', 'board'), required=True)
-    parser.add_argument('--tag', default='final', help='Префикс каталогов <префикс>_<алгоритм>_<день>')
+    parser.add_argument('--tag', default=None, help='Префикс каталогов <префикс>_<алгоритм>_<день>')
     args = parser.parse_args()
+    if args.tag is None:
+        args.tag='auto' if args.where=='pc' else 'solo'
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.tag):
         parser.error('Префикс должен быть именем без пути')
     flights = {day: {} for day in DAYS}

@@ -242,7 +242,7 @@ function draw(){
     get('name').textContent=f.name;
     get('source').textContent=active.map(m=>{
         const r=f.runs[m], p=r.spatial;
-        return r.tag+' · '+r.time+(p?' · применено поправок '+p.applied+' из '+p.pairs+' проверок пар':'');
+        return r.tag+' · '+r.time+(p?' · принято пар '+p.valid+' из '+p.pairs+' · вызовов ФК '+p.phase_pairs:'');
     }).join('   /   ');
     get('explain').textContent=time(view.t[0])+'–'+time(view.t.at(-1))+' · '+
         (state.zone==='ALL'?'Вся общая запись, включая стоянки. Вне зачёта.':

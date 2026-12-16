@@ -13,7 +13,7 @@
 namespace {
 constexpr int pixels = 64*36; ///< Штатная пара и её таблицы помещаются на стеке.
 constexpr int unit = 16; ///< Яркость Q4 сохраняет доли уровня после фильтра и проекции.
-constexpr int min_sd = unit/2; ///< Минимальное СКО текстуры, 0,5 уровня яркости.
+constexpr int min_sd = unit/8; ///< Минимальное СКО текстуры, 0,125 уровня яркости.
 
 /** @brief Скалярное произведение прямоугольников с общим шагом строки.
  * @param a Начало шаблона. @param b Окно поиска. @param stride Шаг в элементах.
@@ -190,7 +190,7 @@ bool ortho_zncc(const cv::Mat &ref, const cv::Mat &cur, double sx, double sy,
 {
     result.delta={};
     result.response=result.psr=0;
-    result.min_response=0.6;
+    result.min_response=0.45;
     if (ref.size()!=cur.size() || ref.type()!=cur.type() ||
         (ref.type()!=CV_8UC1 && ref.type()!=CV_32FC1) ||
         ref.cols<14 || ref.rows<14 || ref.cols>512 || ref.rows>512 ||

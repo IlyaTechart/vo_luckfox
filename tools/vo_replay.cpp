@@ -255,7 +255,6 @@ int main(int argc, char **argv)
     }
 #endif
 #ifdef VO_MULTI_REPLAY
-    ortho_stats().spatial_only=spatial_only;
     ortho_method()=!strcmp(mode,"klt") ? VO_KLT : !strcmp(mode,"ccorr") ? VO_CCORR : VO_PHASE;
 #ifdef VO_REPLAY_DMA
     csv=fdopen(dup(STDOUT_FILENO),"w");
@@ -342,7 +341,9 @@ int main(int argc, char **argv)
     tracker_set_focal(focal);
 
     // Резервная высота и прогноз пауз одинаковы для трёх современных режимов.
-    MetricTrack metric(focal,legacy && !strcmp(mode,"ccorr"),!legacy);
+    MetricTrack metric(focal,legacy && !strcmp(mode,"ccorr"),!legacy,
+                       !strcmp(mode,"klt") ? MetricTrack::KLT :
+                       !strcmp(mode,"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE);
     M01Reading reading{};
     M01History history{};
     auto read_laser = [&]() {
@@ -508,7 +509,7 @@ int main(int argc, char **argv)
     fclose(meta);
 #ifdef VO_MULTI_REPLAY
     const OrthoStats &stats=ortho_stats();
-    fprintf(stderr,"SPATIAL pairs=%u valid=%u applied=%u\n",stats.pairs,stats.valid,stats.applied);
+    fprintf(stderr,"MEASURE pairs=%u valid=%u phase_pairs=%u\n",stats.pairs,stats.valid,stats.phase_pairs);
 #ifdef VO_REPLAY_DMA
     if (fclose(csv)) return 7;
 #endif

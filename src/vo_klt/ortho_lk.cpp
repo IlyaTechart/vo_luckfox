@@ -16,7 +16,7 @@
 namespace {
 constexpr int side = 128; ///< Сторона дополненного поля, кратная 64 для пирамид RVE.
 constexpr int count = 24; ///< По шесть пробных точек в каждом из четырёх окон.
-constexpr double min_corr = 0.55; ///< Минимальное сходство яркости в окне после совмещения.
+constexpr double min_corr = 0.45; ///< Минимальное сходство яркости в окне после совмещения.
 #ifdef VO_RVE_ORTHO
 RveLk *device; ///< Пара рабочих ячеек RVE. Используется только потоком трекера.
 #endif
@@ -223,6 +223,8 @@ bool ortho_lk(const cv::Mat &ref, const cv::Mat &cur, double sx, double sy,
     Patch patches[4];
     for (int j=0; j<4; ++j) patches[j]=refine(a,b,j,seeds[j]);
     // Для чистого переноса достаточно одного образца. Перебираем все четыре гипотезы.
+    // При наборе высоты левая и правая стороны расходятся из-за изменения масштаба.
+    constexpr double radius=1.3; ///< Допуск в ячейках между оценками четвертей.
     double best=0;
     for (const auto &candidate : patches) {
         if (candidate.corr<min_corr) continue;
@@ -231,7 +233,7 @@ bool ortho_lk(const cv::Mat &ref, const cv::Mat &cur, double sx, double sy,
         cv::Point2d mean;
         for (const auto &p : patches) {
             const cv::Point2d d=p.shift-candidate.shift;
-            if (p.corr<min_corr || d.dot(d)>.35*.35) continue;
+            if (p.corr<min_corr || d.dot(d)>radius*radius) continue;
             ++agree;
             sum+=p.corr;
             mean+=p.shift*p.corr;

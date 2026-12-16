@@ -256,6 +256,7 @@ void MetricTrack::update_prediction(const Step &step)
  * @param step Завершённый шаг. При разрыве истории начинаем заполнение заново. */
 void MetricTrack::stabilize(const Step &step)
 {
+    const int window=fit==KLT ? 60 : fit==ZNCC ? 64 : capacity;
     if (!step.same_epoch || step.frame.t-step.begin > 1.) filled = 0;
     if (!std::isfinite(step.frame.roll)) {
         filled = 0;
@@ -274,7 +275,8 @@ void MetricTrack::stabilize(const Step &step)
     if (ratio <= 0.95) return;
     // Аппроксимируем x(t) и y(t) прямыми. Относительное время учитывает пропуски кадров.
     double st=0, stt=0, sx=0, sy=0, stx=0, sty=0;
-    for (const Fix &p : fixes) {
+    for (int i=0;i<window;++i) {
+        const Fix &p=fixes[i];
         const double dt = p.t-total.t;
         st += dt;
         stt += dt*dt;
@@ -286,6 +288,14 @@ void MetricTrack::stabilize(const Step &step)
     const double denom = window*stt-st*st;
     if (denom <= 1e-6) return;
     const double weight = std::min(1.,(ratio-0.95)/0.02);
-    total.x += weight*((sx*stt-st*stx)/denom-raw_x);
-    total.y += weight*((sy*stt-st*sty)/denom-raw_y);
+    double dx=(sx*stt-st*stx)/denom-raw_x,dy=(sy*stt-st*sty)/denom-raw_y;
+    if (fit==KLT) {
+        // Длинная база LK уже усреднила скорость. Подавляем только боковой шум.
+        const double x=raw_x-old.x, y=raw_y-old.y;
+        const double along=(x*dx+y*dy)/(x*x+y*y);
+        dx-=x*along;
+        dy-=y*along;
+    }
+    total.x+=weight*dx;
+    total.y+=weight*dy;
 }

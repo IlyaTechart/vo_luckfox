@@ -653,7 +653,7 @@ def main():
     """@brief Точка входа CLI эталонного бенчмарка."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--flight', type=Path, default=DEFAULT_FLIGHT, help='Путь к эталонному полёту (только чтение)')
-    ap.add_argument('--spatial-only',action='store_true',help='Проверить KLT или ZNCC без опорной оценки ФК')
+    ap.add_argument('--spatial-only',action='store_true',help='Совместимость со старыми командами. KLT и CCORR всегда самостоятельны')
     ap.add_argument('--legacy',action='store_true',help='На ПК сравнить с исходным KLT или CCORR')
     ap.add_argument('--mode', choices=('phase','klt','ccorr'), default=None, help='Движок повтора, по умолчанию phase')
     ap.add_argument('--where', choices=('pc', 'board'), default='pc', help='Где исполнять трекер: pc или board (RV1106)')
@@ -777,7 +777,7 @@ def main():
     only_segs = [evaluated[k] for k in seg_keys]
     summary = {
         'tag': tag,
-        'mode': args.mode, 'legacy': args.legacy, 'spatial_only': args.spatial_only,
+        'mode': args.mode, 'legacy': args.legacy, 'spatial_only': not args.legacy and args.mode != 'phase',
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
         'frame_ack': bool(board_host and args.frame_ack),
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
@@ -800,12 +800,19 @@ def main():
         },
     }
 
-    if args.mode != 'phase' and not args.legacy:
-        match = re.search(r'SPATIAL pairs=(\d+) valid=(\d+) applied=(\d+)',
+    if not args.legacy:
+        match = re.search(r'MEASURE pairs=(\d+) valid=(\d+) phase_pairs=(\d+)',
                           (out_dir / 'replay.err').read_text(errors='replace'))
         if not match:
             raise RuntimeError('Стенд не подтвердил запуск измерителя сдвига')
-        summary['spatial'] = dict(zip(('pairs', 'valid', 'applied'), map(int, match.groups())))
+        pairs, valid, phase_pairs = map(int, match.groups())
+        if args.mode != 'phase':
+            if phase_pairs or not pairs or not valid:
+                raise RuntimeError('Пространственный метод не подтвердил самостоятельное измерение')
+            summary['spatial'] = dict(pairs=pairs, valid=valid, phase_pairs=phase_pairs)
+        elif pairs or not phase_pairs:
+            raise RuntimeError('Нарушено разделение измерителей ФК и пространственных методов')
+        summary['phase_pairs'] = phase_pairs
     if args.pc_25fps:
         # Отделяем время подачи от запуска ffmpeg и закрытия файлов.
         with (out_dir / 'replay.err').open() as stream:

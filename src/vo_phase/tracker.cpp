@@ -141,15 +141,41 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
     // При прогнозе за пределами заметного перекрытия используем обычную пару.
     if (fabs(hint.x)>.4*full.width || fabs(hint.y)>.4*full.height) hint=cv::Point2d();
     bool had_gap=phase_rate_time>=0 && t-phase_rate_time>dt+1e-6;
+    // На соседних кадрах перенос часто меньше одной ячейки. Берём более
+    // длинную базу только в непрерывной серии, с достаточным перекрытием.
+    double fraction=1;
+    int age=1;
+#ifndef VO_USE_CCORR
+    if (ortho_method()!=VO_PHASE && hint_valid && !had_gap && !imu_changed && phase_state.ready) {
+        const int limit=ortho_method()==VO_KLT ? 6 : 4;
+        const PhaseAnchor *selected=nullptr;
+        for (const auto &a : phase_anchors) {
+            const int n=phase_frame-a.frame;
+            if (a.time<0 || n<=age || n>limit || t-a.time>.42) continue;
+            if (cv::norm(phase_rate)*(t-a.time)>full.width/8.) continue;
+            selected=&a;
+            age=n;
+        }
+        if (selected) {
+            phase_state=selected->state;
+            phase_state.previous=selected->state.previous.clone();
+            hint=phase_texture_hint(phase_rate*(t-selected->time),phase_state.yaw);
+            fraction=dt/(t-selected->time);
+        }
+    }
+#endif
     MaskedPhaseResult result;
     double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
                                   valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled,full);
+    // Окна перекрываются. Интегрируем среднюю скорость только за последний шаг.
+    result.delta*=fraction;
+    hint*=fraction;
 #ifdef VO_USE_CCORR
     ccorr_trace_attempt(result, trace_previous_id, dt, false, tp_.phase_overlap, tp_.phase_crop);
 #elif defined(VO_PHASE_TRACE)
     phase_trace_attempt("pair",trace_previous_id,dt,hint,result,phase_state);
 #endif
-    int recovered=0, span=1;
+    int recovered=0, span=age;
     double measured_dt=dt, origin_x=st.X, origin_y=st.Y;
     if (result.ready && (!result.accepted || had_gap)) {
         int best=-1;
@@ -163,7 +189,7 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
                 a.state.previous_imu!=(int)valid_imu) continue;
             bool same_pair=phase_frame-a.frame==1;
             // Можно повторить соседнюю пару без неудачной подсказки, но не дважды одинаковую.
-            if (same_pair && (result.accepted || (hint.x==0 && hint.y==0))) continue;
+            if (age==1 && same_pair && (result.accepted || (hint.x==0 && hint.y==0))) continue;
             cv::Point2d guess;
             if (hint_valid && !same_pair) {
                 cv::Point2d target(st.X,st.Y);

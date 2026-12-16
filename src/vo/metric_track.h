@@ -44,11 +44,13 @@ struct MetricResult {
 /** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */
 class MetricTrack {
 public:
+    enum Fit { PHASE, KLT, ZNCC }; ///< Оценка положения на прямой по выбранному измерителю.
     /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера.
      * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения.
-     * @param[in] phase Продлевать путь ФК по скорости до короткого разрыва. */
-    MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false)
-        : focal(focal_px), predict_loss(predict_zncc), predict_phase(phase) {}
+     * @param[in] phase Продлевать путь ФК по скорости до короткого разрыва.
+     * @param[in] method Профиль сглаживания координат. */
+    MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false, Fit method = PHASE)
+        : focal(focal_px), predict_loss(predict_zncc), predict_phase(phase), fit(method) {}
     using Writer = void (*)(const MetricResult &);
     /** @brief Добавляет кадр, завершает готовые шаги в порядке экспозиции.
      * @param[in] frame Новый кадр. @param[in] laser История на момент экспозиции.
@@ -91,8 +93,9 @@ private:
     struct Fix {
         double t, x, y, dist; ///< Время, исходные координаты и путь, с и м.
     };
-    static constexpr int window = 72; ///< Число положений для оценки скорости на прямой.
-    Fix fixes[window]{}; ///< Кольцо исходных положений, до сглаживания.
+    const Fit fit; ///< Профиль единственного алгоритма текущей записи.
+    static constexpr int capacity = 72; ///< Число положений для оценки скорости на прямой.
+    Fix fixes[capacity]{}; ///< Кольцо исходных положений, до сглаживания.
     int next = 0, filled = 0; ///< Индекс записи и заполнение кольца.
     double raw_x = 0, raw_y = 0; ///< Интеграл шагов без обратной связи с оценкой положения.
     /** @brief Оценивает текущее положение по истории прямолинейного движения.

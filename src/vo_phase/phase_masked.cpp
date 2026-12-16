@@ -1,7 +1,7 @@
 /**
  * @file phase_masked.cpp
  * @brief Фазовая корреляция по общей настоящей области после относительного поворота.
- * Для ортопары возможна проверка пространственной ZNCC или четырьмя окнами LK.
+ * Каждый метод самостоятельно измеряет перенос на общей ортопаре.
  */
 #include <math.h>
 #ifdef __ARM_NEON
@@ -233,7 +233,7 @@ static cv::Rect phase_valid_rect(const cv::Mat &mask)
     return best;
 }
 
-#ifndef VO_USE_CCORR
+#if !defined(VO_USE_CCORR) && !defined(VO_ORTHO_KLT) && !defined(VO_ORTHO_ZNCC)
 /** @brief Найти сдвиг, отклик и PSR по уже вырезанной общей области.
  * @param previous предыдущий кадр CV_8U или CV_32F @param current выровненный кадр того же типа
  * @param scale_x масштаб по x @param scale_y масштаб по y @param[out] result результат
@@ -374,69 +374,44 @@ void masked_phase_init(MaskedPhaseState &state, int width, double response,
 }
 
 #if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT) || defined(VO_ORTHO_ZNCC)
-/** @brief Сопоставить независимые оценки остатка на общей видимой области.
- * @param a,b Пара после компенсации наклона, поворота и прогноза переноса.
- * @param sx,sy Шаг ортокарты в пикселях исходного кадра.
- * @param prediction Прогноз в осях опоры. @param gap Требуемый отрыв максимума ZNCC.
- * @param[in,out] result Оценка до прибавления прогноза.
+/** @brief Измерить обе координаты сдвига одним пространственным методом.
+ * @param a,b Общая область после компенсации наклона, поворота и прогноза.
+ * @param sx,sy Размер ячейки в пикселях исходного кадра.
+ * @param gap Минимальный отрыв максимума ZNCC.
+ * @param[out] result Остаточный перенос и оценка надёжности.
  */
-static void spatial_refine(const cv::Mat &a, const cv::Mat &b, double sx, double sy,
-                           cv::Point2d prediction, double gap, MaskedPhaseResult &result)
+static void spatial_measure(const cv::Mat &a, const cv::Mat &b, double sx, double sy,
+                            double gap, MaskedPhaseResult &result)
 {
     const bool lk=ortho_method()==VO_KLT;
-#ifdef VO_MULTI_REPLAY
-    OrthoStats &stats=ortho_stats();
-    const bool standalone=stats.spatial_only;
-#else
-    const bool standalone=false;
-#endif
-    if (ortho_method()==VO_PHASE || (!standalone && !result.accepted)) return;
-    // Убираем медленный фон. Изолированные границы исключают тёмные поля вне маски.
+    // Оба измерителя работают по деталям, границу берём только из видимой области.
     static cv::Mat pair[2], tmp;
     int j=0;
     for (const cv::Mat &src : {a,b}) {
         cv::GaussianBlur(src,tmp,{5,5},0,0,cv::BORDER_REFLECT_101|cv::BORDER_ISOLATED);
-        cv::addWeighted(src,4,tmp,-4,128,pair[j++],CV_32F);
+        cv::addWeighted(src,4,tmp,-4,128,pair[j],CV_32F);
+        if (!lk) {
+            // Ограничиваем вклад самых контрастных полос в единый шаблон ZNCC.
+            // Добавка к дисперсии не даёт усиливать шум на однотонной земле.
+            cv::Mat v=pair[j]-128, sd;
+            cv::blur(v.mul(v),sd,{7,7});
+            cv::sqrt(sd+12,sd);
+            cv::divide(v,sd,v,20);
+            pair[j]=v+128;
+        }
+        ++j;
     }
-    MaskedPhaseResult other;
-    bool valid=false;
 #if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT)
-    if (lk) valid=ortho_lk(pair[0],pair[1],sx,sy,other);
+    if (lk) result.accepted=ortho_lk(pair[0],pair[1],sx,sy,result);
 #endif
 #if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_ZNCC)
-    if (!lk) valid=ortho_zncc(pair[0],pair[1],sx,sy,other,gap);
+    if (!lk) result.accepted=ortho_zncc(pair[0],pair[1],sx,sy,result,gap);
+#else
+    (void)gap;
 #endif
 #ifdef VO_MULTI_REPLAY
-    ++stats.pairs;
-    stats.valid+=valid;
-    if (standalone) {
-        result.delta=other.delta;
-        result.response=other.response;
-        result.min_response=other.min_response;
-        result.psr=other.psr;
-        result.accepted=valid;
-        stats.applied+=valid;
-        return;
-    }
-#endif
-    if (!valid) return;
-    cv::Point2d diff=other.delta-result.delta;
-    const double limit=lk ? .13 : .12; // При расхождении более доли ячейки сохраняем ФК.
-    const double residual=cv::norm(diff)/sx;
-    if (residual>=limit) return;
-    const cv::Point2d step=result.delta+prediction;
-    const double motion=cv::norm(step)/sx;
-    double gain=1-(residual/limit)*(residual/limit);
-    if (motion>.001) {
-        const cv::Point2d along=step*(step.dot(diff)/step.dot(step));
-        // Четыре локальных окна уточняют направление, единый шаблон уточняет масштаб.
-        diff=lk ? diff-along : along;
-    }
-    // Окна LK теряют устойчивость на быстрых шагах, ZNCC — на почти неподвижном кадре.
-    gain*=lk ? .6*std::min(1.,.33/(motion+.01)) : std::min(1.,motion);
-    result.delta+=diff*gain;
-#ifdef VO_MULTI_REPLAY
-    if (gain>0 && diff.dot(diff)>0) ++stats.applied;
+    ++ortho_stats().pairs;
+    ortho_stats().valid+=result.accepted;
 #endif
 }
 #endif
@@ -537,8 +512,13 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                 // При сдвиге меньше пикселя входной копии мелкие полосы после
                 // прореживания могут дать ложный пик около нуля. Вдоль оси
                 // с большим сдвигом оставляем детали для поиска совпадения.
-                const int kx=fabs(prediction.x)*small.cols<full.width ? 7 : 1;
-                const int ky=fabs(prediction.y)*small.rows<full.height ? 7 : 1;
+                // Пространственные методы на бороздах требуют сглаживания по обеим осям.
+                bool symmetric=false;
+#if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT) || defined(VO_ORTHO_ZNCC)
+                symmetric=ortho_method()!=VO_PHASE;
+#endif
+                const int kx=symmetric || fabs(prediction.x)*small.cols<full.width ? 7 : 1;
+                const int ky=symmetric || fabs(prediction.y)*small.rows<full.height ? 7 : 1;
                 // Один и тот же фильтр для пары. Храним исходную опору,
                 // поскольку для следующей пары прогноз может измениться.
                 phase_filter_small(state.previous,a,kx,ky);
@@ -599,15 +579,21 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 #else
             stamp=phase_clock();
             const double sx=full.width/(double)state.width, sy=full.height/(double)height;
+#if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT) || defined(VO_ORTHO_ZNCC)
+            if (ortho_method()!=VO_PHASE)
+                spatial_measure(reference(roi),aligned(roi),sx,sy,state.ccorr_min_peak_gap,result);
+#endif
+#if !defined(VO_ORTHO_KLT) && !defined(VO_ORTHO_ZNCC)
 #ifdef VO_MULTI_REPLAY
-            if (!ortho_stats().spatial_only)
+            else
 #endif
             {
+#ifdef VO_MULTI_REPLAY
+                ++ortho_stats().phase_pairs;
+#endif
                 phase_correlate(reference(roi),aligned(roi),sx,sy,state,result,debug);
                 result.accepted=result.response>0 && result.response>=state.min_response && result.psr>=state.min_psr;
             }
-#if defined(VO_MULTI_REPLAY) || defined(VO_ORTHO_KLT) || defined(VO_ORTHO_ZNCC)
-            spatial_refine(reference(roi),aligned(roi),sx,sy,prediction,state.ccorr_min_peak_gap,result);
 #endif
             prof.fft+=phase_clock()-stamp;
             result.delta+=prediction;
