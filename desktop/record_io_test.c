@@ -118,27 +118,42 @@ static int check_batches(void)
     struct stat st;
     CHECK(!stat("index", &st) && !st.st_size);
 
-    // Если писатель ждёт FIFO, производитель может заполнять вторую область.
+    return 0;
+}
+
+/** @brief При заторе проверить резерв журнала и целостность пары данных с индексом.
+ * @param batch Период порции или 0 для кольца. @return Код проверки. */
+static int check_video_backlog(unsigned batch)
+{
+    unsigned char data[65536] = {1}, readback[65536];
     CHECK(mkfifo("blocked", 0600) == 0);
     int reader = open("blocked", O_RDONLY | O_NONBLOCK);
-    CHECK(reader >= 0 && !record_start_mode(".", 60000, 60000));
-    video = record_open("blocked", "wb");
-    index = record_open("index", "w");
+    CHECK(reader >= 0 && !record_start_mode(".", batch, 60000));
+    FILE *video = record_open("blocked", "wb");
+    FILE *index = record_open("index", "w");
     CHECK(video && index && !record_bind_video(video, index));
     int total = 0;
     while (total < 160 && record_video(data, sizeof(data), "x", 1) == 1) ++total;
-    CHECK(total > 64 && total < 128 && record_error() == ENOBUFS);
+    CHECK(total > 64 && total < 128 && !record_error());
+    CHECK(record_video(data, sizeof(data), "!", 1) == RECORD_VIDEO_DROPPED);
+    CHECK(fputc('T', index) == 'T' && !fflush(index) && !record_error());
     CHECK(!fcntl(reader, F_SETFL, 0));
-    // На границе ошибки разрешаем принять только уже зарезервированные данные.
+    // Дочитываем очередь и проверяем, что новый пакет можно записать без перезапуска.
     size_t left = (size_t)total * sizeof(data);
     while (left) {
         ssize_t n = read(reader, readback, sizeof(readback));
         CHECK(n > 0 && (size_t)n <= left);
         left -= (size_t)n;
     }
-    CHECK(record_finish() < 0 && errno == ENOBUFS);
+    CHECK(record_video(data, 1, "y", 1) == 1);
+    CHECK(!record_finish());
+    CHECK(read(reader, readback, 1) == 1 && readback[0] == data[0]);
     close(reader);
-    CHECK(!unlink("blocked"));
+    index = fopen("index", "r");
+    CHECK(index);
+    for (int i = 0; i < total; ++i) CHECK(fgetc(index) == 'x');
+    CHECK(fgetc(index) == 'T' && fgetc(index) == 'y' && fgetc(index) == EOF);
+    CHECK(!fclose(index) && !unlink("blocked"));
     return 0;
 }
 
@@ -154,8 +169,11 @@ static int check_links(void)
         CHECK(fprintf(f, "msg\n%d,GPS\n", i) > 0 && !fclose(f));
         CHECK(!record_client_end(0));
     }
+    // Копия fd у зависшей службы не должна мешать дочитать уже принятый журнал.
+    int held = dup(record_sender(REC_FC));
+    CHECK(held >= 0);
     record_links_stop();
-    CHECK(!record_finish());
+    CHECK(!close(held) && !record_finish());
     FILE *f = fopen("mav.csv", "r");
     char data[64] = {0};
     const char expected[] = "t,msg\n1,GPS\n2,GPS\n";
@@ -224,6 +242,7 @@ int main(void)
     char dir[] = "/tmp/vo-record-test.XXXXXX";
     CHECK(mkdtemp(dir) && chdir(dir) == 0);
     CHECK(!check_batches());
+    CHECK(!check_video_backlog(100) && !check_video_backlog(0));
     CHECK(!check_links());
     CHECK(record_start(".") == 0);
     FILE *video = record_open("video", "wb");

@@ -155,6 +155,7 @@ foreach(service flight_controller rangefinder)
 endforeach()
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME gyro_zero COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gyro_zero_test.py)
     add_executable(flight_bin_test flight_bin_test.c ${SRC}/record/record_io.c ${SRC}/record/flight_codec.c
         ${SRC}/record/record_writer.c ${SRC}/record/record_buffer.c)
     target_compile_definitions(flight_bin_test PRIVATE VO_RECORD_IO)
@@ -162,3 +163,14 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME flight_binary COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/flight_bin_test.py
         $<TARGET_FILE:flight_bin_test>)
 endif()
+
+add_executable(phase_exact_test ../tools/phase_exact_test.cpp ${SRC}/vo_phase/phase_masked.cpp)
+target_include_directories(phase_exact_test PRIVATE ${SRC}/vo ${SRC}/vo_phase ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(phase_exact_test PRIVATE ${OpenCV_LIBS})
+add_test(NAME phase_exact COMMAND phase_exact_test)
+
+add_executable(runtime_guard_test runtime_guard_test.cpp)
+target_include_directories(runtime_guard_test PRIVATE ${SRC}/vo ${SRC}/debug ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(runtime_guard_test ${OpenCV_LIBS})
+add_test(NAME runtime_guards COMMAND runtime_guard_test)
+set_tests_properties(runtime_guards PROPERTIES TIMEOUT 5)

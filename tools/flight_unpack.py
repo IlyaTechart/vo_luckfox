@@ -16,7 +16,7 @@ import zlib
 CHANNELS = ('', 'frames.csv', 'track.csv', 'phase_attempts.csv', 'ccorr.csv',
             'video_index.csv', 'mav.csv', 'gps_track.csv', 'imu.csv', 'range.csv',
             'range_uart.log', 'points.bin', 'status.log')
-FIELD = re.compile(rb'%(?:ll[du]|zu|[dus]|\+?(?:\.\d{1,2})?[fg])')
+FIELD = re.compile(rb'%(?:%|ll[du]|zu|[dus]|\+?(?:\.\d{1,2})?[fg])')
 
 
 def schema(payload):
@@ -25,11 +25,12 @@ def schema(payload):
         raise ValueError('Нет таблицы форматов')
     result = []
     for fmt in payload[:-1].split(b'\0'):
-        fields = FIELD.findall(fmt)
+        fields = [token for token in FIELD.findall(fmt) if token != b'%%']
         if not fields or len(fields) > 128 or b'%' in FIELD.sub(b'', fmt) or len(result) >= 254:
             raise ValueError('Неизвестный шаблон полей')
-        result.append((fmt.replace(b'%ll', b'%').replace(b'%zu', b'%u'),
-                       [f[-1:] for f in fields]))
+        # В %%llu буквы после экранированного процента остаются текстом.
+        template = FIELD.sub(lambda m: m[0].replace(b'%ll', b'%').replace(b'%zu', b'%u'), fmt)
+        result.append((template, [f[-1:] for f in fields]))
     return result
 
 

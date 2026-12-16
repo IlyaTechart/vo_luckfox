@@ -16,13 +16,18 @@ int tracker_option(const char *key, const char *value)
         return 1;
 #endif
     }
-    if (strcmp(key,"vo-height") && strcmp(key,"phase-width") && strcmp(key,"phase-response") &&
+    if (strcmp(key,"gyro-bias-y") && strcmp(key,"gyro-bias-z") &&
+        strcmp(key,"vo-height") && strcmp(key,"phase-width") && strcmp(key,"phase-response") &&
         strcmp(key,"phase-overlap") && strcmp(key,"phase-crop") && strcmp(key,"phase-psr") &&
         strcmp(key,"tilt-filter-ms") && strcmp(key,"phase-response-auto") && strcmp(key,"ccorr-min-peak-gap")) return 0;
     char *end = NULL;
     double v = strtod(value,&end);
     if (!*value || *end || !std::isfinite(v)) return -1;
-    if (!strcmp(key,"vo-height")) { if (v<=0) return -1; /* Старый конфиг: высота больше не выбирает метод. */ }
+    if (!strcmp(key,"gyro-bias-y") || !strcmp(key,"gyro-bias-z")) {
+        if (std::fabs(v) > .1) return -1; // Защита от ввода градусов вместо рад/с.
+        (!strcmp(key,"gyro-bias-y") ? tracker_params()->gyro_bias_y : tracker_params()->gyro_bias_z) = v;
+    }
+    else if (!strcmp(key,"vo-height")) { if (v<=0) return -1; /* Старый конфиг: высота больше не выбирает метод. */ }
     else if (!strcmp(key,"phase-width")) { if (v<32 || v>512 || v!=floor(v)) return -1; tracker_params()->phase_width=v; }
     else if (!strcmp(key,"tilt-filter-ms")) {
         if (v<0 || v>std::numeric_limits<float>::max()) return -1;

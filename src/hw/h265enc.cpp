@@ -23,6 +23,9 @@
 #include "h265enc.h"
 #ifdef VO_RECORD_IO
 #include "../record/record_io.h"
+#include "h265_packet.h"
+static bool waiting_idr; ///< После разрыва не записываем зависимые кадры.
+static unsigned skipped; ///< Пропуски при перегрузке и ожидании IDR.
 #endif
 #include "rga/im2d.h"
 
@@ -58,9 +61,16 @@ void h265enc_set_index(FILE *f)
     if (f) fprintf(f,"video_index,frame,capture_ns,encoder_pts_us,byte_offset,byte_length,camera_sequence\n");
 }
 
-int h265enc_open(int w, int h, int kbps, bool buffered)
+/** @brief Создать пул и канал кодера. При ошибке вызывающая функция освободит ресурсы.
+ * @param w Ширина. @param h Высота. @param kbps Битрейт. @param buffered Расширенная очередь.
+ * @return 0 при успехе, -1 при ошибке. */
+static int open_encoder(int w, int h, int kbps, bool buffered)
 {
     ready_buf=-1; stopping=0;
+#ifdef VO_RECORD_IO
+    waiting_idr = false;
+    skipped = 0;
+#endif
     active_buffers = 0;
     const int minimum = index_file ? 4 : 2;
     const int wanted = buffered ? NUM_BUFS : minimum;
@@ -87,8 +97,9 @@ int h265enc_open(int w, int h, int kbps, bool buffered)
         ++active_buffers;
         if (index_file) {
             auto *base = static_cast<unsigned char *>(RK_MPI_MB_Handle2VirAddr(blks[i]));
+            if (!base) { errno = ENOMEM; return -1; }
             memset(base + w*vir_h, 128, w*vir_h/2);
-            RK_MPI_SYS_MmzFlushCache(blks[i], RK_FALSE);
+            if (RK_MPI_SYS_MmzFlushCache(blks[i], RK_FALSE) != RK_SUCCESS) { errno = EIO; return -1; }
         }
         state[i] = FREE;
     }
@@ -274,6 +285,11 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
     // прибавление u32Offset повторно повреждает H.265 — проверено полным декодированием.
     size_t len = pack.u32Len;
     auto *data = static_cast<const uint8_t *>(RK_MPI_MB_Handle2VirAddr(pack.pMbBlk));
+    if (!data || !len) {
+        RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
+        errno = EIO;
+        return -1;
+    }
     if (live) {
         int result = write_preview(fileno(out), data, len, *live);
         RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
@@ -288,11 +304,30 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
             (unsigned long long)pack.u64PTS,(unsigned long long)video_bytes,len,sequence);
         if (chars <= 0 || (size_t)chars >= sizeof(row)) accepted = -1;
 #ifdef VO_RECORD_IO
-        else accepted = record_video(data, len, row, (size_t)chars);
+        else if (waiting_idr && !h265_is_idr(data, len)) {
+            ++skipped;
+            RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
+            return 0;
+        } else {
+            accepted = record_video(data, len, row, (size_t)chars);
+            if (accepted == RECORD_VIDEO_DROPPED) {
+                ++skipped;
+                RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
+                // Один запрос на разрыв. При длительном заторе не требуем тяжёлый IDR на каждом кадре.
+                if (!waiting_idr) {
+                    waiting_idr = true;
+                    fprintf(stderr, "video: recorder busy, waiting for IDR\n");
+                    if (RK_MPI_VENC_RequestIDR(VENC_CH, RK_TRUE) != RK_SUCCESS)
+                        fprintf(stderr, "video: IDR request failed\n");
+                }
+                return 0;
+            }
+            waiting_idr = false;
+        }
 #endif
     }
     if (!accepted) {
-        // В режиме кольца сохраняем прежний порядок выдачи в stdio.
+        // Вне сеанса регистратора остаётся обычный вывод stdio.
         accepted = fwrite(data, 1, len, out) == len && !fflush(out) ? 1 : -1;
         if (accepted > 0 && index_file &&
             (fwrite(row, 1, chars, index_file) != (size_t)chars || fflush(index_file)))
@@ -301,6 +336,18 @@ int h265enc_run_once(FILE *out, const std::atomic<bool> *live)
     if (accepted > 0) { ++video_number; video_bytes += len; }
     RK_MPI_VENC_ReleaseStream(VENC_CH, &stream);
     return accepted > 0 ? 0 : -1;
+}
+
+int h265enc_open(int w, int h, int kbps, bool buffered)
+{
+    if (opened || pool != MB_INVALID_POOLID) { errno = EBUSY; return -1; }
+    int rc = open_encoder(w, h, kbps, buffered);
+    if (rc < 0) {
+        int err = errno;
+        h265enc_close();
+        errno = err;
+    }
+    return rc;
 }
 
 void h265enc_stop(void)
@@ -313,6 +360,10 @@ void h265enc_stop(void)
 
 void h265enc_close(void)
 {
+#ifdef VO_RECORD_IO
+    if (skipped) fprintf(stderr, "video: skipped %u frames due to recorder backlog\n", skipped);
+    skipped = 0;
+#endif
     if (opened) {
         RK_MPI_VENC_StopRecvFrame(VENC_CH);
         RK_MPI_VENC_DestroyChn(VENC_CH);
@@ -320,5 +371,6 @@ void h265enc_close(void)
     }
     for (int i = 0; i < active_buffers; i++)
         if (blks[i]) { RK_MPI_MB_ReleaseMB(blks[i]); blks[i] = NULL; }
+    active_buffers = 0;
     if (pool != MB_INVALID_POOLID) { RK_MPI_MB_DestroyPool(pool); pool = MB_INVALID_POOLID; }
 }

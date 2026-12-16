@@ -24,6 +24,7 @@ struct MetricFrame {
     double tilt_t = NAN, down = NAN; ///< Время углов ФК на плате, с, и вертикальная компонента единичного луча.
     MetricPose pose{}; ///< Поза на момент экспозиции.
     double rotation = 0; ///< Поправка направления шага ФК в осях трека, рад.
+    double roll = NAN, pitch = NAN, psi = NAN; ///< Крен, тангаж и курс орто-ФК, рад.
 };
 
 /** @brief Итог решения для одного кадра и накопленный путь после этого решения. */
@@ -65,6 +66,7 @@ private:
         MetricFrame frame;
         double begin, dx, dy, fc_m, recent_laser_m;
         const char *skip;
+        double offset_x, offset_y; ///< Смещение проекции при изменении высоты, м.
         bool same_epoch; ///< Обе экспозиции относятся к одной эпохе синхронизации.
     };
     struct Tilt { double t, down; };
@@ -86,6 +88,16 @@ private:
     bool have_previous = false;
     std::deque<Step> pending;
     double height_bias = NAN; ///< Последняя подтверждённая разность высот JC02 и ФК, м.
+    struct Fix {
+        double t, x, y, dist; ///< Время, исходные координаты и путь, с и м.
+    };
+    static constexpr int window = 72; ///< Число положений для оценки скорости на прямой.
+    Fix fixes[window]{}; ///< Кольцо исходных положений, до сглаживания.
+    int next = 0, filled = 0; ///< Индекс записи и заполнение кольца.
+    double raw_x = 0, raw_y = 0; ///< Интеграл шагов без обратной связи с оценкой положения.
+    /** @brief Оценивает текущее положение по истории прямолинейного движения.
+     * @param step Завершённый шаг орто-ФК. */
+    void stabilize(const Step &step);
     MetricResult total;
 };
 

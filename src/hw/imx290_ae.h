@@ -12,8 +12,16 @@ extern "C" {
  * @param stride Шаг строки в байтах. @param t Монотонное время экспозиции, с.
  */
 void imx290_ae_update(const unsigned char *y, int width, int height, size_t stride, double t);
-/** @brief Вывести последнюю прочитанную выдержку и измеренную яркость в журнал vo. @param out Поток статистики. */
-void imx290_ae_report(FILE *out);
+/** @brief Копия показаний для передачи с кадром в поток статистики. */
+typedef struct {
+    double ms; ///< Длительность экспозиции, мс.
+    int lines; ///< Строки экспозиции или 0 при ошибке.
+    int brightness; ///< Средняя яркость.
+} ExposureStatus;
+/** @brief Вызывать в потоке регулировки. @return Согласованные данные последнего измерения. */
+ExposureStatus imx290_ae_snapshot(void);
+/** @brief Вывести показания. @param out Поток статистики. @param sample Копия измерения. */
+void imx290_ae_report(FILE *out, ExposureStatus sample);
 /** @brief Закрыть шину и сбросить состояние после сеанса камеры. */
 void imx290_ae_close(void);
 #ifdef __cplusplus

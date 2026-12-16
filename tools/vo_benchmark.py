@@ -11,11 +11,14 @@ VO и GPS только в начальной точке и по начально
   tools/webui/.venv/bin/python tools/vo_benchmark.py --where board --segment S5 --tag board_check_s5
   tools/webui/.venv/bin/python tools/vo_benchmark.py --where pc --segment S2 --set -phase-width 128
 """
+import os
 import argparse
+from bisect import bisect_left
 import csv
 import json
 import math
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -29,6 +32,7 @@ from track_compare import read_flight  # noqa: E402
 from webui.flight_timing import interpolate, log_rows, measurement_time, recorded_frames  # noqa: E402
 
 DEFAULT_FLIGHT = ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200'  ##< Эталонный полный полёт.
+DECEMBER16_FLIGHT = ROOT / 'video/flights/2026-12-16_16-37-45__023_0101_1200'  ##< Запись с бортовым SCALED_IMU.
 DECEMBER4_FLIGHT = ROOT / 'video/flights/2026-12-04_15-59-01__003_0101_1201'  ##< Запись со шкалой времени от первой экспозиции.
 WORK_ROOT = ROOT / 'desktop/logs/goal_3pct'  ##< Папка кэша и результатов экспериментов (вне папки полёта).
 TARGET_PCT = 3.0  ##< Целевой порог ошибки положения (% от пути GPS).
@@ -214,6 +218,73 @@ def ordinal_range_for_segments(info, segment_keys, warmup_s=3.0, pad_end_s=0.5, 
     return start_ord, end_ord
 
 
+def december16_schedule():
+    """@brief Разделить интервал 023 с 3:00 до последней общей точки.
+    @return Шесть зафиксированных до испытания интервалов в секундах видео.
+    """
+    cuts = np.linspace(180., 754.288, 7)
+    return {f'S{i+1}': (a, b, 'Равные интервалы записи 023 с 3:00')
+            for i, (a, b) in enumerate(zip(cuts, cuts[1:]))}
+
+
+def prepare_scaled_gyro(flight, out_dir, times):
+    """@brief Восстановить окно SCALED_IMU по времени контроллера для каждой экспозиции.
+    @param flight Каталог с бортовым imu.csv и привязками TIMESYNC в frames.csv.
+    @param out_dir Каталог прогона.
+    @param times Шкала видео для проверки числа кадров.
+    @return Файл с угловыми скоростями Y и Z либо None при пустом журнале.
+    """
+    frames = {r['frame']: r for r in log_rows(flight / 'frames.csv')}
+    samples = {}
+    for r in log_rows(flight / 'imu.csv'):
+        epoch = int(r['epoch'])
+        sample = (int(r['boot_ms']), float(r['receive_s']), float(r['gy_rad_s']), float(r['gz_rad_s']))
+        if not all(map(math.isfinite, sample)):
+            raise ValueError('Некорректное измерение SCALED_IMU')
+        samples.setdefault(epoch, []).append(sample)
+    if not samples:
+        return None
+    for values in samples.values():
+        values.sort()
+    path = out_dir / 'gyro.txt'
+    previous = None
+    with path.open('w', encoding='ascii') as stream:
+        count = 0
+        for i, item in enumerate(log_rows(flight / 'video_index.csv')):
+            row = frames.get(item['frame'])
+            window = []
+            boot = float(row['fc_boot_s']) if row and row['sync_valid'] == '1' else 0.
+            if math.isfinite(boot) and boot > .1:
+                seq = samples.get(int(row['sync_epoch']), [])
+                # Доступность последнего пакета оцениваем по записанному возрасту результата.
+                limit = int(item['capture_ns'])*1e-9 + float(row['result_age_ms'])*.001
+                begin = int(1000*max(boot-.2, min(previous or boot, boot-.08)))
+                last = int(boot*1000)
+                # Как в fc_imu_window, идём до левой опоры и отбрасываем неполные окна.
+                for j in range(bisect_left(seq, (last+1,))-1, -1, -1):
+                    ms, receive, y, z = seq[j]
+                    if receive > limit:
+                        continue
+                    if len(window) == 32 or last-ms > 100:
+                        window.clear()
+                        break
+                    window.append((ms*.001, y, z))
+                    last = ms
+                    if ms <= begin:
+                        break
+                if last > begin:
+                    window.clear()
+                window.reverse()
+                previous = boot
+            else:
+                previous, boot = None, 0.
+            print(i, boot, len(window), *(v for sample in window for v in sample), file=stream)
+            count += 1
+    if count != len(times):
+        raise ValueError('Нарушена шкала экспозиций SCALED_IMU')
+    return path
+
+
 def prepare_gyro(flight, out_dir, times):
     """@brief Сохранить сырые отсчёты IMU0 до каждой экспозиции без расчёта курса.
     @param flight Каталог исходной записи.
@@ -223,6 +294,8 @@ def prepare_gyro(flight, out_dir, times):
     """
     source = flight / 'flight_controller/imu.csv'
     if not source.exists():
+        if (flight / 'imu.csv').is_file() and (flight / 'video_index.csv').is_file():
+            return prepare_scaled_gyro(flight, out_dir, times)
         return None
     with source.open(encoding='utf-8-sig') as stream:
         fields = next(csv.reader(stream), [])
@@ -246,7 +319,7 @@ def prepare_gyro(flight, out_dir, times):
     return path
 
 
-def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=None):
+def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=None, pc_25fps=False):
     """@brief Выполнить повтор на ПК через ffmpeg -> desktop/build/vo_replay.
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -255,6 +328,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
     @param end_ord Последний индекс экспозиции (включительно).
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
+    @param pc_25fps Начинать обработку очередного изображения каждые 40 мс.
     @return Длительность прогона на стене, с.
     """
     binary = ROOT / 'desktop/build/vo_replay'
@@ -276,6 +350,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
         str(binary), str(flight / 'vo.cfg'),
         str(cache_dir / 'meta.txt'), str(cache_dir / 'laser.txt'),
         '--range', str(start_ord), str(end_ord),
+        *(['--pc-25fps'] if pc_25fps else []),
         *(['--gyro', str(gyro)] if gyro else []),
         *overrides,
     ]
@@ -293,7 +368,33 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
     return time.monotonic() - t0
 
 
-def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000, gyro=None):
+def send_frames_with_ack(ff_cmd, ip, port, count):
+    """@brief Отделяет приём USB от вычисления на одноядерной плате.
+    @param ff_cmd Команда декодера с TCP-адресом последним аргументом.
+    @param ip Адрес RV1106.
+    @param port Порт vo_replay.
+    @param count Ожидаемое число полных кадров Y.
+    """
+    size = 1920 * 1080
+    with socket.create_connection((ip, port), timeout=30) as conn, \
+            subprocess.Popen([*ff_cmd[:-1], 'pipe:1'], stdout=subprocess.PIPE) as dec:
+        try:
+            for i in range(count):
+                frame = dec.stdout.read(size)
+                if len(frame) != size:
+                    raise RuntimeError(f'Неполный кадр Y с номером {i}')
+                conn.sendall(frame)
+                if conn.recv(1) != b'+':
+                    raise RuntimeError(f'Нет подтверждения кадра {i}')
+            conn.shutdown(socket.SHUT_WR)
+            if dec.stdout.read(1) or dec.wait() != 0:
+                raise RuntimeError('Лишние кадры или ошибка декодера')
+        finally:
+            if dec.poll() is None:
+                dec.kill()
+
+
+def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000, gyro=None, frame_ack=False):
     """@brief Выполнить аппаратный повтор на подключённой плате RV1106 по USB (TCP 9000).
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -303,6 +404,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
     @param port TCP-порт передачи сырых кадров Y на плату.
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
+    @param frame_ack Дожидаться обработки перед отправкой каждой следующей экспозиции.
     @return Кортеж (длительность с, SSH-хост платы, IP платы).
     """
     ctl = ROOT / 'scripts/board_ctl.sh'
@@ -334,11 +436,13 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     # Бортовой VO захватывает эту же блокировку. Защищаем и промежуток
     # между проверкой свободной платы и фактическим стартом повтора.
     remote_args = ' '.join(shlex.quote(x) for x in [
+        *(['env', 'VO_PHASE_PROFILE=1'] if os.getenv('VO_PHASE_PROFILE') == '1' else []),
         'flock', '-n', '/run/vo-session.lock',
         '/userdata/bench/vo_replay',
         '/userdata/bench/vo.cfg', '/userdata/bench/meta.txt', '/userdata/bench/laser.txt',
         *(['--gyro', '/userdata/bench/gyro.txt'] if gyro else []),
         '--listen', str(port),
+        *(['--frame-ack'] if frame_ack else []),
         '--range', str(start_ord), str(end_ord),
         *overrides,
     ])
@@ -372,7 +476,10 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
                 time.sleep(0.1)
             if not ready:
                 time.sleep(0.5)
-            subprocess.run(ff_cmd, check=True)
+            if frame_ack:
+                send_frames_with_ack(ff_cmd, ip, port, end_ord - start_ord + 1)
+            else:
+                subprocess.run(ff_cmd, check=True)
             if board_proc.wait(timeout=120) != 0:
                 raise RuntimeError('vo_replay на плате вернул ненулевой код; см. replay.err')
         finally:
@@ -469,9 +576,37 @@ def evaluate_segment(board, vo_t, vo_xy, vo_dist, vo_modes, vo_ms, start_v, end_
         'end_err_pct': round(end_pct, 2),
         'ms_mean': round(float(np.mean(seg_ms)), 3) if len(seg_ms) else 0.0,
         'ms_p95': round(float(np.percentile(seg_ms, 95)), 3) if len(seg_ms) else 0.0,
+        'over_40ms': int(np.count_nonzero(seg_ms > 40.0)),
         'ms_max': round(float(np.max(seg_ms)), 3) if len(seg_ms) else 0.0,
         'pass_3pct': bool(rmse_pct <= TARGET_PCT and end_pct <= TARGET_PCT),
     }
+
+
+def stage_profile(path, ids):
+    """@brief Сводка покадровых замеров с теми же границами, что у судьи.
+    @param path Журнал stderr при VO_PHASE_PROFILE=1.
+    @param ids Номера экспозиций в зачётной части.
+    @return Сводка числа попыток и времени в мс либо пустой словарь.
+    """
+    fields = ('heading', 'spot', 'resize', 'blur', 'ortho', 'rect', 'fft', 'metric')
+    samples = {}
+    with path.open(encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            if not line.startswith('PROFILE,'):
+                continue
+            values = line.strip().split(',')
+            if len(values) != len(fields) + 3 or int(values[1]) in samples:
+                raise ValueError('Повреждённый или повторный замер PROFILE')
+            samples[int(values[1])] = [float(v) for v in values[2:]]
+    if not samples:
+        return {}
+    measurements = np.asarray([samples[i] for i in ids])
+    tries, counts = np.unique(measurements[:, 0], return_counts=True)
+    stages = {}
+    for name, ms in zip(fields, measurements[:, 1:].T):
+        stats = (np.mean(ms), *np.percentile(ms, [50, 95, 99, 100]))
+        stages[name] = dict(zip(('mean', 'p50', 'p95', 'p99', 'max'), np.round(stats, 6).tolist()))
+    return {'attempts': {int(k): int(v) for k, v in zip(tries, counts)}, 'ms': stages}
 
 
 def format_markdown_table(summary):
@@ -487,6 +622,13 @@ def format_markdown_table(summary):
         "| Участок | Интервал | GPS, м | VO, м | ΔДлина, % | Курс0, ° | OK, % | RMSE, м (%) | В конце, м (%) | мс (ср / p95) | <= 3% |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
+    if summary['where'].startswith('board'):
+        mode = 'с подтверждением каждого кадра' if summary.get('frame_ack') else 'непрерывно'
+        lines.insert(3, f'- Подача кадров по USB {mode}')
+    if 'pace' in summary:
+        pace = summary['pace']
+        lines.insert(3, f"- ПК · {pace['fps']:.3f} кадра/с · p95 опоздания {pace['late_p95_ms']:.3f} мс"
+                        f" · после срока следующего кадра завершено {pace['missed_deadlines']}")
     for key, m in summary['segments'].items():
         status = 'PASS' if m['pass_3pct'] else 'FAIL'
         lines.append(
@@ -513,11 +655,17 @@ def main():
     ap.add_argument('--segment', default='all',
                     help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
     ap.add_argument('--tag', default='', help='Короткое имя прогона для папки логов')
+    ap.add_argument('--frame-ack', action='store_true', help='Передавать следующий кадр по USB только после ответа платы')
+    ap.add_argument('--pc-25fps', action='store_true', help='ПК, подача в ФК каждые 40 мс с исходными метками экспозиций')
     ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
     ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
                     help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
     args = ap.parse_args()
 
+    if args.frame_ack and args.where != 'board':
+        ap.error('--frame-ack применяется только с --where board')
+    if args.pc_25fps and args.where != 'pc':
+        ap.error('--pc-25fps применяется только с --where pc')
     flight = args.flight.resolve()
     if not (flight / 'video.mp4').exists():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
@@ -527,6 +675,9 @@ def main():
     segments = SEGMENTS
     if dec4:
         info, segments = december4_schedule(flight, info)
+
+    if flight.name == DECEMBER16_FLIGHT.name:
+        segments = december16_schedule()
 
     if args.segment == 'all':
         seg_keys = list(segments.keys())
@@ -556,16 +707,17 @@ def main():
     gyro = prepare_gyro(flight, out_dir, info['capture_video_s'])
     board_host, board_ip = None, None
     if args.where == 'pc':
-        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=gyro)
+        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides,
+                                 gyro=gyro, pc_25fps=args.pc_25fps)
     else:
         wall_sec, board_host, board_ip = run_board_replay(
-            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port, gyro=gyro
+            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port, gyro=gyro, frame_ack=args.frame_ack
         )
 
     with (out_dir / 'metric.csv').open(encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
-    if not rows:
-        raise RuntimeError('metric.csv пуст')
+    if len(rows) != end_ord - start_ord + 1:
+        raise RuntimeError(f'Ожидалось {end_ord-start_ord+1} строк metric.csv, получено {len(rows)}')
 
     origin = info['origin_t']
     rot = complex(info['rot_real'], info['rot_imag'])
@@ -598,6 +750,7 @@ def main():
     summary = {
         'tag': tag,
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'frame_ack': bool(board_host and args.frame_ack),
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
         'flight': flight.name,
         'ordinal_range': [start_ord, end_ord],
@@ -618,6 +771,27 @@ def main():
         },
     }
 
+    if args.pc_25fps:
+        # Отделяем время подачи от запуска ffmpeg и закрытия файлов.
+        with (out_dir / 'replay.err').open() as stream:
+            stamps = np.array([line.split()[1:] for line in stream if line.startswith('PACE ')], dtype=float)
+        if (stamps.shape != (len(rows), 3) or len(rows) < 2 or
+                not np.array_equal(stamps[:, 0], [int(r['frame']) for r in rows])):
+            raise ValueError('Метки подачи не совпали с кадрами VO')
+        plan = 40.0 * np.arange(len(rows))
+        summary['pace'] = {
+            'fps': (len(rows)-1)*1000.0 / (stamps[-1, 1] - stamps[0, 1]),
+            'late_p95_ms': float(np.percentile(stamps[:, 1] - plan, 95)),
+            'late_max_ms': float(np.max(stamps[:, 1] - plan)),
+            'missed_deadlines': int(np.sum(stamps[:, 2] > plan + 40.0)),
+        }
+
+    if os.getenv('VO_PHASE_PROFILE') == '1':
+        bounds = (
+            min(segments[k][0] for k in seg_keys), max(segments[k][1] for k in seg_keys))
+        lower, upper = np.interp(bounds, board_data['video'], board_data['t'])
+        ids = [int(row['frame']) for row, t in zip(rows, vo_t) if lower <= t <= upper]
+        summary['profile'] = stage_profile(out_dir / 'replay.err', ids)
     (out_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     md = format_markdown_table(summary)
     (out_dir / 'report.md').write_text(md, encoding='utf-8')

@@ -46,7 +46,9 @@ int camera_profile_ready(const char *model)
     return 0;
 }
 
-int camera_open(bool buffered)
+/** @brief Подготовить очередь захвата. @param buffered Расширенная очередь.
+ * @return Шаг строки либо -1. Частичную инициализацию откатывает camera_open. */
+static int open_capture(bool buffered)
 {
     const bool raw = access("/sys/bus/i2c/drivers/imx290/4-001a", F_OK) == 0;
     const char *device = raw ? "/dev/v4l/by-path/platform-rkisp-vir0-video-index1" : DEV_NAME;
@@ -115,6 +117,18 @@ int camera_open(bool buffered)
     return stride;
 }
 
+int camera_open(bool buffered)
+{
+    if (fd >= 0 || pool != MB_INVALID_POOLID) { errno = EBUSY; return -1; }
+    int stride = open_capture(buffered);
+    if (stride < 0) {
+        int err = errno;
+        camera_close();
+        errno = err;
+    }
+    return stride;
+}
+
 int camera_wait(int timeout_ms)
 {
     pollfd camera = {fd, POLLIN, 0};
@@ -135,6 +149,7 @@ int camera_wait(int timeout_ms)
     if (ioctl(fd, VIDIOC_DQBUF, &buf) < 0) return -1;
     // Драйвер ставит каждому кадру метку времени (монотонные часы) — когда кадр был снят.
     // По ней считаем точное время между кадрами, даже если какой-то кадр пропал.
+    if (buf.index >= NUM_BUFS || !blks[buf.index]) { errno = EIO; return -1; }
     sequences[buf.index] = buf.sequence;
     stamps[buf.index] = buf.timestamp.tv_sec + buf.timestamp.tv_usec * 1e-6;
     return buf.index;
@@ -162,6 +177,7 @@ int camera_fd(int index)
 
 int camera_put(int index)
 {
+    if ((unsigned)index >= NUM_BUFS || !blks[index]) { errno = EINVAL; return -1; }
     // VIDIOC_QBUF: отдать буфер камере (её dma-buf дескриптор и размер).
     struct v4l2_buffer buf;
     struct v4l2_plane  planes[1];
@@ -187,7 +203,7 @@ int camera_set_mono(int mono)
     if (access("/sys/bus/i2c/drivers/imx290/4-001a", F_OK) == 0) { errno = ENOTSUP; return -1; }
     // /dev/i2c-4 — шина I2C как файл. Адрес 0x3b уже «занят» драйвером камеры, поэтому
     // I2C_SLAVE_FORCE: писать мимо драйвера (он сам этот регистр не трогает).
-    int f = open(I2C_DEV, O_RDWR);
+    int f = open(I2C_DEV, O_RDWR | O_CLOEXEC);
     if (f < 0) { perror(I2C_DEV); return -1; }
     unsigned char msg[3] = { REG_DAYNIGHT >> 8, REG_DAYNIGHT & 0xff, (unsigned char)(mono ? 0xFE : 0xFF) };
     int ok = ioctl(f, I2C_SLAVE_FORCE, I2C_ADDR) == 0 && write(f, msg, 3) == 3;

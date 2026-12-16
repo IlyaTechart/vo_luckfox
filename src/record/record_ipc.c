@@ -152,7 +152,11 @@ void record_links_stop(void)
 {
     if (!started) return;
     atomic_store(&closing, 1);
-    for (int i = 0; i < REC_SERVICES; ++i) close(sockets[i][1]);
+    for (int i = 0; i < REC_SERVICES; ++i) {
+        // После остановки поставщиков дочитать очередь до EOF даже при унаследованной копии fd.
+        shutdown(sockets[i][1], SHUT_WR);
+        close(sockets[i][1]);
+    }
     pthread_join(reader, NULL);
     for (int i = 0; i < REC_SERVICES; ++i) close(sockets[i][0]);
     started = 0;

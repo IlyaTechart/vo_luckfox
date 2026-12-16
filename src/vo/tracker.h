@@ -87,6 +87,7 @@ struct TrackerState {
  * @brief Настройки трекера (можно менять до первого кадра, например из ключей vo_desktop).
  */
 struct TrackerParams {
+    double gyro_bias_y = 0, gyro_bias_z = 0; ///< Измеренный ноль гироскопа FRD, рад/с.
     int phase_width = 64;    ///< Ширина малой копии для FFT.
     float phase_response = .2f; ///< Минимальный отклик.
     double ccorr_min_peak_gap = CCORR_DEFAULT_PEAK_GAP; ///< Требуемая разница между двумя пиками ZNCC.

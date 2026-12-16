@@ -3,6 +3,8 @@
  */
 #include "../record/record_ipc.h"
 #include "fc_history.h"
+#include "../ipc/child_stop.h"
+#include <sys/prctl.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -34,9 +36,12 @@ static pid_t launch(int channel,unsigned epoch)
     snprintf(number,sizeof(number),"%u",epoch);
     const char *args[]={executable.c_str(),uart.c_str(),speed.c_str(),roll.c_str(),
                         pitch.c_str(),directory.c_str(),number,lease_arg,logfd>=0 ? log_arg : nullptr,nullptr};
+    const pid_t owner=getpid();
     pid_t pid=fork();
     if (pid!=0) return pid;
     // В многопоточном родителе между fork и exec допустимы только async-signal-safe операции.
+    signal(SIGTERM,SIG_DFL);
+    if (prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()!=owner) _exit(126);
     if (channel==FC_CHANNEL) {
         if (fcntl(FC_CHANNEL,F_SETFD,0)<0) _exit(126);
     } else if (dup2(channel,FC_CHANNEL)<0) _exit(126);
@@ -83,7 +88,9 @@ static void *supervise(void *unused)
             fc_history_reset();
             close(pair[0]); // EOF позволяет поставщику закончить запись даже при гибели vo.
             if (child>0) {
-                while (waitpid(child,nullptr,0)<0 && errno==EINTR) {}
+                int rc = child_stop(child, 200);
+                if (rc) fprintf(stderr,"vo: flight_controller forced shutdown, result=%d\n",rc);
+                if (rc<0) break; // Не создавать второго владельца того же UART.
             }
         }
         ++epoch;

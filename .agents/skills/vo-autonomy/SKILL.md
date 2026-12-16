@@ -24,7 +24,7 @@ description: Регламент автономной исследователь�
 1. **Менеджер платы RV1106 (`./scripts/board_ctl.sh`):**
    - Автоматически находит подключённую плату (`luckfox-ultra-w`, `luckfox-usb`, `luckfox`).
    - `./scripts/board_ctl.sh status` — проверить связь, модель, свободную память, наличие `/dev/rga` и `/dev/rve`, отсутствие чужих процессов.
-   - `./scripts/board_ctl.sh ensure-idle` — безопасно остановить стендовые процессы (не прерывая штатную запись `vo -rec`).
+   - Если мешает запись `vo -rec`, без отдельного вопроса выполни на плате `/userdata/flight_control.sh stop`, затем `./scripts/board_ctl.sh ensure-idle` на ПК. После работы возобнови ранее активную запись через `/userdata/flight_control.sh start` и проверь новый сеанс по правилам AGENTS.md.
    - `./scripts/board_ctl.sh deploy-replay` — собрать `Release` для ARM и залить `build/vo_replay` в `/userdata/bench/vo_replay` со сверкой SHA-256.
 2. **Единый прогон и судья точности (`tools/vo_benchmark.py`):**
    - Быстрая проверка одного участка на ПК (~4–5 с):

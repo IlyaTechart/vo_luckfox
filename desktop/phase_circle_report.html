@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ru">
+<!-- @file phase_circle_report.html
+     @brief Автономный отчёт по тесту окружности. Сборка через phase_circle_report.py с ключом --html. -->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Орто-ФК · Радиус поворота</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f2f6f9;margin:0;color:#152e43;font:16px/1.45 "Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1420px,96%);margin:24px auto 42px}
+header,.row,nav,.key{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,.row{justify-content:space-between}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,3vw,34px);letter-spacing:-.03em}
+h2{font-size:19px}
+small,p,summary,label{font-size:14px;color:#4b657b}
+nav{margin:16px 0;gap:6px}
+button,select{background:white;color:#192f45;border:1px solid #c4d6e4;padding:7px 12px;cursor:pointer;border-radius:7px;font:inherit;font-size:15px}
+button[aria-pressed=true]{background:#0e5c8a;border-color:#0e5c8a;color:white}
+button:hover,select:hover{border-color:#0e5c8a}
+section{background:white;padding:17px 20px;border-radius:13px;border:1px solid #d6e2eb;min-width:0}
+.columns{display:grid;grid-template-columns:1.1fr 1fr;gap:14px;margin:14px 0}
+#map{height:clamp(370px,45vh,550px)}
+#err{height:228px}
+.key{font-size:14px;gap:16px}
+i{display:inline-block;vertical-align:middle;width:25px;border-top:3px solid var(--c);margin-right:6px}
+.dash{border-top-style:dashed}
+.dot{border-top-style:dotted}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;margin:12px 0;font-size:15px;white-space:nowrap}
+th,td{text-align:right;padding:10px 7px;border-bottom:1px solid #dfebf2}
+th{font-size:13px;font-weight:500;color:#496379}
+td:first-child,th:first-child{text-align:left}
+.current{background:#e8f7f3;color:#005b4d;font-weight:600}
+td button{border:0;padding:1px;background:none;color:inherit;font-size:inherit}
+.off{opacity:.45;text-decoration:line-through}
+.info{margin:12px 0;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.info div{background:#f3f7fa;padding:9px 14px;border-radius:8px}
+.info b{display:block;font-size:23px}
+p{margin:7px 0}
+summary{cursor:pointer}
+input[type=range]{display:block;accent-color:#037967;width:100%;margin:10px 0;cursor:pointer}
+input[type=checkbox]{accent-color:#637c95}
+details{margin-top:10px}
+#bar{margin:0 20px 0 56px}
+#status{font-size:15px;color:#036655;font-weight:600}
+@media(max-width:1050px){.columns{grid-template-columns:1fr}section{padding:12px}#map{height:370px}}
+@media(max-width:530px){button{font-size:14px;padding:6px 8px}th,td{padding:8px 5px}#map{height:320px}.info b{font-size:19px}}
+</style>
+<script>__PLOTLY__</script>
+</head>
+<body><main>
+<header><div><small>Синтетический тест · ПК · IMX290 · ФК 64×36</small>
+<h1>Радиус поворота и наклон камеры</h1></div>
+<label>Текстура земли <select id="seed"></select></label></header>
+<nav id="cases" aria-label="Варианты наклона"></nav>
+<p id="scenario"></p>
+<div class="columns">
+<section>
+<div class="row"><h2>Траектория сверху</h2><button id="reset">Вписать в экран</button></div>
+<div class="key"><span><i style="--c:#0868b7"></i>Эталон</span>
+<label><input id="axis" type="checkbox"><i class="dot" style="--c:#78899d"></i>Оптическая ось на земле</label></div>
+<div id="map"></div>
+</section>
+<section>
+<h2>Сравнение вариантов ФК</h2>
+<div class="info"><div><small id="refname"></small><b id="radius"></b></div>
+<div><small id="axisname"></small><b id="foot"></b></div></div>
+<div class="scroll"><table><thead><tr><th>Режим и высота</th><th id="col">Радиус, м</th><th>RMSE, м</th><th>Пик ошибки, м</th></tr></thead>
+<tbody id="metrics"></tbody></table></div>
+<p>Нажмите на название варианта, чтобы скрыть или показать его на обоих графиках.</p>
+<p id="height"></p><p id="laser"></p>
+<p id="modes"></p>
+<details><summary>Как считали</summary>
+<p>Оба режима используют коррекцию дисторсии и данные IMU. В обычной ФК сохраняется компенсация вращения. Орто-ФК строит горизонтальную сетку для пары кадров. Подготовка и ресэмплинг у этих веток различаются.</p>
+<p>Высоты H и L поступают через вход готовой высоты контроллера. Пятый прогон проверяет обработку синтетической дальности JC02 с двумя косинусами. Через 2 с датчик появляется на известной высоте 40 м. Лазер и оптическая ось сонаправлены.</p>
+<p>Радиус оценён по средней дистанции до центра, найденного методом наименьших квадратов. RMSE рассчитана по времени в исходных координатах без поворота, переноса и подбора масштаба. Заданная траектория описывает геометрию движения камеры без модели аэродинамики.</p>
+</details>
+</section></div>
+<section>
+<div class="row"><h2>Расхождение с эталоном</h2><span id="status"></span>
+<button id="peak">К пику ошибки орто-ФК с H</button></div>
+<div id="err"></div><div id="bar"><input id="slider" type="range" min="0" step="1" aria-label="Кадр"><div class="row"><small>0 с</small><small id="last"></small></div></div>
+</section>
+<p>Один кадр каждые 40 мс по времени модели. Углы и синхронизация идеальны, камера вращается вокруг оптического центра. Плоская земля, постоянная высота, без смаза и пропусков.</p>
+</main>
+<script>
+'use strict';
+const {angles,fps,data}=__DATA__;
+const el=id=>document.getElementById(id),fmt=(n,d=2)=>n.toFixed(d).replace('.',','),m=n=>fmt(n)+' м';
+const keys=['truth','axis','plain_H','plain_L','ortho_H','ortho_L'];
+const names=['Эталон','Оптическая ось','ФК · H','ФК · L','Орто-ФК · H','Орто-ФК · L'];
+const colors=['#0868b7','#78899d','#9763bf','#d99408','#007e6a','#c24c07'];
+const line=i=>({color:colors[i],dash:i===1?'dot':i===3||i===5?'dash':'solid',width:i===0?4:2.5});
+const labels={level:'Без наклона',inside:'Крен +20°',outside:'Крен −20°',pitch:'Тангаж −20°',
+ bank:'Крен +12,9° и тангаж −18°',other:'Крен −13° и тангаж −18°',roll_stop:'Крен на месте',pitch_stop:'Тангаж на месте'};
+const map=el('map'),err=el('err'),slider=el('slider');
+const base={margin:{l:56,b:47,r:20,t:12},showlegend:false,font:{family:'Segoe UI,Arial',size:13,color:'#254861'}};
+const axis={gridcolor:'#dbe6ef',zerolinecolor:'#a5bacc',automargin:true};
+const cfg={responsive:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']};
+let current=Object.keys(angles).includes('inside')?'inside':Object.keys(angles)[0],visible=[true,true,true,true,true,true];
+let xy,t,errors,imax,frameReq,stop;
+/** @brief Поставить метки на карте и линии ошибки. @param j Индекс кадра. @return Ничего. */
+function seek(j){
+ cancelAnimationFrame(frameReq);
+ slider.value=j;
+ const points=xy.map((a,i)=>visible[i]?a[j]:[null,null]);
+ Plotly.restyle(map,{x:[points.map(p=>p[0])],y:[points.map(p=>p[1])]},[6]);
+ const top=Math.max(0,...errors.map((a,i)=>visible[i+2]?a[j]:0));
+ Plotly.restyle(err,{x:[[t[j],t[j]]],y:[[0,top]]},[4]);
+ el('status').textContent=fmt(t[j])+' с · Кадр '+j+' · Ошибка орто-ФК с H '+m(errors[2][j]);
+}
+/** @brief Перестроить линии по выбранным данным. @param j Выбранный кадр. @return Ничего. */
+function draw(j){
+ const paths=xy.map((a,i)=>({name:names[i],x:a.map(p=>p[0]),y:a.map(p=>p[1]),visible:visible[i],
+  mode:stop&&i===0?'markers':'lines',marker:{color:colors[0],size:10},line:line(i),text:t,
+  hovertemplate:'%{text:.2f} с · %{x:.2f}, %{y:.2f} м<extra>'+names[i]+'</extra>'}));
+ paths.push({x:[],y:[],mode:'markers',hoverinfo:'skip',marker:{color:colors,size:11,line:{color:'white',width:1}}});
+ Plotly.react(map,paths,{...base,xaxis:{...axis,title:'Восток, м'},yaxis:{...axis,title:'Север, м',scaleanchor:'x',scaleratio:1}},cfg);
+ const traces=errors.map((a,i)=>({x:t,y:a,mode:'lines',line:line(i+2),name:names[i+2],visible:visible[i+2],
+ hovertemplate:'%{y:.3f} м<extra>'+names[i+2]+'</extra>'}));
+ traces.push({x:[],y:[],mode:'lines',hoverinfo:'skip',line:{width:1.8,color:'#314d63',dash:'dot'}});
+ Plotly.react(err,traces,{...base,hovermode:'x unified',xaxis:{...axis,title:'Время, с',range:[0,t.at(-1)],fixedrange:true},
+  yaxis:{...axis,title:'Ошибка, м',rangemode:'tozero',fixedrange:true}},{...cfg,displayModeBar:false});
+ seek(j);
+}
+/** @brief Загрузить четыре варианта эксперимента и проверку JC02. @return Ничего. */
+function show(){
+ const {traces,stats}=data[el('seed').value][current];
+ stop=current.endsWith('_stop');
+ visible=[true,!stop,true,true,true,true];el('axis').checked=visible[1];
+ xy=keys.map(k=>traces[k]);
+ t=xy[0].map((_,i)=>i/fps);slider.max=t.length-1;
+ errors=xy.slice(2).map(a=>a.map((p,i)=>Math.hypot(p[0]-xy[0][i][0],p[1]-xy[0][i][1])));
+ imax=errors[2].indexOf(Math.max(...errors[2]));
+ el('last').textContent=fmt(t.at(-1))+' с';
+ for(const b of el('cases').children)b.setAttribute('aria-pressed',b.dataset.key===current);
+ el('scenario').textContent=(stop?'Камера неподвижна по координатам. Наклон от 0° до '+(current==='roll_stop'?'+20°':'−20°')+' и обратно.':
+ 'Правый разворот · 15 м/с · Крен '+fmt(angles[current][0],1)+'° · Тангаж '+fmt(angles[current][1],1)+'°')+' · Высота 40 м · 25 кадров/с';
+ el('refname').textContent=stop?'Истинное смещение':'Радиус полёта';
+ el('axisname').textContent=stop?'Смещение точки на земле':'Радиус точки на земле';
+ el('radius').textContent=m(stop?0:100);
+ el('foot').textContent=m(stop?stats[0].axis_shift:stats[0].axis_radius);
+ el('col').textContent=stop?'В конце, м':'Радиус, м';
+ el('metrics').innerHTML=stats.slice(0,4).map((row,i)=>{
+  const l=line(i+2);
+  return '<tr class="'+(i===2?'current':'')+'"><td><button><i class="'+l.dash+'" style="--c:'+l.color+'"></i>'+names[i+2]+'</button></td><td>'+
+    fmt(stop?row.end:row.radius)+'</td><td>'+fmt(row.rmse)+'</td><td>'+fmt(row.peak)+'</td></tr>';
+ }).join('');
+ el('metrics').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{
+  visible[i+2]=!visible[i+2];b.classList.toggle('off',!visible[i+2]);draw(+slider.value)
+ });
+ el('height').textContent='H — вертикальная высота 40 м. L — дальность по лучу '+(stop?'до ':'')+m(40+stats[3].height_error)+'.';
+ el('laser').textContent='Проверка JC02 с двумя косинусами · '+(stop?'пик ошибки '+m(stats[4].peak):'радиус '+m(stats[4].radius))+'.';
+ el('modes').textContent='Кадров в каждом прогоне — '+t.length+'. Потерь после старта — '+stats[2].lost+', прогнозов — '+stats[2].pred+' (орто-ФК с H).';
+ draw(imax);
+}
+for(const key of Object.keys(angles)){
+ const b=document.createElement('button');b.textContent=labels[key];b.dataset.key=key;b.onclick=()=>{current=key;show()};el('cases').append(b)
+}
+for(const [i,seed] of Object.keys(data).entries())el('seed').add(new Option('№ '+(i+1),seed));
+el('seed').onchange=show;
+el('axis').onchange=()=>{visible[1]=el('axis').checked;draw(+slider.value)};
+el('peak').onclick=()=>seek(imax);
+el('reset').onclick=()=>Plotly.relayout(map,{'xaxis.autorange':true,'yaxis.autorange':true});
+slider.oninput=()=>{cancelAnimationFrame(frameReq);frameReq=requestAnimationFrame(()=>seek(+slider.value))};
+show();
+for(const [plot,max] of [[map,6],[err,4]])plot.on('plotly_click',event=>{
+ const p=event.points.find(q=>q.curveNumber<max);
+ if(p&&!(stop&&plot===map&&p.curveNumber===0))seek(p.pointNumber);
+});
+</script></body></html>

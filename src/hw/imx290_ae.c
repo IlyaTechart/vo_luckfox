@@ -115,11 +115,15 @@ failed:
     next = t + 1;
 }
 
-void imx290_ae_report(FILE *out)
+ExposureStatus imx290_ae_snapshot(void)
 {
-    if (!fault && actual > 0)
-        LOG_ROW(out,Exposure,
-               actual * (double)hmax / 148500.0, actual, brightness);
+    return (ExposureStatus){actual * (double)hmax / 148500.0, fault ? 0 : actual, brightness};
+}
+
+void imx290_ae_report(FILE *out, ExposureStatus sample)
+{
+    if (sample.lines > 0)
+        LOG_ROW(out,Exposure,sample.ms,sample.lines,sample.brightness);
 }
 
 void imx290_ae_close(void)

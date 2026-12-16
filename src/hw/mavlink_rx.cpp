@@ -114,7 +114,7 @@ static void update_sync(double t)
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
-        fabs(ms.t_att + ms.sync_offset - ms.att_boot_ms*.001) > 2.) ms.sync_valid = 0;
+        !(fabs(ms.t_att + ms.sync_offset - ms.att_boot_ms*.001) <= 2.)) ms.sync_valid = 0;
 }
 
 /**
@@ -185,6 +185,8 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         }
         break;
     case ID_ATTITUDE:
+        // Плохой пакет не должен обновить ни возраст позы, ни эпоху синхронизации.
+        if (!isfinite(get<float>(p,4)) || !isfinite(get<float>(p,8)) || !isfinite(get<float>(p,12))) return;
         if (ms.t_att && get<uint32_t>(p,0) + 1000ULL < ms.att_boot_ms) {
             unsigned epoch=clock_sync.epoch+1;
             clock_sync=TimeSync{}; clock_sync.epoch=epoch;
@@ -216,6 +218,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         log_line(t, "POS", f,length, (uint64_t)ms.pos_boot_ms*1000, "boot");
         break;
     case ID_VFR_HUD:
+        for (int i=0; i<16; i+=4) if (!isfinite(get<float>(p,i))) return;
         ms.t_hud = t;
         ms.airspeed = get<float>(p, 0);
         ms.groundspeed = get<float>(p, 4);

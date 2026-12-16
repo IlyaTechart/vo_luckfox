@@ -10,6 +10,12 @@ probe = Path(sys.argv[1]).resolve()
 decoder = Path(__file__).resolve().parents[1] / 'tools/flight_unpack.py'
 
 
+sys.path.insert(0, str(decoder.parent))
+from flight_unpack import schema
+template, kinds = schema(b'%d%% %%llu %zu\0')[0]
+assert kinds == [b'd', b'u'] and template % (50, 4) == b'50% %llu 4'
+
+
 def run(folder, success=True):
     """@brief Запустить декодер. @param folder Папка. @param success Ожидаемый исход. @return Диагностика."""
     result = subprocess.run([sys.executable, decoder, folder], capture_output=True, text=True)

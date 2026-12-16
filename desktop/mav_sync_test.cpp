@@ -61,6 +61,13 @@ int main()
             uint8_t hb[9]={}; hb[4]=1; hb[5]=3; send_packet(fd,0,50,hb,9);
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
+            float bad = NAN;
+            memcpy(att+4,&bad,4);
+            send_packet(fd,30,39,att,28);
+            uint8_t hud[20]={};
+            bad = INFINITY;
+            memcpy(hud+8,&bad,4);
+            send_packet(fd,74,20,hud,20);
             uint8_t imu[22]={};
             int16_t az=-1000, gx=500;
             memcpy(imu,&boot,4); memcpy(imu+8,&az,2); memcpy(imu+10,&gx,2);
@@ -90,6 +97,7 @@ int main()
         usleep(1000); fc_latest(&state);
     }
     check(state.sync_valid,"real UART sync");
+    check(!state.t_hud && isfinite(state.roll),"invalid HUD/ATT discarded");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
     check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll+.25)<1e-6,"source stamps");
     FcImuSample samples[16];

@@ -39,8 +39,8 @@ static int board_serve(int port)
     if (remote_recv(fd, &c.magic, sizeof(c.magic)) < 0 || (c.magic != REMOTE_CONFIG_MAGIC && c.magic != REMOTE_CONFIG_TILT_MAGIC) ||
         remote_recv(fd,(char*)&c+4,sizeof(c)-4)<0 ||
         (c.magic == REMOTE_CONFIG_TILT_MAGIC && remote_recv(fd,&tilt_ms,sizeof(tilt_ms))<0) ||
-        !std::isfinite(tilt_ms) || tilt_ms<0) {
-        fprintf(stderr, "vo_synth: no settings from the PC\n");
+        !remote_config_valid(c, tilt_ms)) {
+        fprintf(stderr, "vo_synth: missing or invalid settings from the PC\n");
         close(fd);
         return 1;
     }
@@ -68,14 +68,12 @@ static int board_serve(int port)
         RemoteFrame h;
         if (remote_recv(fd,&h.magic,sizeof(h.magic))<0 || h.magic!=REMOTE_FRAME_MAGIC ||
             remote_recv(fd,(char*)&h+4,sizeof(h)-4)<0) { status=1; break; }
-        if (h.end) break;
-        if (in.empty()) {
-            if (h.w < 32 || h.h < 32 || h.w > 4096 || h.h > 4096) {
-                fprintf(stderr, "vo_synth: unsupported frame size %dx%d\n", h.w, h.h);
-                status=1; break;
-            }
-            in.create(h.h,h.w,CV_8UC1);
+        if (h.end == 1) break;
+        if (h.end || !remote_frame_valid(h, c.phase_width)) {
+            fprintf(stderr, "vo_synth: invalid frame header %dx%d\n", h.w, h.h);
+            status=1; break;
         }
+        if (in.empty()) in.create(h.h,h.w,CV_8UC1);
         if (h.w != in.cols || h.h != in.rows) {
             fprintf(stderr, "vo_synth: expected frame %dx%d, got %dx%d\n", in.cols, in.rows, h.w, h.h);
             status = 1;

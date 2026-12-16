@@ -75,8 +75,23 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
         dy = dx*s + dy*c;
         dx = x;
     }
+    double offset_x = 0, offset_y = 0;
+    const double dh = frame.fc_m-previous.fc_m;
+    if (predict_phase && !skip && frame.mode == TM_OK && previous.fc_epoch == frame.fc_epoch &&
+        std::isfinite(frame.roll+frame.pitch+frame.psi+frame.rotation) && std::abs(dh) <= 1. &&
+        metric_beam_down(frame.roll,frame.pitch) > 0.2) {
+        // При подъёме центр наклонного кадра уходит по земле даже без горизонтального движения.
+        // Учитываем часть сдвига, так как ФК сравнивает всю область перекрытия.
+        const double x = -std::tan(frame.roll)/std::cos(frame.pitch), y = std::tan(frame.pitch);
+        const double c = std::cos(frame.rotation-frame.psi), s = std::sin(frame.rotation-frame.psi);
+        // У земли колебания высоты ФК могут быть сравнимы с самим перемещением.
+        // Включаем поправку плавно между 1,5 и 2,5 м над точкой отсчёта.
+        const double lift = 0.8*dh*std::min(1.,std::max(0.,frame.fc_m-1.5));
+        offset_x = lift*(x*c-y*s);
+        offset_y = lift*(x*s+y*c);
+    }
     pending.push_back({frame,have_previous ? previous.t : frame.t,dx,dy,fc,m01_recent_scale(&laser,frame.t),skip,
-                       have_previous && previous.fc_epoch == frame.fc_epoch});
+                       offset_x,offset_y,have_previous && previous.fc_epoch == frame.fc_epoch});
     const auto vertical = project(laser, frame);
     previous = frame;
     have_previous = true;
@@ -165,14 +180,20 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
                 total.src = "fc_corrected";
             }
         }
+        total.x = raw_x;
+        total.y = raw_y;
         if (!s.skip && std::isfinite(total.h)) {
             const double k = total.h / focal;
-            total.x += s.dx*k;
-            total.y += s.dy*k;
-            measured_distance = std::hypot(s.dx,s.dy)*k;
+            const double dx = s.dx*k-s.offset_x, dy = s.dy*k-s.offset_y;
+            total.x += dx;
+            total.y += dy;
+            measured_distance = std::hypot(dx,dy);
             total.dist += measured_distance;
         }
         if (predict_phase || predict_loss) update_prediction(s);
+        raw_x = total.x;
+        raw_y = total.y;
+        if (predict_phase) stabilize(s);
         total.pose=s.frame.pose;
         total.measured=std::isfinite(measured_distance);
         if (writer) writer(total);
@@ -205,7 +226,7 @@ void MetricTrack::update_prediction(const Step &step)
     }
     if (!step.skip && step.frame.mode == TM_OK && std::isfinite(total.h)) {
         const double scale = total.h / focal;
-        const double dx = step.dx * scale, dy = step.dy * scale;
+        const double dx = step.dx * scale-step.offset_x, dy = step.dy * scale-step.offset_y;
         last_ok_t = step.frame.t;
         if (measured.size() == (predict_phase ? 10u : 5u)) measured.pop_front();
         measured.push_back({dx, dy, std::hypot(dx, dy), dt});
@@ -229,4 +250,42 @@ void MetricTrack::update_prediction(const Step &step)
         total.reason = "mean_ok_speed";
     }
     if (pause || step.frame.mode != TM_LOST) measured.clear();
+}
+
+/** @brief На прямой оценивает положение на момент последней экспозиции без задержки окна.
+ * @param step Завершённый шаг. При разрыве истории начинаем заполнение заново. */
+void MetricTrack::stabilize(const Step &step)
+{
+    if (!step.same_epoch || step.frame.t-step.begin > 1.) filled = 0;
+    if (!std::isfinite(step.frame.roll)) {
+        filled = 0;
+        return;
+    }
+    const Fix old = fixes[next];
+    fixes[next] = {total.t, raw_x, raw_y, total.dist};
+    next = (next+1)%window;
+    if (filled < window) {
+        ++filled;
+        return;
+    }
+    const double length = total.dist-old.dist;
+    if (length <= 0.001) return;
+    const double ratio = std::hypot(raw_x-old.x,raw_y-old.y)/length;
+    if (ratio <= 0.95) return;
+    // Аппроксимируем x(t) и y(t) прямыми. Относительное время учитывает пропуски кадров.
+    double st=0, stt=0, sx=0, sy=0, stx=0, sty=0;
+    for (const Fix &p : fixes) {
+        const double dt = p.t-total.t;
+        st += dt;
+        stt += dt*dt;
+        sx += p.x;
+        sy += p.y;
+        stx += dt*p.x;
+        sty += dt*p.y;
+    }
+    const double denom = window*stt-st*st;
+    if (denom <= 1e-6) return;
+    const double weight = std::min(1.,(ratio-0.95)/0.02);
+    total.x += weight*((sx*stt-st*stx)/denom-raw_x);
+    total.y += weight*((sy*stt-st*sty)/denom-raw_y);
 }

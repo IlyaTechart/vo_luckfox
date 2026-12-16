@@ -27,6 +27,18 @@ static void test_phase_heading()
         const double a = phase_heading_update(heading,t,1,pi/6,pi/3,yaw,samples,3);
         check(std::abs(a - (i>0 ? -.016*(i-1) : 0)) < 1e-9);
     }
+    // Смещение 0,003 рад/с при задержке 95 мс. Реальный поворот отличается от ATT.
+    PhaseHeading delayed{}, calibrated{};
+    for (int i=0; i<100; ++i) {
+        const double t = 1 + i*.04;
+        PhaseGyro v{t-.095,.002,.003};
+        phase_heading_update(delayed,t,1,0,0,.01*t,&v,1,0,.003);
+        phase_heading_update(calibrated,t,1,pi/6,0,0,&v,1,.002,.003);
+    }
+    check(std::abs(delayed.rotation - .8*.01*.04*96) < 1e-9);
+    check(calibrated.rotation == 0 && calibrated.matched > 4.8);
+    const double frozen = delayed.rotation;
+    check(phase_heading_update(delayed,5,1,0,0,1,nullptr,0)==frozen);
     const double last = heading.rotation;
     check(phase_heading_update(heading,1.5,1,0,0,1,nullptr,0)==last);
     PhaseGyro fresh[] = {{1.52,0,0},{1.56,0,0}};
@@ -207,9 +219,55 @@ static void test_late_laser()
     check(std::abs(recovered.h-4.3)<1e-9 && !strcmp(recovered.src,"jc02"));
 }
 
+/** @brief Проверяет границы поправки гироскопа и сброс при смене эпохи. */
+static void test_phase_rate_noise()
+{
+    PhaseHeading h{};
+    for (int i=0; i<300; ++i) {
+        const double t = 1.+.04*i;
+        const PhaseGyro sample{t,0.,i%2 ? 0.4 : 0.};
+        phase_heading_update(h,t,1,0,0,.2*t,&sample,1,0,0,i<100 ? NAN : 100.);
+        check(h.gain >= 1.-.03/.8 && h.gain <= 1.);
+        if (i<100) check(h.gain==1.);
+    }
+    check(std::abs(.8*(1.-h.gain)-.03)<1e-9);
+    phase_heading_update(h,14,2,0,0,0,nullptr,0,0,0,100.);
+    check(h.gain==1. && h.rate_energy==0. && h.rotation==0.);
+}
+
+/** @brief Проверяет движение проекции при подъёме и оценку на прямой с пропусками. */
+static void test_phase_projection()
+{
+    M01History laser{};
+    MetricTrack lift(10,false,true);
+    auto pose = [&](int i, double height, unsigned epoch) {
+        lift.update({i,TM_OK,1.+.04*i,0,0,height,epoch,true,false,NAN,NAN,{},0,
+                     0.,std::atan(.5),0.},laser,nullptr);
+        return lift.result();
+    };
+    pose(0,10,1);
+    check(std::abs(pose(1,10.5,1).y+.2)<1e-9);
+    check(std::abs(pose(2,12,1).y+.2)<1e-9);
+    check(std::abs(pose(3,12.5,2).y+.2)<1e-9);
+    pose(4,1,3);
+    check(std::abs(pose(5,1.5,3).y+.2)<1e-9);
+    check(std::abs(pose(6,2,3).y+.3)<1e-9);
+    MetricTrack line(10,false,true);
+    for (int i=0; i<200; ++i) {
+        const double t = 1.+.04*i+(i>=55 ? .08 : 0.);
+        const double x = 5.*(t-1.);
+        line.update({i,TM_OK,t,x+(i==100 ? .1 : 0.),0,10,1,true,false,NAN,NAN,{},0,
+                     0.,0.,0.},laser,nullptr);
+        // Одиночный выброс не должен смещать последующие исходные координаты.
+        check(std::abs(line.result().x-x) < (i>=100 && i<172 ? .01 : 1e-8));
+    }
+}
+
 /** @brief Прогоняет управляемый поток экспозиций и ответов датчиков. @return 0 при успехе. */
 int main()
 {
+    test_phase_rate_noise();
+    test_phase_projection();
     test_phase_heading();
     test_phase_metric();
     test_phase_gap();

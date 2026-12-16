@@ -84,6 +84,7 @@
 #include "m01.h"
 #include "../ipc/range_addr.h"
 #include "laser_spot.h"
+#include "../vo_phase/phase_profile.h"
 
 #define SMALL_W  320    ///< ширина кадра алгоритма с ключом -small (1920 / 6)
 #define SMALL_H  180    ///< высота кадра алгоритма с ключом -small (1080 / 6)
@@ -451,6 +452,8 @@ static void *capture_thread(void *arg)
 /** @brief Готовая к ФК экспозиция. Все координаты пятна относятся к полному кадру. */
 struct PhaseExposure {
     cv::Mat small;       ///< Независимая яркость до применения маски и прогноза.
+    ExposureStatus exposure; ///< Копия показаний автоматики для главного потока.
+    PhaseProfile profile; ///< Замеры подготовки передаются вместе с кадром.
     cv::Rect spot;       ///< Область пятна, найденная на полном кадре.
     int frame, recorded; ///< Номер захвата и признак записи в видео.
     double time;         ///< Монотонное время экспозиции.
@@ -468,16 +471,15 @@ static std::condition_variable phase_ready; ///< Новый малый кадр 
 static MB_BLK prep_input;             ///< Полный DMA-буфер в работе, обменивается со слотом захвата.
 
 /** @brief Подготовить яркость и телеметрию отдельно от захвата и ФК.
- * @param arg Поток статистики сеанса. @return nullptr после опустошения входной очереди или ошибки. */
+ * @param arg Не используется. @return nullptr после опустошения входной очереди или ошибки. */
 static void *prepare_phase(void *arg)
 {
     prctl(PR_SET_NAME, "vo-phase-prep");
-    FILE *log = static_cast<FILE *>(arg);
+    (void)arg;
     const cv::Size full(CAM_W, CAM_H);
     const cv::Size size = phase_source_size(full, tracker_params()->phase_width);
     bool use_rga = size == cv::Size(64,36) && !phase_ortho;
     int dropped = 0, peak = 0;
-    double next_report = 0;
     PhaseExposure item{};
     while (true) {
         {
@@ -505,16 +507,18 @@ static void *prepare_phase(void *arg)
         }
         cv::Mat gray(full, CV_8UC1, pixels);
         imx290_ae_update(gray.data, full.width, full.height, gray.step, item.time);
+        item.profile = {};
+        double stamp = phase_clock();
         item.spot = m01_spot(gray);
+        item.profile.spot = phase_clock()-stamp;
+        stamp = phase_clock();
         if (!use_rga) phase_resize_area(gray, item.small, size);
+        item.profile.resize = phase_clock()-stamp;
         if (RK_MPI_MMZ_FlushCacheEnd(prep_input,0,full.area(),RK_MMZ_SYNC_READONLY)) {
             prepare_failed = true;
             break;
         }
-        if (item.time >= next_report) {
-            imx290_ae_report(log);
-            next_report = item.time + 1;
-        }
+        item.exposure = imx290_ae_snapshot();
         fc_frame(&item.mav, item.time);
         m01_frame_history(item.time, &item.laser);
         item.sampled = now_sec();
@@ -866,7 +870,7 @@ int main(int argc, char **argv)
         if (!capture_started) { fprintf(stderr, "vo: cannot start capture\n"); running=false; failed=true; }
     }
 #ifdef VO_PHASE_TRACE
-    bool prep_started = prepared && capture_started && pthread_create(&prep_thread, nullptr, prepare_phase, status_log) == 0;
+    bool prep_started = prepared && capture_started && pthread_create(&prep_thread, nullptr, prepare_phase, nullptr) == 0;
     if (prepared && !prep_started) { fprintf(stderr, "vo: cannot start phase prep\n"); failed=true; running=false; }
     PhaseExposure item{};
 #endif
@@ -899,6 +903,7 @@ int main(int argc, char **argv)
         double t0 = now_sec();
         cv::Mat gray;
         double prep_ms = 0;
+        ExposureStatus exposure{};
 #ifdef VO_PHASE_TRACE
         if (prepared) {
             std::unique_lock<std::mutex> lock(phase_mutex);
@@ -911,6 +916,7 @@ int main(int argc, char **argv)
             recorded = item.recorded;
             t_frame = item.time;
             prep_ms = item.prep_ms;
+            exposure = item.exposure;
         } else
 #endif
         {
@@ -991,10 +997,14 @@ int main(int argc, char **argv)
             frame_mav.alt_rel,track_h0);
         const int prev_refs = tracker_state()->refs;
 #ifdef VO_PHASE_TRACE
+        phase_profile() = prepared ? item.profile : PhaseProfile{};
         if (prepared) phase_update_prepared(item.small, {out_w,out_h}, t_frame, imu.valid?&imu:nullptr, item.spot);
         else
 #endif
             engine_update(gray,t_frame,imu.valid?&imu:NULL,m01_spot(gray));
+#ifdef VO_PHASE_TRACE
+        const double heading_begin = phase_clock();
+#endif
         double rotation = 0;
         if (use_gyro) {
             // Часы измерения SCALED_IMU и экспозиция должны относиться к одной эпохе ФК.
@@ -1013,8 +1023,12 @@ int main(int argc, char **argv)
                     samples[j] = {raw[j].ms*0.001, raw[j].gyro[1], raw[j].gyro[2]};
             }
             rotation = mav_yaw_sign * phase_heading_update(heading,boot,frame_mav.sync_epoch,
-                frame_mav.roll,frame_mav.pitch,aligned ? frame_mav.yaw : NAN,samples,n);
+                frame_mav.roll,frame_mav.pitch,aligned ? frame_mav.yaw : NAN,samples,n,
+                tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, fc_height);
         }
+#ifdef VO_PHASE_TRACE
+        phase_profile().heading = phase_clock()-heading_begin;
+#endif
         const double result_age_ms = (now_sec() - t_frame)*1000;
         t_vo += now_sec() - t1;
         const TrackerState *state = tracker_state();
@@ -1022,8 +1036,17 @@ int main(int argc, char **argv)
         const bool has_tilt = frame_mav.t_att > 0;
         const double tilt_t = frame_mav.sync_valid ? t_frame : frame_mav.t_att;
         const double down = has_tilt ? metric_beam_down(frame_mav.roll,frame_mav.pitch) : NAN;
+#ifdef VO_PHASE_TRACE
+        const double metric_begin = phase_clock();
+#endif
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
-                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,{},rotation},laser,write_metric);
+                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,{},rotation,
+                       use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi},
+                      laser,write_metric);
+#ifdef VO_PHASE_TRACE
+        phase_profile().metric = phase_clock()-metric_begin;
+        phase_report(frame);
+#endif
         // 4. Отладочное видео (не ждёт кодер).
         if (stream) {
             send_debug_frame(idx, stride, out_w, use_cpu, frame, fps, ms);
@@ -1088,7 +1111,7 @@ int main(int argc, char **argv)
                    ts->points, ts->tracked, ts->m.inliers, ts->added, ts->feig, ts->fdw, ts->noise, mode_name[ts->mode],
                    ts->X, ts->Y, ts->psi * 180 / 3.14159265, ts->frames_pred, ts->frames_lost,
                    ts->refs, ts->ref_age, ts->ref_why ? ts->ref_why : "-");
-            if (auto_exposure && !prepared) imx290_ae_report(status_log);
+            if (auto_exposure) imx290_ae_report(status_log, prepared ? exposure : imx290_ae_snapshot());
             if (mav_on) {       // контроллер: углы, высота, сколько пакетов (видно, жива ли связь)
                 MavState s;
                 fc_latest(&s);

@@ -9,13 +9,14 @@
  * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
  *
  * Запуск на ПК:
- *   ./desktop/build/vo_replay vo.cfg meta.txt laser.txt [--range A B] [-ключ значение ...] < raw_y
+ *   ./desktop/build/vo_replay vo.cfg meta.txt laser.txt [--range A B] [--pc-25fps] [-ключ значение ...] < raw_y
  * Запуск на плате RV1106:
  *   /userdata/bench/vo_replay vo.cfg meta.txt laser.txt --listen 9000 [--range A B] [-ключ значение ...]
  */
 #include "tracker.h"
 #include "phase_masked.h"
 #include "phase_size.h"
+#include "phase_profile.h"
 #include "ortho.h"
 #include "laser_spot.h"
 #include "capture_id.h"
@@ -91,6 +92,13 @@ static int accept_one_tcp(int port)
     if (srv < 0) return -1;
     int yes = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    // На одном ядре приём следующего кадра конкурирует с вычислением текущего.
+    // Ограничиваем очередь входящих данных, не меняя формат потока.
+    const int bytes = 32 * 1024;
+    if (setsockopt(srv, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) < 0) {
+        close(srv);
+        return -1;
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -166,11 +174,14 @@ static void emit_csv(const MetricResult &r)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--listen PORT] [--range START END] [-key val ...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
         return 1;
     }
 
     int listen_port = 0;
+    bool frame_ack = false;
+    bool pc_25fps = false;
+    double first_ms = 0;
     const char *gyro_path = nullptr;
     int start_ord = 0;
     int end_ord = 2000000000;
@@ -179,6 +190,10 @@ int main(int argc, char **argv)
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             listen_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--frame-ack") == 0) {
+            frame_ack = true;
+        } else if (strcmp(argv[i], "--pc-25fps") == 0) {
+            pc_25fps = true;
         } else if (strcmp(argv[i], "--gyro") == 0 && i + 1 < argc) {
             gyro_path = argv[++i];
         } else if (strcmp(argv[i], "--range") == 0 && i + 2 < argc) {
@@ -194,6 +209,8 @@ int main(int argc, char **argv)
         }
     }
 
+    if (frame_ack && listen_port<=0) return 1;
+    if (pc_25fps && listen_port > 0) return 1;
     std::ifstream cfg(argv[1]), laser(argv[3]);
     FILE *gyro = gyro_path ? fopen(gyro_path, "r") : nullptr;
     if (gyro_path && !gyro) { perror(gyro_path); return 2; }
@@ -339,13 +356,30 @@ int main(int argc, char **argv)
             return 6;
         }
 
+        // Декодируем заранее. План от первого кадра исключает накопление времени ФК и сна.
+        // Для VO и датчиков сохраняем исходную t, включая разрывы в записи.
+        if (pc_25fps) {
+            if (!processed) first_ms = monotonic_ms();
+            const double due_ms = first_ms + 40.0 * processed;
+            double left_ms;
+            while ((left_ms = due_ms - monotonic_ms()) > 0)
+                usleep((useconds_t)ceil(1000.0 * left_ms));
+        }
         ImuSample imu{valid, roll * rad, pitch * rad, continuous_yaw * rad};
         trace_set_capture(id);
 
+        PhaseProfile &prof = phase_profile();
+        prof = {};
         const double t0 = monotonic_ms();
+        double stamp = phase_clock();
         const double rotation = gyro && ortho ? phase_heading_update(heading, exposure,
-            epoch, roll*rad, pitch*rad, valid ? yaw*rad : NAN, samples, n) : 0;
+            epoch, roll*rad, pitch*rad, valid ? yaw*rad : NAN, samples, n,
+            tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, height) : 0;
+        prof.heading = phase_clock()-stamp;
+        stamp = phase_clock();
         const cv::Rect spot = m01_spot(gray);
+        prof.spot = phase_clock()-stamp;
+        stamp = phase_clock();
         if (ortho) {
             phase_resize_area(gray, small, ortho_src_size);
         } else {
@@ -357,16 +391,25 @@ int main(int argc, char **argv)
                 cv::resize(gray, small, regular_size, 0, 0, cv::INTER_AREA);
             }
         }
+        prof.resize = phase_clock()-stamp;
         phase_update_prepared(small, gray.size(), t, valid ? &imu : nullptr, spot);
         const double elapsed_ms = monotonic_ms() - t0;
 
         const auto &s = *tracker_state();
         g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
 
+        stamp = phase_clock();
         metric.update({id, s.mode, t, s.X, s.Y, height, (unsigned)epoch,
                        s.mode != TM_LOST && !s.no_height, !!s.initialized,
-                       tilt_t, metric_beam_down(roll * rad, pitch * rad), {}, rotation},
+                       tilt_t, metric_beam_down(roll * rad, pitch * rad), {}, rotation,
+                       gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi},
                       history, emit_csv);
+        prof.metric = phase_clock()-stamp;
+        if (pc_25fps)
+            fprintf(stderr, "PACE %d %.6f %.6f\n", id, t0 - first_ms, monotonic_ms() - first_ms);
+        phase_report(id);
+        // ПК ждёт завершения обработки перед передачей следующей экспозиции.
+        if (frame_ack && send(stream_fd, "+", 1, MSG_NOSIGNAL) != 1) return 6;
         processed++;
     }
 

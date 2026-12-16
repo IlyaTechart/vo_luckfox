@@ -15,6 +15,8 @@ int main(int argc, char **argv)
 {
     if (argc != 4 || chdir(argv[1]) || record_start_mode(".", atoi(argv[3]), 5000)) return 1;
     if (atoi(argv[2]) && record_binary_start()) return 2;
+    char probe[32];
+    if (flight_binary() && flight_pack(probe,sizeof(probe),0,"%d%%",50)!=3) return 10;
     FILE *video = record_open("video.h265","wb"), *index = record_open("video_index.csv","w");
     FILE *pts = record_open("points.bin","wb"), *raw = record_open("range_uart.log","w");
     FILE *imu = record_open("imu.csv","w"), *mav = record_open("mav.csv","w");

@@ -17,6 +17,7 @@
 #include <time.h>
 
 #define QUEUE_BYTES (8u * 1024 * 1024) ///< Лимит памяти очереди, включая блок в работе.
+#define LOG_RESERVE (256u * 1024u) ///< Запас для журналов, когда видео заполнило очередь.
 #define OUTPUT_COUNT RECORD_CHANNELS ///< Видео, индекс, статистика и журналы одного трекера.
 
 typedef struct {
@@ -31,6 +32,7 @@ typedef struct {
     FILE *stream;       ///< Буфер форматированного вывода производителя.
 } Output;
 
+static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER; ///< Регистрация файлов, без операций записи.
 static Output outputs[OUTPUT_COUNT]; ///< Зарегистрированные до начала захвата файлы.
 static int count, directory = -1;    ///< Число файлов и дескриптор файловой системы.
 static pthread_t writer;             ///< Владелец write и syncfs.
@@ -88,16 +90,92 @@ static void rotate(void)
     pthread_cond_signal(&ready);
 }
 
+/** @brief Найти место под заголовок и данные с округлением до границы следующего заголовка.
+ * @param bytes Длина данных до QUEUE_BYTES. @return Число занятых байтов кольца. */
+static size_t block_span(size_t bytes)
+{
+    const size_t unit = sizeof(BlockHeader);
+    return unit + ((bytes + unit - 1) / unit) * unit;
+}
+
+/** @brief Найти длину непрерывного участка до конца кольца.
+ * @param pos Позиция в кольце. @param bytes Оставшаяся длина. @return Длина первой части. */
+static size_t contiguous(size_t pos, size_t bytes)
+{
+    return bytes < QUEUE_BYTES - pos ? bytes : QUEUE_BYTES - pos;
+}
+
+/** @brief Скопировать полезную часть зарезервированного блока через границу кольца.
+ * @param offset Смещение заголовка. @param data Исходные байты. @param size Их количество. */
+static void ring_copy(size_t offset, const void *data, size_t size)
+{
+    size_t pos = (offset + sizeof(BlockHeader)) % QUEUE_BYTES;
+    size_t first = contiguous(pos, size);
+    memcpy(ring + pos, data, first);
+    if (first < size) memcpy(ring, (const unsigned char *)data + first, size - first);
+}
+
+/** @brief Зарезервировать один блок журнала или сразу видео с индексом.
+ * @param a Получатель. @param src Данные. @param size Длина данных.
+ * @param b Индекс либо NULL. @param row Строка индекса. @param len Длина строки.
+ * @return 0, RECORD_VIDEO_DROPPED или -1 с errno. */
+static int ring_submit(Output *a, const void *src, size_t size, Output *b, const void *row, size_t len)
+{
+    const size_t need = size > QUEUE_BYTES || len > QUEUE_BYTES ? QUEUE_BYTES + 1 :
+                        block_span(size) + (b ? block_span(len) : 0);
+    pthread_mutex_lock(&lock);
+    if (!failure && b && need + LOG_RESERVE > QUEUE_BYTES - used) {
+        pthread_mutex_unlock(&lock);
+        return RECORD_VIDEO_DROPPED;
+    }
+    if (need > QUEUE_BYTES - used) fail(ENOBUFS);
+    if (failure) {
+        int err = failure;
+        pthread_mutex_unlock(&lock);
+        errno = err;
+        return -1;
+    }
+    size_t offset = (head + used) % QUEUE_BYTES;
+    size_t second = (offset + block_span(size)) % QUEUE_BYTES;
+    BlockHeader *block = (BlockHeader *)(ring + offset);
+    block->size = 0;
+    block->fd = a->fd;
+    used += need;
+    if (used > peak) peak = used;
+    pthread_mutex_unlock(&lock);
+
+    ring_copy(offset, src, size);
+    if (b) {
+        // Второй блок недоступен писателю, пока не опубликован первый.
+        BlockHeader *index = (BlockHeader *)(ring + second);
+        index->fd = b->fd;
+        index->size = (uint32_t)len;
+        ring_copy(second, row, len);
+    }
+    pthread_mutex_lock(&lock);
+    block->size = (uint32_t)size;
+    if (offset == head) pthread_cond_signal(&ready);
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
 /** @brief Атомарно принять один блок или пакет вместе с индексом.
  * @param a Файл. @param src Данные. @param size Длина данных.
  * @param b Файл индекса либо NULL. @param row Строка индекса. @param len Длина строки.
- * @return 0 или -1 с errno. */
+ * @return 0, RECORD_VIDEO_DROPPED или -1 с errno. */
 static int submit(Output *a, const void *src, size_t size, Output *b, const void *row, size_t len)
 {
+    if (!batch_ms) return ring_submit(a, src, size, b, row, len);
     size_t need = buffer_cost(size) + (b ? buffer_cost(len) : 0);
     pthread_mutex_lock(&lock);
-    if (!failure && need <= RECORD_CAPACITY && need > RECORD_CAPACITY - active->used && !pending)
+    // Оставляем место для телеметрии, пока писатель ждёт eMMC. Видео и индекс неделимы.
+    const size_t limit = RECORD_CAPACITY - (b ? LOG_RESERVE : 0);
+    if (!failure && need <= limit && active->used + need > limit && !pending)
         rotate();
+    if (!failure && b && active->used + need > limit) {
+        pthread_mutex_unlock(&lock);
+        return RECORD_VIDEO_DROPPED;
+    }
     if (need > RECORD_CAPACITY - active->used) fail(ENOBUFS);
     if (failure) {
         int err = failure;
@@ -130,6 +208,7 @@ static int submit(Output *a, const void *src, size_t size, Output *b, const void
  * @param len Число байт. @return Размер готового блока. */
 static size_t frame_block(unsigned char *dst, unsigned id, const void *src, size_t len)
 {
+    if (len > 4096) { record_fail(EOVERFLOW); errno = EOVERFLOW; return 0; }
     dst[0] = 0xa5;
     dst[1] = id;
     dst[2] = len & 255;
@@ -160,6 +239,7 @@ int record_binary_start(void)
     _Static_assert(sizeof(formats) < 4096 && FL_COUNT < 254, "flight schema too large");
     unsigned char header[sizeof(formats)+16] = "VOFLBIN\1";
     size_t n = frame_block(header+8, 0, formats, sizeof(formats)-1);
+    if (!n) return -1;
     struct iovec block = {header,n+8};
     int err = writer_send(bundle,&block,1);
     if (err) { record_fail(err); errno = err; return -1; }
@@ -169,12 +249,14 @@ int record_binary_start(void)
 
 int record_bind_video(FILE *video, FILE *index)
 {
-    if (!batch_ms) return 0;
+    if (!ring) return 0;
+    pthread_mutex_lock(&registry);
     movie = mapping = NULL;
     for (int i = 0; i < count; ++i) {
         if (outputs[i].stream == video) movie = outputs + i;
         if (outputs[i].stream == index) mapping = outputs + i;
     }
+    pthread_mutex_unlock(&registry);
     if (!video || !index || !movie || !mapping || movie >= mapping) {
         movie = mapping = NULL;
         errno = EINVAL;
@@ -186,15 +268,17 @@ int record_bind_video(FILE *video, FILE *index)
 
 int record_video(const void *src, size_t size, const char *row, size_t len)
 {
-    if (!batch_ms) return 0;
+    if (!ring) return 0;
     if (!movie || !mapping || !size || !len) { errno = EINVAL; return -1; }
     unsigned char block[256];
     if (mapping->channel) {
         if (len > sizeof(block)-8) { record_fail(EOVERFLOW); return -1; }
         len = frame_block(block, mapping->channel, row, len);
+        if (!len) return -1;
         row = (const char *)block;
     }
-    return submit(movie, src, size, mapping, row, len) ? -1 : 1;
+    int result = submit(movie, src, size, mapping, row, len);
+    return result ? result : 1;
 }
 
 /** @brief Подтвердить записанные порции и измерить их возраст без учёта буферов stdio.
@@ -259,56 +343,13 @@ static void *batch_loop(void *arg)
     return NULL;
 }
 
-/** @brief Найти место под заголовок и данные с округлением до границы следующего заголовка.
- * @param bytes Длина данных до QUEUE_BYTES. @return Число занятых байтов кольца. */
-static size_t block_span(size_t bytes)
-{
-    const size_t unit = sizeof(BlockHeader);
-    return unit + ((bytes + unit - 1) / unit) * unit;
-}
-
-/** @brief Найти длину непрерывного участка до конца кольца.
- * @param pos Позиция в кольце. @param bytes Оставшаяся длина. @return Длина первой части. */
-static size_t contiguous(size_t pos, size_t bytes)
-{
-    return bytes < QUEUE_BYTES - pos ? bytes : QUEUE_BYTES - pos;
-}
-
-/** @brief Зарезервировать место, скопировать данные без мьютекса и опубликовать блок.
+/** @brief Зарезервировать место и опубликовать блок журнала.
  * @param cookie Выходной файл.
  * @param data Данные производителя. @param size Число байт. @return Принято байт или 0 при ошибке. */
 static ssize_t enqueue(void *cookie, const char *data, size_t size)
 {
     if (!size) return 0;
-    if (batch_ms) return submit(cookie, data, size, NULL, NULL, 0) ? 0 : (ssize_t)size;
-    pthread_mutex_lock(&lock);
-    if (size > QUEUE_BYTES || block_span(size) > QUEUE_BYTES - used)
-        fail(ENOBUFS);
-    if (failure) {
-        int err = failure;
-        pthread_mutex_unlock(&lock);
-        errno = err;
-        return 0;
-    }
-    size_t offset = (head + used) % QUEUE_BYTES;
-    BlockHeader *block = (BlockHeader *)(ring + offset);
-    block->size = 0;
-    block->fd = ((Output *)cookie)->fd;
-    used += block_span(size);
-    if (used > peak) peak = used;
-    pthread_mutex_unlock(&lock);
-
-    size_t pos = (offset + sizeof(*block)) % QUEUE_BYTES;
-    size_t first = contiguous(pos, size);
-    memcpy(ring + pos, data, first);
-    if (first < size) memcpy(ring, data + first, size - first);
-
-    // Следующий производитель может закончить раньше. Писатель всегда начинает с head.
-    pthread_mutex_lock(&lock);
-    block->size = (uint32_t)size;
-    if (offset == head) pthread_cond_signal(&ready);
-    pthread_mutex_unlock(&lock);
-    return size;
+    return submit(cookie, data, size, NULL, NULL, 0) ? 0 : (ssize_t)size;
 }
 
 /** @brief Разделить длинный вывод stdio на блоки одного канала.
@@ -321,7 +362,7 @@ static ssize_t multiplex(void *cookie, const char *data, size_t size)
     while (done < size) {
         size_t n = size - done < 4096 ? size - done : 4096;
         size_t len = frame_block(block, out->channel, data+done, n);
-        if (enqueue(cookie, (const char *)block, len) != (ssize_t)len) break;
+        if (!len || enqueue(cookie, (const char *)block, len) != (ssize_t)len) break;
         done += n;
     }
     return done;
@@ -331,7 +372,9 @@ static ssize_t multiplex(void *cookie, const char *data, size_t size)
  * @param cookie Выходной файл. @return 0. */
 static int close_stream(void *cookie)
 {
+    pthread_mutex_lock(&registry);
     ((Output *)cookie)->stream = NULL;
+    pthread_mutex_unlock(&registry);
     return 0;
 }
 
@@ -458,13 +501,15 @@ int record_start_mode(const char *dir, unsigned batch, unsigned interval)
         errno = rc;
         return -1;
     }
-    if (atexit(finish_on_exit)) { record_finish(); errno = ENOMEM; return -1; }
+    static int registered; ///< Сеансы запускаются последовательно в одном процессе.
+    if (!registered && atexit(finish_on_exit)) { record_finish(); errno = ENOMEM; return -1; }
+    registered = 1;
     return 0;
 }
 
 /** @brief Передать владение открытым дескриптором очереди.
  * @param channel Номер канала. @param fd Файл для записи. @param mode Режим stdio. @return Поток или NULL. */
-static FILE *attach(int fd, const char *mode, unsigned channel)
+static FILE *attach_locked(int fd, const char *mode, unsigned channel)
 {
     if (fd < 0) return NULL;
     if (count == OUTPUT_COUNT) { close(fd); errno = EMFILE; return NULL; }
@@ -476,6 +521,16 @@ static FILE *attach(int fd, const char *mode, unsigned channel)
     if (!out->stream) { int err = errno; close(fd); errno = err; return NULL; }
     count++;
     return out->stream;
+}
+
+/** @brief Зарегистрировать канал без гонки с открытием журнала поставщика.
+ * @param fd Дескриптор. @param mode Режим. @param channel Номер канала. @return Поток или NULL. */
+static FILE *attach(int fd, const char *mode, unsigned channel)
+{
+    pthread_mutex_lock(&registry);
+    FILE *stream = attach_locked(fd, mode, channel);
+    pthread_mutex_unlock(&registry);
+    return stream;
 }
 
 FILE *record_open(const char *path, const char *mode)

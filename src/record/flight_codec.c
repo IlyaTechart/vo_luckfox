@@ -37,6 +37,7 @@ static int encode(char *dst, size_t cap, unsigned id, const char *fmt, va_list a
     *p++ = 255;
     *p++ = id;
     while ((fmt = strchr(fmt, '%'))) {
+        if (fmt[1] == '%') { fmt += 2; continue; }
         if (end - p < 10) return -1;
         ++fmt;
         fmt += strspn(fmt, "+.0123456789");

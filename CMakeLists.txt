@@ -149,3 +149,13 @@ foreach(service flight_controller rangefinder)
     target_compile_definitions(${service} PRIVATE VO_SENSOR_LOG)
     target_sources(${service} PRIVATE src/record/flight_codec.c)
 endforeach()
+
+# Отдельный опыт с DMA и фильтром. Не входит в состав бортового vo.
+add_executable(phase_hw_probe EXCLUDE_FROM_ALL src/hw/phase_hw_probe.cpp)
+target_include_directories(phase_hw_probe PRIVATE ${MEDIA_DIR}/include ${MEDIA_DIR}/include/rockive)
+target_link_libraries(phase_hw_probe PRIVATE ${MEDIA_DIR}/lib/librockit.so ${MEDIA_DIR}/lib/librve.so)
+target_link_options(phase_hw_probe PRIVATE -Wl,-rpath,/oem/usr/lib -Wl,--allow-shlib-undefined)
+
+add_executable(phase_exact_test EXCLUDE_FROM_ALL tools/phase_exact_test.cpp src/vo_phase/phase_masked.cpp)
+target_include_directories(phase_exact_test PRIVATE src/vo src/vo_phase)
+target_link_libraries(phase_exact_test PRIVATE ${OpenCV_LIBS} pthread)

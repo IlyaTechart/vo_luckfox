@@ -23,9 +23,10 @@ int record_start_mode(const char *dir, unsigned batch, unsigned interval);
 /** @brief Связать пакет с индексом до первого кадра.
  * @param video Видеопоток. @param index Поток индекса. @return 0 или -1 при ошибке. */
 int record_bind_video(FILE *video, FILE *index);
+#define RECORD_VIDEO_DROPPED 2 ///< Пакет и индекс не приняты, нужен новый опорный кадр.
 /** @brief Скопировать кадр и индекс до возврата памяти аппаратному кодеру.
  * @param src Пакет. @param size Размер. @param row Запись индекса в текущем формате. @param len Длина.
- * @return 1 при успехе, 0 для обычного stdio, -1 при ошибке. */
+ * @return 1 при успехе, RECORD_VIDEO_DROPPED при перегрузке, 0 для stdio, -1 при ошибке. */
 int record_video(const void *src, size_t size, const char *row, size_t len);
 /** @brief Открыть поток вывода. @param path Новый файл. @param mode Режим w или wb. @return Поток или NULL. */
 FILE *record_open(const char *path, const char *mode);

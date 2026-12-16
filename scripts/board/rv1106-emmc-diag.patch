@@ -1,0 +1,164 @@
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -38,6 +38,10 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/idr.h>
+ #include <linux/debugfs.h>
++#include <linux/of.h>
++#include <linux/kernel_stat.h>
++#include <linux/seq_file.h>
++#include <linux/ktime.h>
+ 
+ #include <linux/mmc/ioctl.h>
+ #include <linux/mmc/card.h>
+@@ -412,12 +416,72 @@
+ 	return 0;
+ }
+ 
++/** @brief Сводка одного ожидания готовности eMMC на Luckfox Pico Zero.
++ * Время и IRQ читаем по краям цикла. На каждую CMD13 увеличиваем только счётчики.
++ */
++struct zero_poll_event {
++	u64 begin, end;		///< Монотонное время ожидания в нс.
++	u32 calls, busy;	///< Число вызовов CMD13 и неготовых ответов.
++	u32 first, last;	///< Первый и последний успешный ответ R1.
++	u32 irqs;		///< Прирост IRQ 51 на CPU0.
++	u32 sleeps;		///< Число запросов паузы.
++	int error;		///< Результат card_busy_detect.
++	bool delay;		///< Параметр на начало цикла.
++};
++
++#define ZERO_LOG_COUNT 2048U	///< Храним последние ожидания в ОЗУ.
++#define ZERO_IRQ 51		///< dw-mci ffa90000.mmc на данном ядре Zero.
++static struct zero_poll_event zero_log[ZERO_LOG_COUNT]; ///< Кольцевая история.
++static DEFINE_SPINLOCK(zero_lock); ///< Защищает публикацию одной строки.
++static u32 zero_total; ///< Число завершённых ожиданий.
++static bool zero_pause; ///< При загрузке оставляем исходное поведение.
++module_param_named(zero_pause, zero_pause, bool, 0600);
++MODULE_PARM_DESC(zero_pause, "Zero eMMC: sleep 100-150 us after four busy CMD13 replies");
++
++/** @brief Выдать последние результаты по запросу через debugfs.
++ * @param s Приёмник CSV. @param unused Не используется. @return Ноль при успехе.
++ */
++static int zero_cmd13_show(struct seq_file *s, void *unused)
++{
++	u32 end, pos;
++	struct zero_poll_event v;
++
++	spin_lock(&zero_lock);
++	end = zero_total;
++	spin_unlock(&zero_lock);
++	seq_puts(s, "id,start_ns,end_ns,cmd13,busy,first,last,irq51,sleeps,err,delay\n");
++	for (pos = end - min(end, ZERO_LOG_COUNT); pos != end; pos++) {
++		spin_lock(&zero_lock);
++		if (zero_total - pos > ZERO_LOG_COUNT) {
++			spin_unlock(&zero_lock);
++			continue;
++		}
++		v = zero_log[pos % ZERO_LOG_COUNT];
++		spin_unlock(&zero_lock);
++		seq_printf(s, "%u,%llu,%llu,%u,%u,%u,%u,%u,%u,%d,%u\n",
++			   pos, v.begin, v.end, v.calls, v.busy, v.first,
++			   v.last, v.irqs, v.sleeps, v.error, (u32)v.delay);
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zero_cmd13);
++
+ static int card_busy_detect(struct mmc_card *card, unsigned int timeout_ms,
+ 			    u32 *resp_errs)
+ {
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(timeout_ms > 2000 ? 2000 : timeout_ms);
+ 	int err = 0;
+ 	u32 status;
++	bool measure = card->host->index == 0 && mmc_card_mmc(card);
++	struct zero_poll_event event = { 0 };
++
++	if (measure) {
++		event.delay = READ_ONCE(zero_pause) && mmc_dev(card->host) &&
++			of_device_is_compatible(mmc_dev(card->host)->of_node,
++					       "rockchip,rv1106-dw-mshc");
++		event.irqs = kstat_irqs_cpu(ZERO_IRQ, 0);
++		event.begin = ktime_get_ns();
++	}
+ 
+ 	do {
+ 		bool done = time_after(jiffies, timeout);
+@@ -429,16 +493,28 @@
+ 			if (!status)
+ 				usleep_range(100, 150);
+ 		} else {
++			event.calls++;
+ 			err = __mmc_send_status(card, &status, 5);
+ 			if (err) {
+ 				dev_err(mmc_dev(card->host),
+ 					"error %d requesting status\n", err);
+-				return err;
++				goto report;
+ 			}
+ 
+ 			/* Accumulate any response error bits seen */
+ 			if (resp_errs)
+ 				*resp_errs |= status;
++
++			if (event.calls == 1)
++				event.first = status;
++			event.last = status;
++			if (!mmc_ready_for_data(status)) {
++				event.busy++;
++				if (event.delay && !done && event.busy >= 4) {
++					event.sleeps++;
++					usleep_range(100, 150);
++				}
++			}
+ 		}
+ 
+ 		/*
+@@ -449,10 +525,20 @@
+ 			dev_err(mmc_dev(card->host),
+ 				"Card stuck in wrong state! %s status: %#x\n",
+ 				 __func__, status);
+-			return -ETIMEDOUT;
++			err = -ETIMEDOUT;
++			goto report;
+ 		}
+ 	} while (!mmc_ready_for_data(status));
+ 
++report:
++	if (measure) {
++		event.end = ktime_get_ns();
++		event.irqs = kstat_irqs_cpu(ZERO_IRQ, 0) - event.irqs;
++		event.error = err;
++		spin_lock(&zero_lock);
++		zero_log[zero_total++ % ZERO_LOG_COUNT] = event;
++		spin_unlock(&zero_lock);
++	}
+ 	return err;
+ }
+ 
+@@ -3082,6 +3168,8 @@
+ 	.shutdown	= mmc_blk_shutdown,
+ };
+ 
++static struct dentry *zero_trace_file; ///< Только чтение, без вывода в системный журнал.
++
+ static int __init mmc_blk_init(void)
+ {
+ 	int res;
+@@ -3110,6 +3198,8 @@
+ 	if (res)
+ 		goto out_blkdev_unreg;
+ 
++	zero_trace_file = debugfs_create_file("zero_cmd13", 0400, NULL, NULL,
++					     &zero_cmd13_fops);
+ 	return 0;
+ 
+ out_blkdev_unreg:
+@@ -3123,6 +3213,7 @@
+ 
+ static void __exit mmc_blk_exit(void)
+ {
++	debugfs_remove(zero_trace_file);
+ 	mmc_unregister_driver(&mmc_driver);
+ 	unregister_blkdev(MMC_BLOCK_MAJOR, "mmc");
+ 	unregister_chrdev_region(mmc_rpmb_devt, MAX_DEVICES);

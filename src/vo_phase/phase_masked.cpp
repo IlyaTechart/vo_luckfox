@@ -8,10 +8,12 @@
 #include <arm_neon.h>
 #endif
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include <opencv2/imgproc.hpp>
 #include "phase_masked.h"
 #include "phase_size.h"
+#include "../vo_phase/phase_profile.h"
 #ifdef VO_PHASE_ORTHO
 #include "ortho.h"
 #endif
@@ -22,6 +24,141 @@
 #include "ccorr.h"
 #endif
 
+#ifdef __ARM_NEON
+/** @brief Один проход фильтра [2,7,14,18,14,7,2] с суммой 64.
+ * @param p Начало горизонтального окна. @return Восемь сумм, без округления. */
+static inline uint16x8_t phase_horizontal(const uchar *p)
+{
+    uint16x8_t v=vmulq_n_u16(vmovl_u8(vld1_u8(p+3)),18);
+    v=vmlaq_n_u16(v,vaddl_u8(vld1_u8(p+2),vld1_u8(p+4)),14);
+    v=vmlaq_n_u16(v,vaddl_u8(vld1_u8(p+1),vld1_u8(p+5)),7);
+    return vmlaq_n_u16(v,vaddl_u8(vld1_u8(p),vld1_u8(p+6)),2);
+}
+
+/** @brief Вертикальный проход по точным суммам четырёх столбцов.
+ * @param p Семь строк горизонтального фильтра. @param x Номер столбца.
+ * @return Суммы до 255×4096, точно представимые в float. */
+static inline uint32x4_t phase_vertical(const uint16_t *const *p,int x)
+{
+    uint32x4_t v=vmull_n_u16(vld1_u16(p[3]+x),18);
+    v=vmlal_n_u16(v,vadd_u16(vld1_u16(p[2]+x),vld1_u16(p[4]+x)),14);
+    v=vmlal_n_u16(v,vadd_u16(vld1_u16(p[1]+x),vld1_u16(p[5]+x)),7);
+    return vmlal_n_u16(v,vadd_u16(vld1_u16(p[0]+x),vld1_u16(p[6]+x)),2);
+}
+#endif
+
+/** @brief Осевой фильтр копии 128×72 с границей REFLECT_101.
+ * @param src Яркость 8 бит. @param dst Отдельный выход float. @param kx,ky Размеры ядра 1 или 7. */
+void phase_filter_small(const cv::Mat &src,cv::Mat &dst,int kx,int ky)
+{
+    if (kx==1 && ky==1) {
+        src.convertTo(dst,CV_32F);
+        return;
+    }
+#ifdef __ARM_NEON
+    CV_Assert(src.size()==cv::Size(128,72) && src.type()==CV_8U);
+    dst.create(src.size(),CV_32F);
+    // Достаточно семи строк. Сохраняем полную точность до последнего деления.
+    uint16_t ring[7][128];
+    int next=0;
+    for (int y=0; y<72; ++y) {
+        while (next<72 && next<=y+(ky==7 ? 3 : 0)) {
+            const uchar *row=src.ptr<uchar>(next);
+            uint16_t *t=ring[next%7];
+            if (kx==7) {
+                uchar line[134];
+                std::memcpy(line+3,row,128);
+                for (int i=0; i<3; ++i) {
+                    line[i]=row[3-i];
+                    line[131+i]=row[126-i];
+                }
+                for (int x=0; x<128; x+=8) vst1q_u16(t+x,phase_horizontal(line+x));
+            } else {
+                for (int x=0; x<128; x+=8) vst1q_u16(t+x,vmovl_u8(vld1_u8(row+x)));
+            }
+            ++next;
+        }
+        float *out=dst.ptr<float>(y);
+        if (ky==7) {
+            const uint16_t *p[7];
+            for (int i=0; i<7; ++i) {
+                int r=std::abs(y+i-3);
+                p[i]=ring[(r>=72 ? 142-r : r)%7];
+            }
+            for (int x=0; x<128; x+=4) {
+                const auto sum=phase_vertical(p,x);
+                vst1q_f32(out+x,kx==7 ? vcvtq_n_f32_u32(sum,12) : vcvtq_n_f32_u32(sum,6));
+            }
+        } else {
+            const uint16_t *t=ring[y%7];
+            for (int x=0; x<128; x+=4)
+                vst1q_f32(out+x,vcvtq_n_f32_u32(vmovl_u16(vld1_u16(t+x)),6));
+        }
+    }
+#else
+    src.convertTo(dst,CV_32F);
+    cv::GaussianBlur(dst,dst,{kx,ky},0);
+#endif
+}
+
+#ifdef __ARM_NEON
+/** @brief Складывает восемь частичных сумм каждого блока без выхода из NEON.
+ * @param a,b,c,d Четыре соседних блока. @return Четыре суммы до 57375. */
+static inline uint16x4_t phase_sum_four(uint16x8_t a, uint16x8_t b, uint16x8_t c, uint16x8_t d)
+{
+    const uint16x4_t ab=vpadd_u16(vadd_u16(vget_low_u16(a),vget_high_u16(a)),
+                                  vadd_u16(vget_low_u16(b),vget_high_u16(b)));
+    const uint16x4_t cd=vpadd_u16(vadd_u16(vget_low_u16(c),vget_high_u16(c)),
+                                  vadd_u16(vget_low_u16(d),vget_high_u16(d)));
+    return vpadd_u16(ab,cd);
+}
+
+/** @brief Округляет среднее блока 15×15. @param sums Суммы яркости. @return Средние 0..255. */
+static inline uint16x4_t phase_average(uint16x4_t sums)
+{
+    // На всём диапазоне 0..57487 деление на 225 равно умножению на 37283 со сдвигом 23.
+    const uint32x4_t product=vmull_n_u16(vadd_u16(sums,vdup_n_u16(112)),37283);
+    return vmovn_u32(vshrq_n_u32(product,23));
+}
+
+/** @brief Усреднить блоки 15×15 за один последовательный проход по строкам.
+ * @param gray Полный кадр Y с произвольным шагом строки. @param[out] small Копия 128×72. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+static void phase_area_neon(const cv::Mat &gray, cv::Mat &small)
+{
+    // У каждой загрузки один лишний байт. В конце группы читаем его
+    // слева, чтобы не выйти за границу последней строки кадра.
+    const uint8x16_t right=vsetq_lane_u8(0,vdupq_n_u8(255),15);
+    const uint8x16_t left=vsetq_lane_u8(0,vdupq_n_u8(255),0);
+    for (int y=0; y<72; ++y) {
+        uint16x8_t cols[128]={};
+        for (int k=0; k<15; ++k) {
+            const uchar *row=gray.ptr<uchar>(15*y+k);
+            for (int x=0; x<128; x+=8) {
+                const uchar *p=row+15*x;
+                if (15*x+320<1920) {
+                    __builtin_prefetch(p+256);
+                    __builtin_prefetch(p+320);
+                }
+                for (int j=0; j<8; ++j) {
+                    const auto v=vld1q_u8(p+15*j-(j==7));
+                    cols[x+j]=vpadalq_u8(cols[x+j],vandq_u8(v,j==7 ? left : right));
+                }
+            }
+        }
+        uchar *dst=small.ptr<uchar>(y);
+        for (int x=0; x<128; x+=8) {
+            const uint16x8_t *t=cols+x;
+            const auto lo=phase_sum_four(t[0],t[1],t[2],t[3]);
+            const auto hi=phase_sum_four(t[4],t[5],t[6],t[7]);
+            vst1_u8(dst+x,vmovn_u16(vcombine_u16(phase_average(lo),phase_average(hi))));
+        }
+    }
+}
+#endif
+
 void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size)
 {
     if (gray.type()!=CV_8UC1 || gray.size()!=cv::Size(1920,1080) || size!=cv::Size(128,72)) {
@@ -30,22 +167,16 @@ void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size)
     }
 
     // Для орто-ФК 64×36 каждая ячейка входа покрывает ровно 15×15 пикселей.
-    // Читаем полосу построчно. Сумма столбца не превышает 3825.
     small.create(size,CV_8UC1);
-    alignas(16) uint16_t cols[1920];
+#ifdef __ARM_NEON
+    phase_area_neon(gray,small);
+#else
+    uint16_t cols[1920];
     for (int y=0; y<size.height; ++y) {
         std::fill_n(cols,1920,0);
         for (int k=0; k<15; ++k) {
             const uchar *row=gray.ptr<uchar>(15*y+k);
-#ifdef __ARM_NEON
-            for (int x=0; x<1920; x+=16) {
-                const uint8x16_t v=vld1q_u8(row+x);
-                vst1q_u16(cols+x,vaddw_u8(vld1q_u16(cols+x),vget_low_u8(v)));
-                vst1q_u16(cols+x+8,vaddw_u8(vld1q_u16(cols+x+8),vget_high_u8(v)));
-            }
-#else
             for (int x=0; x<1920; ++x) cols[x]+=row[x];
-#endif
         }
         uchar *dst=small.ptr<uchar>(y);
         for (int x=0; x<size.width; ++x) {
@@ -55,6 +186,7 @@ void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size)
             dst[x]=(uchar)((sum+112)/225);
         }
     }
+#endif
 }
 
 /** @brief Матрица ориентации камеры в порядке курс → тангаж → крен.
@@ -100,7 +232,7 @@ static cv::Rect phase_valid_rect(const cv::Mat &mask)
  * @param state пороги оценки отклика и PSR
  * @param debug 1 — сохранить цветную корреляционную поверхность. */
 static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
-                            double scale_x, double scale_y, const MaskedPhaseState &state,
+                            double scale_x, double scale_y, MaskedPhaseState &state,
                             MaskedPhaseResult &result, int debug)
 {
     // Окно Ханна само образует пик даже на совершенно однотонной паре.
@@ -116,7 +248,12 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     // Убираем фон до окна Ханна, чтобы его неподвижный рисунок не тянул пик к нулю.
     previous.convertTo(a,CV_32F,1,-mean_a[0]);
     current.convertTo(b,CV_32F,1,-mean_b[0]);
-    cv::createHanningWindow(window,a.size(),CV_32F);
+    // На обычной сетке окно меняется только при изменении видимой области.
+    // Не удерживаем большие матрицы у старых опор при работе на Full HD.
+    if (a.cols<=64 && a.rows<=36) {
+        if (state.hann.size()!=a.size()) cv::createHanningWindow(state.hann,a.size(),CV_32F);
+        window=state.hann;
+    } else cv::createHanningWindow(window,a.size(),CV_32F);
     cv::multiply(a,window,a);
     cv::multiply(b,window,b);
     cv::Mat fa,fb,spectrum;
@@ -252,6 +389,8 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                            const cv::Mat &scaled, cv::Size full)
 {
     double begin=cv::getTickCount();
+    PhaseProfile &prof=phase_profile();
+    if (phase_profile_enabled()) ++prof.attempts;
     result=MaskedPhaseResult();
     if (!std::isfinite(prediction.x) || !std::isfinite(prediction.y)) prediction=cv::Point2d();
     if (full.empty()) full = gray.size();
@@ -315,6 +454,7 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
         cv::Mat reference=state.previous,aligned,mask;
 #ifdef VO_PHASE_ORTHO
         if (ortho) {
+            double stamp=phase_clock();
             reference.release();
             cv::Mat a=state.previous, b=small;
             if (size==cv::Size(64,36) && small.size()==cv::Size(128,72)) {
@@ -325,15 +465,14 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                 const int ky=fabs(prediction.y)*small.rows<full.height ? 7 : 1;
                 // Один и тот же фильтр для пары. Храним исходную опору,
                 // поскольку для следующей пары прогноз может измениться.
-                state.previous.convertTo(a,CV_32F);
-                small.convertTo(b,CV_32F);
-                if (kx>1 || ky>1) {
-                    cv::GaussianBlur(a,a,{kx,ky},0);
-                    cv::GaussianBlur(b,b,{kx,ky},0);
-                }
+                phase_filter_small(state.previous,a,kx,ky);
+                phase_filter_small(small,b,kx,ky);
             }
+            prof.blur+=phase_clock()-stamp;
+            stamp=phase_clock();
             phase_ortho_pair(a,b,state.previous_r,r,state.yaw,full,size,
                              focal,prediction,reference,aligned,mask);
+            prof.ortho+=phase_clock()-stamp;
             result.overlap=cv::countNonZero(mask)/double(size.area());
         } else
 #endif
@@ -363,7 +502,11 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
             mask=valid;
             result.overlap=mask.empty()?1:cv::countNonZero(mask)/double(mask.total());
         }
-        cv::Rect roi=!mask.empty() ? phase_valid_rect(mask) : cv::Rect(0,0,small.cols,small.rows);
+        double stamp=phase_clock();
+        // При полном перекрытии у ортопары размером 64×36 маска меньше входной копии.
+        cv::Rect roi=mask.empty() ? cv::Rect(0,0,small.cols,small.rows) :
+                     result.overlap==1 ? cv::Rect(0,0,mask.cols,mask.rows) : phase_valid_rect(mask);
+        prof.rect+=phase_clock()-stamp;
         result.roi=roi;
         result.crop=roi.area()/(double)size.area();
         if (debug) {
@@ -378,8 +521,10 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
                                           full.height/(double)height,result,debug,state.ccorr_min_peak_gap);
             if (result.accepted) result.delta+=prediction;
 #else
+            stamp=phase_clock();
             phase_correlate(reference(roi),aligned(roi),full.width/(double)state.width,
                             full.height/(double)height,state,result,debug);
+            prof.fft+=phase_clock()-stamp;
             result.accepted=result.response>0 && result.response>=state.min_response && result.psr>=state.min_psr;
             result.delta+=prediction;
 #endif

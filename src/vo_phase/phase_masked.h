@@ -32,6 +32,7 @@ struct MaskedPhaseResult {
 
 /** @brief Состояние между кадрами. */
 struct MaskedPhaseState {
+    cv::Mat hann; ///< Окно Ханна для последнего малого ROI, общее для копий состояния.
     cv::Mat previous;           ///< Предыдущая уменьшенная копия CV_8U.
 #ifdef VO_PHASE_ORTHO
     cv::Mat rectify_map, rectify_valid; ///< Карта и маска неизменной оптики, общие с опорами.
@@ -72,6 +73,10 @@ cv::Size phase_source_size(cv::Size full, int width);
  * @param[in] size Размер входа до орто-проекции.
  */
 void phase_resize_area(const cv::Mat &gray, cv::Mat &small, cv::Size size);
+
+/** @brief Убрать мелкие детали по выбранным осям копии 128×72.
+ * @param src Кадр CV_8U. @param[out] dst Результат CV_32F. @param kx,ky Длины ядра (1 или 7). */
+void phase_filter_small(const cv::Mat &src,cv::Mat &dst,int kx,int ky);
 
 
 /** @brief Обработать кадр и сравнить его с предыдущим.

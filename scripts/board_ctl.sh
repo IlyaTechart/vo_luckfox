@@ -85,7 +85,7 @@ case "$cmd" in
         host=$(resolve_host)
         ssh $SSH_COMMON "$host" "$vo_scan"'
             if echo "$active" | grep -q " recording$" || ! flock -n /run/vo-flight.lock true; then
-                echo "Ошибка: на плате идёт штатная запись полёта (vo -rec), прерывать нельзя!" >&2
+                echo "Запись заняла плату. Выполните на плате /userdata/flight_control.sh stop перед ensure-idle и start после работы." >&2
                 exit 2
             fi
             if [ -n "$active" ]; then

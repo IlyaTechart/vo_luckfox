@@ -5,6 +5,7 @@
 доступ к одному готовому отчёту на локальном сервере через /static/vo-replays/.
 Запуск из корня проекта после прогона и выгрузки IMU0 из 00000056.BIN
 командой tools/webui/.venv/bin/python tools/vo_hybrid_report.py.
+Два аппаратных повтора с RMSE по пути — --distance-runs zero_final_1215_a zero_final_1215_b --web.
 """
 import argparse
 import json
@@ -14,8 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-from vo_benchmark import (DECEMBER4_FLIGHT, DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT,
-                          december4_reference, december4_schedule, evaluate_segment)
+from vo_benchmark import (DECEMBER4_FLIGHT, DECEMBER16_FLIGHT, DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT,
+                          december4_reference, december4_schedule, december16_schedule, evaluate_segment)
 from webui.flight_timing import log_rows
 
 
@@ -58,12 +59,13 @@ def corrected_track(metric, meta, video, imu):
     return np.cumsum(steps * gain * rotation), np.cumsum(lengths * gain)
 
 
-def make_view(board, track, start, end):
+def make_view(board, track, start, end, distance=False):
     """@brief Построить линии на узлах интегрирования ошибки эталонного судьи.
     @param board Исходный отчёт с GPS и соответствием двух шкал времени.
     @param track Аргументы VO для evaluate_segment.
     @param start Начало участка видео, с.
     @param end Конец участка видео, с.
+    @param distance Добавить путь GPS и накопленную RMSE с начала интервала.
     @return Метрики и массивы времени, координат GPS и VO для браузера.
     """
     stats = evaluate_segment(board, *track, start, end)
@@ -83,10 +85,23 @@ def make_view(board, track, start, end):
     err = abs(vo - gps)
     if round(float(err[-1]), 2) != stats['end_err_m'] or round(float(err.max()), 2) != stats['max_err_m']:
         raise ValueError('Расхождение на графике не совпадает с оценкой судьи')
-    return dict(stats=stats, t=times.round(7).tolist(), **{
+    view = dict(stats=stats, t=times.round(7).tolist(), **{
         key: values.round(4).tolist() for key, values in
         [('gx', gps.real), ('gy', gps.imag), ('vx', vo.real), ('vy', vo.imag)]
     })
+    if distance:
+        # Время остаётся весом, как у судьи. Путь задаёт только ось графика.
+        delta = vo - gps
+        product = (delta[:-1].conj() * delta[1:]).real
+        area = np.diff(times) * (err[:-1]**2 + product + err[1:]**2) / 3.0
+        rmse = np.r_[0., np.sqrt(np.cumsum(area) / (times[1:] - times[0]))]
+        path = np.r_[0., np.cumsum(np.abs(np.diff(gps)))]
+        if (round(float(rmse[-1]), 2) != stats['rmse_m'] or
+                round(float(path[-1]), 2) != stats['gps_m']):
+            raise ValueError('Конец кривой RMSE расходится с метриками участка')
+        view['distance'] = path.round(6).tolist()
+        view['rmse'] = rmse.round(6).tolist()
+    return view
 
 
 def check_exposures(flight, metric):
@@ -102,26 +117,27 @@ def check_exposures(flight, metric):
         raise ValueError('Прогон не совпадает с video_index.csv по кадрам или времени')
 
 
-def main():
-    """@brief Собрать автономную страницу для полёта 003. @return Ничего."""
-    parser = argparse.ArgumentParser(description='Сравнение GPS и орто-ФК полёта 003')
-    parser.add_argument('--run', help='Имя полного прогона с гироскопом в runs/')
-    parser.add_argument('--web', action='store_true', help='Сделать HTML доступным в локальном веб-интерфейсе')
-    args = parser.parse_args()
-    tag = args.run
-    if args.web and not tag:
-        parser.error('Для --web укажите --run')
+def load_views(tag, distance=False):
+    """@brief Загрузить и проверить полный прогон и отдельные участки.
+    @param tag Имя прогона в runs/ или None для старого эксперимента.
+    @param distance Добавить кривые накопленной RMSE.
+    @return Имя полёта, место расчёта, описание и данные для графиков.
+    """
     if tag is not None and not re.fullmatch(r'[a-zA-Z0-9_-]+', tag):
-        parser.error('Укажите имя прогона без пути')
+        raise ValueError('Укажите имя прогона без пути')
     run = WORK_ROOT / 'runs' / (tag or 'h4_pc_all')
     flight = DEFAULT_FLIGHT
     if tag:
         summary = json.loads((run / 'summary.json').read_text(encoding='utf-8'))
         if summary['flight'] == DECEMBER4_FLIGHT.name:
             flight = DECEMBER4_FLIGHT
+        elif summary['flight'] == DECEMBER16_FLIGHT.name:
+            flight = DECEMBER16_FLIGHT
     cache = WORK_ROOT / '_cache' / flight.name
     info = json.loads((cache / 'timeline.json').read_text(encoding='utf-8'))
     segments = SEGMENTS
+    if flight == DECEMBER16_FLIGHT:
+        segments = december16_schedule()
     overrides = []
     if flight == DECEMBER4_FLIGHT:
         info, segments = december4_schedule(flight, info)
@@ -132,19 +148,27 @@ def main():
                 summary['processed_frames'] != len(metric) or len(metric) != len(info['capture_video_s']) or
                 'FULL' not in summary['segments'] or 'rotation_rad' not in metric.dtype.names or
                 not (run / 'gyro.txt').is_file()):
-            parser.error('Нужен полный прогон полёта 003 с гироскопом и штатными настройками')
+            raise ValueError('Нужен полный прогон с гироскопом и штатными настройками')
         check_exposures(flight, metric)
         # Все поправки уже применены до записи metric.csv на устройстве.
         xy = metric['x'] + 1j * metric['y']
         xy -= xy[0]
         dist = metric['dist']
         host = 'RV1106 · повтор по USB' if summary['where'].startswith('board') else 'ПК · повтор'
+        gyro = 'SCALED_IMU' if not (flight / 'flight_controller/imu.csv').is_file() else 'IMU0'
         note = ('Координаты взяты из metric.csv без повторной коррекции. '
-                'При расчёте использованы отсчёты IMU0 до текущей экспозиции включительно. '
+                f'При расчёте использованы отсчёты {gyro} до текущей экспозиции включительно. '
                 'Время от начала расчёта поправки до результата ФК включает уменьшение кадра. '
                 'Передача, расчёт метров и запись в замер не входят. '
                 'На активном участке среднее время %.2f мс, p95 %.2f мс.' %
                 (summary['segments']['FULL']['ms_mean'], summary['segments']['FULL']['ms_p95']))
+        if 'pace' in summary:
+            pace = summary['pace']
+            host = 'ПК · 25 кадров/с'
+            note += (f" Измеренная частота подачи {pace['fps']:.3f} кадра/с."
+                     f" В 95% случаев опоздание старта не превышало {pace['late_p95_ms']:.3f} мс."
+                     f" За пределы окна 40 мс вышло кадров за всю запись — {pace['missed_deadlines']}."
+                     " В расчёте VO сохранены исходные метки экспозиций и разрывы между ними.")
     else:
         imu = np.loadtxt(DEFAULT_FLIGHT / 'flight_controller/imu.csv', delimiter=',', skiprows=1)
         xy, dist = corrected_track(metric, np.loadtxt(cache / 'meta.txt'), info['capture_video_s'], imu)
@@ -160,13 +184,13 @@ def main():
     else:
         html = (flight / 'track_compare.html').read_text(encoding='utf-8')
         board = json.JSONDecoder().raw_decode(html.split('const D = ', 1)[1])[0]
-    views = {'FULL': make_view(board, track, segments['S1'][0], segments['S6'][1])}
+    views = {'FULL': make_view(board, track, segments['S1'][0], segments['S6'][1], distance)}
     if tag:
         start, end = np.interp(views['FULL']['stats']['span_video_s'], board['video'], board['t'])
         times = metric['ms'][(track[0] >= start) & (track[0] <= end)]
         note += f' Дольше 40 мс обрабатывались {int((times > 40).sum())} из {len(times)} кадров.'
     for key, (start, end, _) in segments.items():
-        views[key] = make_view(board, track, start, end)
+        views[key] = make_view(board, track, start, end, distance)
     for key, view in views.items():
         if tag and any(view['stats'][k] != summary['segments'][key][k] for k in
                        ('gps_m', 'vo_m', 'rmse_m', 'end_err_m', 'max_err_m', 'pass_3pct')):
@@ -177,14 +201,41 @@ def main():
     if tag:
         bounds = np.interp([max(track[0][0], board['gt'][0]), min(track[0][-1], board['gt'][-1])],
                            board['t'], board['video'])
-        views['ALL'] = make_view(board, track, *bounds)
+        views['ALL'] = make_view(board, track, *bounds, distance=distance)
+    return dict(flight=flight.name, host=host, note=note, views=views)
+
+
+def main():
+    """@brief Собрать автономную страницу для одного или нескольких прогонов. @return Ничего."""
+    parser = argparse.ArgumentParser(description='Сравнение GPS и орто-ФК')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--run', help='Имя полного прогона с гироскопом в runs/')
+    group.add_argument('--distance-runs', nargs='+', help='Повторы RV1106 с графиками RMSE по пути GPS')
+    parser.add_argument('--web', action='store_true', help='Сделать HTML доступным в локальном веб-интерфейсе')
+    args = parser.parse_args()
+    if args.web and not (args.run or args.distance_runs):
+        parser.error('Для --web укажите --run или --distance-runs')
+    try:
+        if args.distance_runs:
+            data = [load_views(name, distance=True) for name in args.distance_runs]
+            if any(not item['host'].startswith('RV1106') for item in data):
+                parser.error('Для этого отчёта нужны аппаратные прогоны RV1106')
+            tag = '_'.join(args.distance_runs) + '_rmse'
+            template = Path(__file__).with_name('vo_distance_report.html').read_text(encoding='utf-8')
+        else:
+            tag = args.run
+            result = load_views(tag)
+            data = result['views']
+            template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
+            template = template.replace('__HOST__', result['host']).replace('__METHOD__', result['note'])
+            template = template.replace('__FLIGHT__', result['flight'])
+    except ValueError as exc:
+        parser.error(str(exc))
     output = WORK_ROOT / ('reports/' + tag if tag else 'hybrid_6of6')
     output.mkdir(parents=True, exist_ok=True)
-    template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
     plotly = (Path(__file__).parent / 'vendor/plotly-2.35.2.min.js').read_text(encoding='utf-8')
-    template = template.replace('__HOST__', host).replace('__METHOD__', note)
-    page = template.replace('__FLIGHT__', flight.name).replace('__VIEWS__', json.dumps(
-        views, allow_nan=False, separators=(',', ':'))).replace('__PLOTLY__', plotly)
+    page = template.replace('__VIEWS__', json.dumps(
+        data, allow_nan=False, separators=(',', ':'))).replace('__PLOTLY__', plotly)
     report = output / 'index.html'
     report.write_text(page, encoding='utf-8')
     if args.web:
