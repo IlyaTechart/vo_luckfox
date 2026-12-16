@@ -13,6 +13,7 @@ VO и GPS только в начальной точке и по начально
 """
 import os
 import argparse
+import re
 from bisect import bisect_left
 import csv
 import json
@@ -31,9 +32,9 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from track_compare import read_flight  # noqa: E402
 from webui.flight_timing import interpolate, log_rows, measurement_time, recorded_frames  # noqa: E402
 
-DEFAULT_FLIGHT = ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200'  ##< Эталонный полный полёт.
-DECEMBER16_FLIGHT = ROOT / 'video/flights/2026-12-16_16-37-45__023_0101_1200'  ##< Запись с бортовым SCALED_IMU.
-DECEMBER4_FLIGHT = ROOT / 'video/flights/2026-12-04_15-59-01__003_0101_1201'  ##< Запись со шкалой времени от первой экспозиции.
+DEFAULT_FLIGHT = (ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200').resolve()  ##< Эталонный полный полёт.
+DECEMBER16_FLIGHT = (ROOT / 'video/flights/2026-12-16_16-37-45__023_0101_1200').resolve()  ##< Запись с бортовым SCALED_IMU.
+DECEMBER4_FLIGHT = (ROOT / 'video/flights/2026-12-04_15-59-01__003_0101_1201').resolve()  ##< Запись со шкалой времени от первой экспозиции.
 WORK_ROOT = ROOT / 'desktop/logs/goal_3pct'  ##< Папка кэша и результатов экспериментов (вне папки полёта).
 TARGET_PCT = 3.0  ##< Целевой порог ошибки положения (% от пути GPS).
 
@@ -651,6 +652,7 @@ def main():
     """@brief Точка входа CLI эталонного бенчмарка."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--flight', type=Path, default=DEFAULT_FLIGHT, help='Путь к эталонному полёту (только чтение)')
+    ap.add_argument('--mode', choices=('phase','klt','ccorr'), default='phase', help='Движок повтора')
     ap.add_argument('--where', choices=('pc', 'board'), default='pc', help='Где исполнять трекер: pc или board (RV1106)')
     ap.add_argument('--segment', default='all',
                     help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
@@ -666,6 +668,8 @@ def main():
         ap.error('--frame-ack применяется только с --where board')
     if args.pc_25fps and args.where != 'pc':
         ap.error('--pc-25fps применяется только с --where pc')
+    global WORK_ROOT
+    WORK_ROOT = ROOT / 'desktop/logs/klt_ccorr_dev'
     flight = args.flight.resolve()
     if not (flight / 'video.mp4').exists():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
@@ -697,21 +701,22 @@ def main():
 
     start_ord, end_ord = ordinal_range_for_segments(info, ['all'] if run_all else seg_keys, segments=segments)
 
+    options = ['--mode',args.mode,*overrides]
     stamp_str = time.strftime('%Y%m%d_%H%M%S')
-    tag = args.tag or f"{args.where}_{'all' if run_all else '-'.join(seg_keys)}_{stamp_str}"
+    tag = args.tag or f"{args.mode}_{args.where}_{'all' if run_all else '-'.join(seg_keys)}_{stamp_str}"
     out_dir = WORK_ROOT / 'runs' / tag
-    if out_dir.resolve().is_relative_to(flight):
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+',tag) or not out_dir.resolve().is_relative_to((WORK_ROOT / 'runs').resolve()):
         raise RuntimeError('Запрещена запись внутрь папки полёта')
     out_dir.mkdir(parents=True, exist_ok=True)
 
     gyro = prepare_gyro(flight, out_dir, info['capture_video_s'])
     board_host, board_ip = None, None
     if args.where == 'pc':
-        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides,
+        wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, options,
                                  gyro=gyro, pc_25fps=args.pc_25fps)
     else:
         wall_sec, board_host, board_ip = run_board_replay(
-            flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=args.port, gyro=gyro, frame_ack=args.frame_ack
+            flight, cache_dir, out_dir, start_ord, end_ord, options, port=args.port, gyro=gyro, frame_ack=args.frame_ack
         )
 
     with (out_dir / 'metric.csv').open(encoding='utf-8') as f:
@@ -749,6 +754,7 @@ def main():
     only_segs = [evaluated[k] for k in seg_keys]
     summary = {
         'tag': tag,
+        'mode': args.mode,
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
         'frame_ack': bool(board_host and args.frame_ack),
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',

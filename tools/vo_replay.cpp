@@ -14,6 +14,9 @@
  *   /userdata/bench/vo_replay vo.cfg meta.txt laser.txt --listen 9000 [--range A B] [-ключ значение ...]
  */
 #include "tracker.h"
+#ifdef BASE_KLT
+#include "klt.h"
+#endif
 #include "phase_masked.h"
 #include "phase_size.h"
 #include "phase_profile.h"
@@ -174,10 +177,12 @@ static void emit_csv(const MetricResult &r)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
         return 1;
     }
 
+    // Раздельные исполняемые файлы изолируют глобальные состояния полевых трекеров.
+    const char *mode = "phase";
     int listen_port = 0;
     bool frame_ack = false;
     bool pc_25fps = false;
@@ -188,7 +193,10 @@ int main(int argc, char **argv)
     std::vector<std::pair<std::string, std::string>> overrides;
 
     for (int i = 4; i < argc; i++) {
-        if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
+        if (!strcmp(argv[i], "--mode") && i+1 < argc) {
+            mode = argv[++i];
+            if (strcmp(mode,"phase") && strcmp(mode,"klt") && strcmp(mode,"ccorr")) return 1;
+        } else if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             listen_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--frame-ack") == 0) {
             frame_ack = true;
@@ -209,6 +217,19 @@ int main(int argc, char **argv)
         }
     }
 
+#if !defined(BASE_KLT) && !defined(BASE_CCORR)
+    if (strcmp(mode,"phase")) {
+        char file[4096];
+        ssize_t n = readlink("/proc/self/exe",file,sizeof(file)-1);
+        if (n<1 || n>=ssize_t(sizeof(file)-1)) return 2;
+        file[n] = 0;
+        std::string target = std::string(file)+"_"+mode;
+        execv(target.c_str(),argv);
+        perror(target.c_str());
+        return 2;
+    }
+#endif
+    fprintf(stderr,"MODE %s\n",mode);
     if (frame_ack && listen_port<=0) return 1;
     if (pc_25fps && listen_port > 0) return 1;
     std::ifstream cfg(argv[1]), laser(argv[3]);
@@ -252,6 +273,10 @@ int main(int argc, char **argv)
     const std::string &lens_str = is_imx290 ? lens_imx290 : lens_imx462;
     if (!(hfov > 0.0 && hfov < 180.0)) return 3;
 
+#if defined(BASE_KLT) || defined(BASE_CCORR)
+    ortho = undistort = false;
+#endif
+#ifndef BASE_KLT
     phase_ortho_lens = KltLens{};
     phase_rectify_lens = KltLens{};
     if (ortho) {
@@ -266,13 +291,17 @@ int main(int argc, char **argv)
         }
     }
 
+#else
+    // Детерминированный запуск исходного KLT без фонового конвейера камеры.
+    klt_params()->fill_async = 0;
+#endif
     const double focal = 960.0 / tan(hfov * CV_PI / 360.0);
     tracker_params()->imu_axes = ImuAxes::BodyFRD;
     tracker_reset();
     tracker_set_focal(focal);
 
     // predict_zncc=false, phase=true — штатный режим MetricTrack для фазовой корреляции.
-    MetricTrack metric(focal, false, true);
+    MetricTrack metric(focal, !strcmp(mode,"ccorr"), !strcmp(mode,"phase"));
     M01Reading reading{};
     M01History history{};
     auto read_laser = [&]() {
@@ -291,8 +320,10 @@ int main(int argc, char **argv)
     }
 
     cv::Mat gray(1080, 1920, CV_8UC1), mid, small;
+#ifndef BASE_KLT
     const cv::Size ortho_src_size = phase_source_size(gray.size(), tracker_params()->phase_width);
     const cv::Size regular_size = phase_copy_size(gray.size(), tracker_params()->phase_width);
+#endif
 
     int ordinal = 0, id = 0, valid = 0, epoch = 0, count = 0, processed = 0;
     double t = 0, roll = 0, pitch = 0, yaw = 0, height = 0, tilt_t = 0;
@@ -380,6 +411,9 @@ int main(int argc, char **argv)
         const cv::Rect spot = m01_spot(gray);
         prof.spot = phase_clock()-stamp;
         stamp = phase_clock();
+#ifdef BASE_KLT
+        tracker_update(gray,-1,t,valid ? &imu : nullptr,NAN,spot);
+#else
         if (ortho) {
             phase_resize_area(gray, small, ortho_src_size);
         } else {
@@ -393,6 +427,7 @@ int main(int argc, char **argv)
         }
         prof.resize = phase_clock()-stamp;
         phase_update_prepared(small, gray.size(), t, valid ? &imu : nullptr, spot);
+#endif
         const double elapsed_ms = monotonic_ms() - t0;
 
         const auto &s = *tracker_state();

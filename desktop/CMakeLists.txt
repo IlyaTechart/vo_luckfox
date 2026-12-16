@@ -174,3 +174,18 @@ target_include_directories(runtime_guard_test PRIVATE ${SRC}/vo ${SRC}/debug ${S
 target_link_libraries(runtime_guard_test ${OpenCV_LIBS})
 add_test(NAME runtime_guards COMMAND runtime_guard_test)
 set_tests_properties(runtime_guards PROPERTIES TIMEOUT 5)
+
+# Базовые программные реализации до переноса на общую ортосетку.
+add_executable(vo_replay_klt ../tools/vo_replay.cpp klt_cpu_only.cpp
+    ${SRC}/vo_klt/tracker.cpp ${SRC}/vo_klt/feature_grid.cpp ${SRC}/vo_klt/conditions.cpp
+    ${SRC}/vo_klt/motion.cpp ${SRC}/vo_klt/lens.cpp)
+target_compile_definitions(vo_replay_klt PRIVATE BASE_KLT)
+add_executable(vo_replay_ccorr ../tools/vo_replay.cpp ${SRC}/vo_phase/tracker.cpp
+    ${SRC}/vo_phase/phase_masked.cpp ${SRC}/vo_phase/ortho.cpp ${SRC}/vo_klt/lens.cpp ${SRC}/vo_ccorr/ccorr.cpp)
+target_compile_definitions(vo_replay_ccorr PRIVATE BASE_CCORR VO_USE_CCORR)
+foreach(t vo_replay_klt vo_replay_ccorr)
+    target_sources(${t} PRIVATE ${SRC}/vo/metric_track.cpp ${SRC}/hw/m01_scale.c ${SRC}/debug/overlay.cpp)
+    target_include_directories(${t} PRIVATE ${SRC}/vo_phase ${SRC}/vo_ccorr ${SRC}/vo_klt ${SRC}/vo ${SRC}/hw ${SRC}/debug ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(${t} PRIVATE ${OpenCV_LIBS} pthread)
+endforeach()
+add_dependencies(vo_replay vo_replay_klt vo_replay_ccorr)
