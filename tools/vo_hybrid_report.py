@@ -158,15 +158,18 @@ def load_views(tag, distance=False):
         dist = metric['dist']
         host = 'RV1106 · повтор по USB' if summary['where'].startswith('board') else 'ПК · повтор'
         gyro = 'SCALED_IMU' if flight == DECEMBER16_FLIGHT else 'IMU0'
+        preparation = ('ПК подготовил кадры 128×72 и границы пятна до отправки по USB. '
+                       if summary.get('usb128') else
+                       'Время от начала расчёта поправки до результата ФК включает уменьшение кадра. ')
         note = ('Координаты взяты из metric.csv без повторной коррекции. '
                 f'При расчёте использованы отсчёты {gyro} до текущей экспозиции включительно. '
-                'Время от начала расчёта поправки до результата ФК включает уменьшение кадра. '
+                f'{preparation}'
                 'Передача, расчёт метров и запись в замер не входят. '
                 'На активном участке среднее время %.2f мс, p95 %.2f мс.' %
                 (summary['segments']['FULL']['ms_mean'], summary['segments']['FULL']['ms_p95']))
         if 'pace' in summary:
             pace = summary['pace']
-            host = 'ПК · 25 кадров/с'
+            host += ' · 25 кадров/с'
             note += (f" Измеренная частота подачи {pace['fps']:.3f} кадра/с."
                      f" В 95% случаев опоздание старта не превышало {pace['late_p95_ms']:.3f} мс."
                      f" За пределы окна 40 мс вышло кадров за всю запись — {pace['missed_deadlines']}."

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """@file vo_benchmark.py
-@brief Эталонный бенчмарк точности VO (цель <= 3% от пройденного пути) на трёх записях декабря (ПК и плата RV1106).
+@brief Эталонный бенчмарк точности VO на декабрьских записях (ПК и плата RV1106).
 
-Строго read-only по отношению к папке полёта video/flights/2026-12-10_17-16-13__003_0101_1200.
+Исходные папки video/flights доступны только для чтения.
 Разбивает активный полёт на 6 последовательных участков по времени. На каждом участке совмещает
 VO и GPS только в начальной точке и по начальному курсу (масштаб = 1.0, без подгонки по участку).
 
@@ -407,7 +407,29 @@ def send_frames_with_ack(ff_cmd, ip, port, count):
                 dec.kill()
 
 
-def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000, gyro=None, frame_ack=False):
+def prepare_usb128(ff_cmd, out_dir, count):
+    """@brief Подготовить поток яркости и масок на ПК до запуска такта 25 Гц.
+    @param ff_cmd Полный декодер с адресом назначения в последнем аргументе.
+    @param out_dir Отдельный каталог повтора.
+    @param count Ожидаемое число экспозиций.
+    @return Проверенный файл пакетов Y128.
+    """
+    path = out_dir / 'frames.y128'
+    packer = ROOT / 'desktop/build/vo_replay'
+    with path.open('wb') as dst, subprocess.Popen([*ff_cmd[:-1], 'pipe:1'], stdout=subprocess.PIPE) as dec:
+        try:
+            subprocess.run([str(packer), '--pack-128'], stdin=dec.stdout, stdout=dst, check=True)
+        finally:
+            dec.stdout.close()
+        if dec.wait():
+            raise RuntimeError('Ошибка декодирования видео для Y128')
+    if path.stat().st_size != count * (128 * 72 + 24):
+        raise ValueError('Число пакетов Y128 расходится с индексом видео')
+    return path
+
+
+def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, port=9000, gyro=None,
+                     frame_ack=False, usb128=False):
     """@brief Выполнить аппаратный повтор на подключённой плате RV1106 по USB (TCP 9000).
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -418,6 +440,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     @param port TCP-порт передачи сырых кадров Y на плату.
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @param frame_ack Дожидаться обработки перед отправкой каждой следующей экспозиции.
+    @param usb128 Передавать готовые пакеты Y128 и выдерживать 25 Гц на плате.
     @return Кортеж (длительность с, SSH-хост платы, IP платы).
     """
     ctl = ROOT / 'scripts/board_ctl.sh'
@@ -456,6 +479,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
         *(['--gyro', '/userdata/bench/gyro.txt'] if gyro else []),
         '--listen', str(port),
         *(['--frame-ack'] if frame_ack else []),
+        *(['--usb-128'] if usb128 else []),
         '--range', str(start_ord), str(end_ord),
         *overrides,
     ])
@@ -469,6 +493,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
         '-threads', '1','-frames:v',str(end_ord-start_ord+1), '-f', 'rawvideo', f'tcp://{ip}:{port}',
     ]
 
+    packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1) if usb128 else None
     t0 = time.monotonic()
     with (out_dir / 'metric.csv').open('w', encoding='utf-8') as out_f, \
             (out_dir / 'replay.err').open('w', encoding='utf-8') as err_f:
@@ -489,7 +514,14 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
                 time.sleep(0.1)
             if not ready:
                 time.sleep(0.5)
-            if frame_ack:
+            if packets:
+                # Плата задаёт темп. Небольшая очередь сглаживает задержки USB.
+                with packets.open('rb') as src, socket.create_connection((ip, port), timeout=30) as conn:
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                    while block := src.read(65536):
+                        conn.sendall(block)
+                    conn.shutdown(socket.SHUT_WR)
+            elif frame_ack:
                 send_frames_with_ack(ff_cmd, ip, port, end_ord - start_ord + 1)
             else:
                 subprocess.run(ff_cmd, check=True)
@@ -640,7 +672,8 @@ def format_markdown_table(summary):
         lines.insert(3, f'- Подача кадров по USB {mode}')
     if 'pace' in summary:
         pace = summary['pace']
-        lines.insert(3, f"- ПК · {pace['fps']:.3f} кадра/с · p95 опоздания {pace['late_p95_ms']:.3f} мс"
+        platform = 'RV1106 · USB 128×72' if summary.get('usb128') else 'ПК'
+        lines.insert(3, f"- {platform} · {pace['fps']:.3f} кадра/с · p95 опоздания {pace['late_p95_ms']:.3f} мс"
                         f" · после срока следующего кадра завершено {pace['missed_deadlines']}")
     for key, m in summary['segments'].items():
         status = 'PASS' if m['pass_3pct'] else 'FAIL'
@@ -672,12 +705,15 @@ def main():
                     help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
     ap.add_argument('--tag', default='', help='Короткое имя прогона для папки логов')
     ap.add_argument('--frame-ack', action='store_true', help='Передавать следующий кадр по USB только после ответа платы')
+    ap.add_argument('--usb-128', action='store_true', help='ФК на плате с входом 128×72 и тактом 25 Гц')
     ap.add_argument('--pc-25fps', action='store_true', help='ПК, подача в ФК каждые 40 мс с исходными метками экспозиций')
     ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
     ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
                     help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
     args = ap.parse_args()
 
+    if args.usb_128 and (args.where != 'board' or args.mode != 'phase' or args.frame_ack):
+        ap.error('--usb-128 требует --where board --mode phase без --frame-ack')
     if args.frame_ack and args.where != 'board':
         ap.error('--frame-ack применяется только с --where board')
     if args.pc_25fps and args.where != 'pc':
@@ -750,7 +786,8 @@ def main():
                                  gyro=gyro, pc_25fps=args.pc_25fps)
     else:
         wall_sec, board_host, board_ip = run_board_replay(
-            flight, cache_dir, out_dir, start_ord, end_ord, options, port=args.port, gyro=gyro, frame_ack=args.frame_ack
+            flight, cache_dir, out_dir, start_ord, end_ord, options, port=args.port, gyro=gyro,
+            frame_ack=args.frame_ack, usb128=args.usb_128
         )
 
     with (out_dir / 'metric.csv').open(encoding='utf-8') as f:
@@ -791,6 +828,7 @@ def main():
         'mode': args.mode, 'legacy': args.legacy, 'spatial_only': not args.legacy and args.mode != 'phase',
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
         'frame_ack': bool(board_host and args.frame_ack),
+        'usb128': args.usb_128,
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
         'flight': flight.name,
         'ordinal_range': [start_ord, end_ord],
@@ -824,7 +862,7 @@ def main():
         elif pairs or not phase_pairs:
             raise RuntimeError('Нарушено разделение измерителей ФК и пространственных методов')
         summary['phase_pairs'] = phase_pairs
-    if args.pc_25fps:
+    if args.pc_25fps or args.usb_128:
         # Отделяем время подачи от запуска ffmpeg и закрытия файлов.
         with (out_dir / 'replay.err').open() as stream:
             stamps = np.array([line.split()[1:] for line in stream if line.startswith('PACE ')], dtype=float)

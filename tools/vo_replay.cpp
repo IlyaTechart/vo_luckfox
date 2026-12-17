@@ -5,7 +5,8 @@
  * Читает настройки из vo.cfg (плюс необязательные переопределения -ключ значение из командной строки),
  * расписание экспозиций и телеметрию контроллера из meta.txt, поток дальномера из laser.txt,
  * при наличии --gyro gyro.txt — время экспозиций и отсчёты IMU0
- * и сырые кадры яркости Y 1920x1080 из stdin либо по TCP (--listen ПОРТ на плате).
+ * и кадры яркости Y из stdin либо по TCP (--listen ПОРТ на плате).
+ * ПК: --pack-128 готовит поток 128×72 с областью пятна для --usb-128 на RV1106.
  * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
  *
  * Запуск на ПК:
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -87,10 +89,54 @@ static bool read_exact(int fd, unsigned char *dst, size_t size)
     size_t done = 0;
     while (done < size) {
         ssize_t n = read(fd, dst + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         done += (size_t)n;
     }
     return true;
+}
+
+enum { SMALL_MAGIC = 0x59313238 }; ///< Метка Y128. За ней номер в потоке и прямоугольник пятна.
+
+#if defined(VO_MULTI_REPLAY) && !defined(VO_REPLAY_DMA)
+/** @brief Уменьшить кадры до ортообработки тем же кодом, что и на борту.
+ * @return Ноль при полном вводе и выводе без ошибок. */
+static int pack_small()
+{
+    cv::Mat gray(1080,1920,CV_8UC1), small;
+    unsigned index=0;
+    cv::setNumThreads(1);
+    for (;;) {
+        const size_t bytes=fread(gray.data,1,gray.total(),stdin);
+        if (!bytes && feof(stdin) && !ferror(stdin)) break;
+        if (bytes!=gray.total()) return 6;
+        const cv::Rect spot=m01_spot(gray);
+        phase_resize_area(gray,small,{128,72});
+        const uint32_t head[]={htonl(SMALL_MAGIC),htonl(index++),htonl(spot.x),
+                               htonl(spot.y),htonl(spot.width),htonl(spot.height)};
+        if (fwrite(head,sizeof(head),1,stdout)!=1 ||
+            fwrite(small.data,small.total(),1,stdout)!=1) return 6;
+    }
+    return index && fflush(stdout)==0 ? 0 : 6;
+}
+#endif
+
+/** @brief Проверить порядковый номер и границы до передачи маски в ФК.
+ * @param fd Сокет или файл.
+ * @param index Номер кадра от начала потока.
+ * @param spot Маска в координатах 1920×1080.
+ * @param small Готовая яркость 128×72.
+ * @return Успех при полном корректном пакете. */
+static bool read_small(int fd, unsigned index, cv::Rect &spot, cv::Mat &small)
+{
+    uint32_t h[6];
+    if (!read_exact(fd,reinterpret_cast<unsigned char *>(h),sizeof(h))) return false;
+    for (auto &value : h) value=ntohl(value);
+    if (h[0]!=SMALL_MAGIC || h[1]!=index || h[2]>1920 || h[3]>1080 ||
+        h[4]>1920-h[2] || h[5]>1080-h[3]) return false;
+    spot=cv::Rect(h[2],h[3],h[4],h[5]);
+    small.create(72,128,CV_8UC1);
+    return read_exact(fd,small.data,small.total());
 }
 
 /**
@@ -193,6 +239,9 @@ static void emit_csv(const MetricResult &r)
  */
 int main(int argc, char **argv)
 {
+#if defined(VO_MULTI_REPLAY) && !defined(VO_REPLAY_DMA)
+    if (argc==2 && !strcmp(argv[1],"--pack-128")) return pack_small();
+#endif
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--legacy|--spatial-only] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
         return 1;
@@ -204,6 +253,7 @@ int main(int argc, char **argv)
     int listen_port = 0;
     bool frame_ack = false;
     bool pc_25fps = false;
+    bool usb_128 = false;
     double first_ms = 0;
     const char *gyro_path = nullptr;
     int start_ord = 0;
@@ -211,7 +261,8 @@ int main(int argc, char **argv)
     std::vector<std::pair<std::string, std::string>> overrides;
 
     for (int i = 4; i < argc; i++) {
-        if (!strcmp(argv[i],"--legacy")) legacy=true;
+        if (!strcmp(argv[i],"--usb-128")) usb_128=true;
+        else if (!strcmp(argv[i],"--legacy")) legacy=true;
         else if (!strcmp(argv[i],"--spatial-only")) spatial_only=true;
         else if (!strcmp(argv[i], "--mode") && i+1 < argc) {
             mode = argv[++i];
@@ -238,6 +289,7 @@ int main(int argc, char **argv)
     }
 
     if ((legacy || spatial_only) && !strcmp(mode,"phase")) return 1;
+    if (usb_128 && (legacy || frame_ack || pc_25fps || strcmp(mode,"phase"))) return 1;
     if (legacy && spatial_only) return 1;
 #if !defined(BASE_KLT) && !defined(BASE_CCORR)
 #ifdef VO_REPLAY_DMA
@@ -258,8 +310,11 @@ int main(int argc, char **argv)
     ortho_method()=!strcmp(mode,"klt") ? VO_KLT : !strcmp(mode,"ccorr") ? VO_CCORR : VO_PHASE;
 #ifdef VO_REPLAY_DMA
     csv=fdopen(dup(STDOUT_FILENO),"w");
-    if (!csv || dup2(STDERR_FILENO,STDOUT_FILENO)<0 || !replay_dma_open({1920,1080})) return 8;
-    atexit(replay_dma_close);
+    if (!csv || dup2(STDERR_FILENO,STDOUT_FILENO)<0) return 8;
+    if (!usb_128) {
+        if (!replay_dma_open({1920,1080})) return 8;
+        atexit(replay_dma_close);
+    }
     rve_lk_set_min_eig(40);
 #endif
 #endif
@@ -339,6 +394,7 @@ int main(int argc, char **argv)
     tracker_params()->imu_axes = ImuAxes::BodyFRD;
     tracker_reset();
     tracker_set_focal(focal);
+    if (usb_128 && (!ortho || tracker_params()->phase_width!=64)) return 3;
 
     // Резервная высота и прогноз пауз одинаковы для трёх современных режимов.
     MetricTrack metric(focal,legacy && !strcmp(mode,"ccorr"),!legacy,
@@ -422,12 +478,13 @@ int main(int argc, char **argv)
 
         if (ordinal == start_ord) g_min_emit_id = id;
 
-#ifdef VO_REPLAY_DMA
-        unsigned char *dst=replay_dma_begin();
-#else
+        cv::Rect spot;
         unsigned char *dst=gray.data;
+#ifdef VO_REPLAY_DMA
+        if (!usb_128) dst=replay_dma_begin();
 #endif
-        if (!dst || !read_exact(stream_fd,dst,gray.total())) {
+        if (usb_128 ? !read_small(stream_fd,processed,spot,small)
+                    : (!dst || !read_exact(stream_fd,dst,gray.total()))) {
             fprintf(stderr, "vo_replay: premature EOF on frame ordinal %d (id %d)\n", ordinal, id);
             fclose(meta);
             if (listen_port > 0) close(stream_fd);
@@ -436,7 +493,7 @@ int main(int argc, char **argv)
 
         // Декодируем заранее. План от первого кадра исключает накопление времени ФК и сна.
         // Для VO и датчиков сохраняем исходную t, включая разрывы в записи.
-        if (pc_25fps) {
+        if (pc_25fps || usb_128) {
             if (!processed) first_ms = monotonic_ms();
             const double due_ms = first_ms + 40.0 * processed;
             double left_ms;
@@ -450,7 +507,7 @@ int main(int argc, char **argv)
         prof = {};
         const double t0 = monotonic_ms();
 #ifdef VO_REPLAY_DMA
-        gray=replay_dma_finish();
+        if (!usb_128) gray=replay_dma_finish();
         if (gray.empty()) return 8;
 #endif
         double stamp = phase_clock();
@@ -459,14 +516,14 @@ int main(int argc, char **argv)
             tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, height) : 0;
         prof.heading = phase_clock()-stamp;
         stamp = phase_clock();
-        const cv::Rect spot = m01_spot(gray);
+        if (!usb_128) spot=m01_spot(gray);
         prof.spot = phase_clock()-stamp;
         stamp = phase_clock();
 #ifdef BASE_KLT
         tracker_update(gray,-1,t,valid ? &imu : nullptr,NAN,spot);
 #else
         if (ortho) {
-            phase_resize_area(gray, small, ortho_src_size);
+            if (!usb_128) phase_resize_area(gray, small, ortho_src_size);
         } else {
             // Двухступенчатое приближение RGA 1920x1080 -> 320x180 -> 64x36 (см. docs/flight_replay.md).
             if (regular_size.width == 64 && regular_size.height == 36) {
@@ -491,7 +548,7 @@ int main(int argc, char **argv)
                        gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi},
                       history, emit_csv);
         prof.metric = phase_clock()-stamp;
-        if (pc_25fps)
+        if (pc_25fps || usb_128)
             fprintf(stderr, "PACE %d %.6f %.6f\n", id, t0 - first_ms, monotonic_ms() - first_ms);
         phase_report(id);
         // ПК ждёт завершения обработки перед передачей следующей экспозиции.

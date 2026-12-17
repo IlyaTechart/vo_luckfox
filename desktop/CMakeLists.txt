@@ -155,6 +155,8 @@ foreach(service flight_controller rangefinder)
 endforeach()
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME phase_usb128 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/phase_usb128_test.py
+        $<TARGET_FILE:vo_replay>)
     add_test(NAME gyro_zero COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gyro_zero_test.py)
     add_executable(flight_bin_test flight_bin_test.c ${SRC}/record/record_io.c ${SRC}/record/flight_codec.c
         ${SRC}/record/record_writer.c ${SRC}/record/record_buffer.c)
