@@ -3,6 +3,7 @@
 Запуск из корня проекта после прогона <префикс>_<алгоритм>_<день>
 tools/webui/.venv/bin/python tools/vo_9runs_report.py --where board --tag solo
 Для двух записей 3 декабря используйте --where pc --dec03 --tag dec03.
+Для девяти аппаратных повторов и двух дополнительных ФК используйте --where board --with-dec03-phase.
 """
 import argparse
 import contextlib
@@ -124,8 +125,13 @@ def page(path, template, flights, where):
     payload = json.dumps(flights, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     text = template.replace('__HOST__', 'ПК' if where == 'pc' else 'RV1106')
     independent = any(r['spatial'] for f in flights.values() for r in f['runs'].values())
-    text = text.replace('__DETAIL__', 'ФК, KLT и CCORR независимо измеряют обе координаты сдвига. В KLT и CCORR вызовов ФК нет.' if independent
-                        else 'Показаны исходные методы без дополнительной взаимной проверки сдвига.')
+    detail = ('ФК, KLT и CCORR независимо измеряют обе координаты сдвига. В KLT и CCORR вызовов ФК нет.'
+              if independent else 'Показаны исходные методы без дополнительной взаимной проверки сдвига.')
+    if all(set(f['runs']) == {'phase'} for f in flights.values()):
+        detail = 'Обе координаты сдвига рассчитаны методом фазовой корреляции.'
+    elif any(set(f['runs']) == {'phase'} for f in flights.values()):
+        detail += ' Для записей от 3 декабря выполнена только ФК.'
+    text = text.replace('__DETAIL__', detail)
     text = text.replace('__FULL__', table(flights, ('FULL',))).replace('__ZONES__', table(flights, ZONES))
     path.write_text(text.replace('__FLIGHTS__', payload.replace('<', r'\u003c')), encoding='utf-8')
 
@@ -145,9 +151,9 @@ def render(flights, where, folder):
             views = {k: dict(v, series={mode: v['series'][mode]}) for k, v in flight['views'].items()}
             single = {day: dict(name=flight['name'], runs={mode: run}, views=views)}
             page(folder / f'report_{where}_{mode}_{day}.html', template, single, where)
-        if day in DECEMBER3_FLIGHTS:
+        if DECEMBER3_FLIGHTS.keys() & flights.keys():
             page(folder / f'{day}.html', template, {day: flight}, where)
-    path = folder / ('index.html' if set(flights) == set(DECEMBER3_FLIGHTS)
+    path = folder / ('index.html' if DECEMBER3_FLIGHTS.keys() & flights.keys()
                      else f'report_9runs_{where}.html')
     page(path, template, flights, where)
     return path
@@ -207,11 +213,16 @@ PASS требует одновременно RMSE и конечную ошибк
 
 def main():
     """@brief Сгенерировать отчёт только после проверки всех повторов серии. @return Ничего."""
-    parser = argparse.ArgumentParser(description='Траектории GPS и VO для трёх алгоритмов в трёх полётах')
+    parser = argparse.ArgumentParser(description='Траектории GPS и VO по аппаратным повторам или расчётам ПК')
     parser.add_argument('--where', choices=('pc', 'board'), required=True)
     parser.add_argument('--tag', default=None, help='Префикс каталогов <префикс>_<алгоритм>_<день>')
-    parser.add_argument('--dec03', action='store_true', help='Показать полёты 022 и 023 от 3 декабря')
+    series = parser.add_mutually_exclusive_group()
+    series.add_argument('--dec03', action='store_true', help='Показать полёты 022 и 023 от 3 декабря')
+    series.add_argument('--with-dec03-phase', action='store_true',
+                        help='Добавить к девяти прогонам на плате только ФК от 3 декабря')
     args = parser.parse_args()
+    if args.with_dec03_phase and args.where != 'board':
+        parser.error('--with-dec03-phase применяется к --where board')
     if args.dec03 and not args.tag:
         args.tag = 'dec03'
     if args.tag is None:
@@ -219,12 +230,18 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.tag):
         parser.error('Префикс должен быть именем без пути')
     flights = {day: {} for day in (DECEMBER3_FLIGHTS if args.dec03 else DAYS)}
+    if args.with_dec03_phase:
+        for day in DECEMBER3_FLIGHTS:
+            flights[day] = {}
     for day, flight in flights.items():
-        for mode in MODES:
+        modes = ('phase',) if args.with_dec03_phase and day in DECEMBER3_FLIGHTS else MODES
+        for mode in modes:
             load_run(args.tag, args.where, day, mode, flight)
     folder = WORK / 'public' / f'dec03_{args.where}' if args.dec03 else WORK
+    if args.with_dec03_phase:
+        folder = WORK / 'public' / 'usb17'
     report = render(flights, args.where, folder)
-    if args.where == 'board' and not args.dec03:
+    if args.where == 'board' and not args.dec03 and not args.with_dec03_phase:
         (WORK / 'report_9runs.html').write_bytes(report.read_bytes())
         md = TOOLS.parent / 'docs/research/klt_ccorr_9runs_board.md'
         md.write_text(markdown_report(flights, args.tag), encoding='utf-8')

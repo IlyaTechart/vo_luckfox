@@ -80,8 +80,7 @@ const labels={gps:'GPS',phase:'ФК',klt:'KLT',ccorr:'CCORR',overlay:'Все а�
 const colors={gps:'#146dc1',phase:'#c95a0b',klt:'#00816b',ccorr:'#804bb8'}; ///< Цвета совпадают на всех графиках.
 const zones=['S1','S2','S3','S4','S5','S6']; ///< Границы участков на активном маршруте.
 const days=Object.keys(flights).sort(); ///< Дни съёмки по порядку.
-const modes=Object.keys(flights[days[0]].runs); ///< Набор доступных алгоритмов.
-const state={day:days[0],mode:modes.length>1?'overlay':modes[0],zone:'FULL',index:0}; ///< Выбор страницы.
+const state={day:days[0],mode:'overlay',zone:'FULL',index:0}; ///< Выбор страницы.
 const options={responsive:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']}; ///< Управление Plotly.
 const axis={gridcolor:'#dce6ed',zerolinecolor:'#b6c7d3',automargin:true}; ///< Общая сетка.
 const base={font:{family:'system-ui, sans-serif',size:13,color:'#284961'},showlegend:false}; ///< Оформление графиков.
@@ -231,6 +230,15 @@ function errors(){
 /** @brief Обновить вид при выборе полёта, набора алгоритмов или интервала. */
 function draw(){
     const f=flights[state.day];
+    const modes=Object.keys(f.runs);
+    // В расширенной серии у полётов 022 и 023 есть только ФК.
+    if(get('modes').dataset.day!==state.day){
+        const choices=modes.length>1?['overlay',...modes]:modes;
+        if(!choices.includes(state.mode))state.mode=choices[0];
+        get('modes').replaceChildren();
+        buttons('modes','mode',choices.map(m=>[m,labels[m]]));
+        get('modes').dataset.day=state.day;
+    }
     view=f.views[state.zone];
     active=state.mode==='overlay'?modes:[state.mode];
     bounds=zones.filter(z=>['FULL','ALL',z].includes(state.zone)).map(z=>[z,nearest(view.t,f.views[z].t[0])]);
@@ -242,7 +250,7 @@ function draw(){
     get('name').textContent=f.name;
     get('source').textContent=active.map(m=>{
         const r=f.runs[m], p=r.spatial;
-        return r.tag+' · '+r.time+(p?' · принято пар '+p.valid+' из '+p.pairs+' · вызовов ФК '+p.phase_pairs:'');
+        return r.tag+' · '+r.host+' · '+r.time+(p?' · принято пар '+p.valid+' из '+p.pairs+' · вызовов ФК '+p.phase_pairs:'');
     }).join('   /   ');
     const hud=state.day.length===3 && state.zone!=='ALL';
     get('explain').textContent=time(view.t[0])+'–'+time(view.t.at(-1))+' · '+
@@ -265,7 +273,6 @@ function draw(){
 }
 
 buttons('days','day',days.map(day=>[day,day.length===3?'03.12 · '+day:day+'.12']));
-buttons('modes','mode',(modes.length>1?['overlay',...modes]:modes).map(m=>[m,labels[m]]));
 buttons('zones','zone',[['FULL','Весь маршрут'],...zones.map(z=>[z,z]),['ALL','Вся запись']]);
 get('seek').oninput=e=>selectPoint(nearest(view[get('axis').value],+e.target.value));
 get('axis').onchange=scale;
