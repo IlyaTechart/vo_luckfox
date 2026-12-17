@@ -1,7 +1,8 @@
 """@file vo_9runs_report.py
-@brief Собрать автономные графики и таблицы из девяти полных повторов.
+@brief Собрать автономные графики и таблицы из полных повторов.
 Запуск из корня проекта после прогона <префикс>_<алгоритм>_<день>
-tools/webui/.venv/bin/python tools/vo_9runs_report.py --where board --tag final
+tools/webui/.venv/bin/python tools/vo_9runs_report.py --where board --tag solo
+Для двух записей 3 декабря используйте --where pc --dec03 --tag dec03.
 """
 import argparse
 import contextlib
@@ -14,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 import vo_hybrid_report as hr
+from vo_benchmark import DECEMBER3_FLIGHTS
 
 TOOLS = Path(__file__).resolve().parent  ##< Каталог шаблона и локальной копии Plotly.
 WORK = TOOLS.parent / 'desktop/logs/klt_ccorr_dev'  ##< Единственная папка логов и страниц.
@@ -28,9 +30,9 @@ HEAD = ('Полёт', 'VO', 'Интервал', 'GPS, м', 'VO, м', 'Δ дли�
 
 def load_run(tag, where, day, mode, flight):
     """@brief Проверить происхождение повтора и объединить координаты с эталоном.
-    @param tag Общий префикс девяти каталогов.
+    @param tag Общий префикс каталогов.
     @param where Платформа pc или board.
-    @param day День декабря в виде двух цифр.
+    @param day День декабря либо идентификатор 022 или 023 для 03.12.
     @param mode Название алгоритма.
     @param flight Общая структура полёта, дополняется рядами очередного алгоритма.
     @return Ничего. При несовместимых шкалах построение прерывается.
@@ -38,7 +40,7 @@ def load_run(tag, where, day, mode, flight):
     name = f'{tag}_{mode}_{day}'
     run = WORK / 'runs' / name
     src = json.loads((run / 'summary.json').read_text(encoding='utf-8'))
-    if (src['tag'] != name or src['flight'] != DAYS[day].name or src['mode'] != mode or
+    if (src['tag'] != name or src['flight'] != {**DAYS, **DECEMBER3_FLIGHTS}[day].name or src['mode'] != mode or
             not src['where'].startswith(where)):
         raise ValueError(f'{name} не соответствует заказанному полёту, алгоритму или платформе')
     if not src.get('legacy'):
@@ -84,7 +86,8 @@ def rows(flights, intervals):
             for key in intervals:
                 s = views[key]['series'][mode]['stats']
                 pct = '—' if s['sample_pct'] is None else f"{s['sample_pct']:.2f}"
-                yield (f'{day}.12', mode, key, f"{s['gps_m']:.2f}", f"{s['vo_m']:.2f}",
+                label = f'03.12 · {day}' if day in DECEMBER3_FLIGHTS else f'{day}.12'
+                yield (label, mode, key, f"{s['gps_m']:.2f}", f"{s['vo_m']:.2f}",
                        f"{s['len_err_pct']:+.2f}", f"{s['rmse_m']:.2f} / {s['rmse_pct']:.2f}",
                        f"{s['end_err_m']:.2f} / {s['end_err_pct']:.2f}",
                        'PASS' if s['pass_3pct'] else 'FAIL', f'{passed}/6' if key == 'FULL' else '—',
@@ -114,7 +117,7 @@ def page(path, template, flights, where):
     """@brief Записать самодостаточную страницу с локальной Plotly.
     @param path Итоговое имя HTML.
     @param template Шаблон со встроенной библиотекой.
-    @param flights Все девять серий либо единственный повтор.
+    @param flights Сравниваемые полёты или единственный повтор.
     @param where Платформа.
     @return Ничего.
     """
@@ -142,7 +145,10 @@ def render(flights, where, folder):
             views = {k: dict(v, series={mode: v['series'][mode]}) for k, v in flight['views'].items()}
             single = {day: dict(name=flight['name'], runs={mode: run}, views=views)}
             page(folder / f'report_{where}_{mode}_{day}.html', template, single, where)
-    path = folder / f'report_9runs_{where}.html'
+        if day in DECEMBER3_FLIGHTS:
+            page(folder / f'{day}.html', template, {day: flight}, where)
+    path = folder / ('index.html' if set(flights) == set(DECEMBER3_FLIGHTS)
+                     else f'report_9runs_{where}.html')
     page(path, template, flights, where)
     return path
 
@@ -200,21 +206,25 @@ PASS требует одновременно RMSE и конечную ошибк
 
 
 def main():
-    """@brief Сгенерировать отчёт только после проверки всех девяти повторов. @return Ничего."""
+    """@brief Сгенерировать отчёт только после проверки всех повторов серии. @return Ничего."""
     parser = argparse.ArgumentParser(description='Траектории GPS и VO для трёх алгоритмов в трёх полётах')
     parser.add_argument('--where', choices=('pc', 'board'), required=True)
     parser.add_argument('--tag', default=None, help='Префикс каталогов <префикс>_<алгоритм>_<день>')
+    parser.add_argument('--dec03', action='store_true', help='Показать полёты 022 и 023 от 3 декабря')
     args = parser.parse_args()
+    if args.dec03 and not args.tag:
+        args.tag = 'dec03'
     if args.tag is None:
         args.tag='auto' if args.where=='pc' else 'solo'
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.tag):
         parser.error('Префикс должен быть именем без пути')
-    flights = {day: {} for day in DAYS}
+    flights = {day: {} for day in (DECEMBER3_FLIGHTS if args.dec03 else DAYS)}
     for day, flight in flights.items():
         for mode in MODES:
             load_run(args.tag, args.where, day, mode, flight)
-    report = render(flights, args.where, WORK)
-    if args.where == 'board':
+    folder = WORK / 'public' / f'dec03_{args.where}' if args.dec03 else WORK
+    report = render(flights, args.where, folder)
+    if args.where == 'board' and not args.dec03:
         (WORK / 'report_9runs.html').write_bytes(report.read_bytes())
         md = TOOLS.parent / 'docs/research/klt_ccorr_9runs_board.md'
         md.write_text(markdown_report(flights, args.tag), encoding='utf-8')

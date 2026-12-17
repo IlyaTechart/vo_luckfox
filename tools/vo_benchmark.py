@@ -36,6 +36,11 @@ from webui.flight_timing import interpolate, log_rows, measurement_time, recorde
 DEFAULT_FLIGHT = (ROOT / 'video/flights/2026-12-10_17-16-13__003_0101_1200').resolve()  ##< Эталонный полный полёт.
 DECEMBER16_FLIGHT = (ROOT / 'video/flights/2026-12-16_16-37-45__023_0101_1200').resolve()  ##< Запись с бортовым SCALED_IMU.
 DECEMBER4_FLIGHT = (ROOT / 'video/flights/2026-12-04_15-59-01__003_0101_1201').resolve()  ##< Запись со шкалой времени от первой экспозиции.
+DECEMBER3_FLIGHTS = {
+    '022': (ROOT / 'video/flights/2026-12-03_15-41-11__022_0101_1200').resolve(),
+    '023': (ROOT / 'video/flights/2026-12-03_15-58-48__023_0101_1200').resolve(),
+}  ##< Полёты с привязанными журналами ArduPilot 52 и 53 вне папки видео.
+CAPTURE_CLOCK_FLIGHTS = (DECEMBER4_FLIGHT, *DECEMBER3_FLIGHTS.values())  ##< Шкала от первой экспозиции.
 WORK_ROOT = ROOT / 'desktop/logs/goal_3pct'  ##< Папка кэша и результатов экспериментов (вне папки полёта).
 TARGET_PCT = 3.0  ##< Целевой порог ошибки положения (% от пути GPS).
 
@@ -164,14 +169,14 @@ def ensure_flight_cache(flight):
 
 
 def december4_schedule(flight, info):
-    """@brief Восстановить шкалу и шесть участков отчёта RV1106 от 4 декабря.
+    """@brief Восстановить шкалу и шесть участков движения по времени экспозиций.
     @param flight Каталог полёта с индексом исходного видео.
     @param info Сведения об экспозициях из кэша повтора.
     @return Обновлённая шкала кадров и интервалы движения.
     """
     ns = np.array([int(r['capture_ns']) for r in log_rows(flight / 'video_index.csv')])
     if len(ns) != info['captures'] or not len(ns) or np.any(np.diff(ns) <= 0):
-        raise ValueError('Нарушена последовательность экспозиций 4 декабря')
+        raise ValueError('Нарушена последовательность экспозиций в video_index.csv')
     # Старый HTML содержит лишь общую часть треков. Гироскопу нужна вся шкала.
     origin = ns[0] * 1e-9
     times = (ns - ns[0]) * 1e-9
@@ -180,14 +185,14 @@ def december4_schedule(flight, info):
     if len(motion) < 2 or not 0 <= motion[0] < motion[-1] <= times[-1]:
         raise ValueError('Невозможно определить интервал движения по HUD')
     cuts = np.linspace(motion[0], motion[-1], 7)
-    segments = {f'S{i+1}': (a, b, 'Равные интервалы движения 4 декабря')
+    segments = {f'S{i+1}': (a, b, 'Равные интервалы движения по HUD')
                 for i, (a, b) in enumerate(zip(cuts, cuts[1:]))}
     return dict(info, origin_t=origin, capture_video_s=times.tolist(),
                 rot_real=1.0, rot_imag=0.0), segments
 
 
 def december4_reference(flight, info):
-    """@brief Загрузить 3D-фиксации для оценки готовой траектории 4 декабря.
+    """@brief Загрузить 3D-фиксации для оценки готовой траектории от первой экспозиции.
     @param flight Каталог записи.
     @param info Шкала времени от первой экспозиции.
     @return Координаты в метрах и время на шкале исходного видео.
@@ -294,7 +299,13 @@ def prepare_gyro(flight, out_dir, times):
     @param times Время экспозиций на шкале видео, с.
     @return Путь к потоку гироскопа либо None для старых полётов.
     """
-    source = flight / 'flight_controller/imu.csv'
+    if flight.resolve() in DECEMBER3_FLIGHTS.values():
+        # Журналы 52 и 53 привязаны к конкретным записям под полными именами.
+        source = ROOT / 'desktop/logs/fc_20261203' / flight.name / 'flight_controller/imu.csv'
+        if not source.is_file():
+            raise FileNotFoundError(f'Отсутствует привязанный IMU0 для повтора {source}')
+    else:
+        source = flight / 'flight_controller/imu.csv'
     if not source.exists():
         if (flight / 'imu.csv').is_file() and (flight / 'video_index.csv').is_file():
             return prepare_scaled_gyro(flight, out_dir, times)
@@ -683,9 +694,9 @@ def main():
         raise FileNotFoundError(f'В папке полёта не найден video.mp4: {flight}')
 
     cache_dir, info = ensure_flight_cache(flight)
-    dec4 = flight.name == DECEMBER4_FLIGHT.name
+    capture_clock = flight in CAPTURE_CLOCK_FLIGHTS
     segments = SEGMENTS
-    if dec4:
+    if capture_clock:
         info, segments = december4_schedule(flight, info)
 
     if flight.name == DECEMBER16_FLIGHT.name:
@@ -702,7 +713,7 @@ def main():
         run_all = False
 
     # В старом профиле от 4 декабря ещё нет ключей орто-ФК.
-    overrides = ['-phase-ortho', '1', '-phase-undistort', '1'] if dec4 else []
+    overrides = ['-phase-ortho', '1', '-phase-undistort', '1'] if capture_clock else []
     for k, v in args.set:
         key = k if k.startswith('-') else f'-{k}'
         overrides.extend([key, v])
@@ -756,7 +767,7 @@ def main():
     vo_modes = np.array([int(r['mode']) for r in rows])
     vo_ms = np.array([float(r['ms']) for r in rows])
 
-    board_data = december4_reference(flight, info) if dec4 else json.JSONDecoder().raw_decode(
+    board_data = december4_reference(flight, info) if capture_clock else json.JSONDecoder().raw_decode(
         (flight / 'track_compare.html').read_text(encoding='utf-8').split('const D = ', 1)[1]
     )[0]
 

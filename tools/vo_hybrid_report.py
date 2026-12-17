@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vo_benchmark import (DECEMBER4_FLIGHT, DECEMBER16_FLIGHT, DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT,
+from vo_benchmark import (CAPTURE_CLOCK_FLIGHTS, DECEMBER4_FLIGHT, DECEMBER16_FLIGHT, DEFAULT_FLIGHT, SEGMENTS, WORK_ROOT,
                           december4_reference, december4_schedule, december16_schedule, evaluate_segment)
 from webui.flight_timing import log_rows
 
@@ -73,13 +73,17 @@ def make_view(board, track, start, end, distance=False):
     clock = board['t']
     frames = np.r_[start, video[(video > start) & (video < end)], end]
     gps_time = np.interp(board['gt'], clock, video)
-    times = np.union1d(frames, gps_time[(gps_time > start) & (gps_time < end)])
-    gps = np.interp(times, gps_time, np.asarray(board['gx']) + 1j * np.asarray(board['gy']))
-    gps -= gps[0]
+    # За границей видео несколько GPS-фиксаций могут получить время последнего кадра.
+    # Как у судьи, сначала ограничиваем ломаную GPS, затем добавляем узлы кадров.
+    gps_grid = np.r_[start, gps_time[(gps_time > start) & (gps_time < end)], end]
+    gps_xy = np.asarray(board['gx']) + 1j * np.asarray(board['gy'])
+    nodes = np.interp(gps_grid, gps_time, gps_xy)
+    times = np.union1d(frames, gps_grid)
+    gps = np.interp(times, gps_grid, nodes - nodes[0])
     vo = np.interp(np.interp(frames, video, clock), track[0], track[1])
     vo -= vo[0]
     # В отчёте судьи угол округлён. Используем те же исходные точки для точного поворота.
-    ref = gps[np.searchsorted(times, frames)]
+    ref = np.interp(frames, gps_time, gps_xy) - nodes[0]
     i = np.flatnonzero((frames >= start + 1) & (abs(ref) >= 5) & (abs(vo) >= 5))[0]
     vo = np.interp(times, frames, vo * np.exp(1j * np.angle(ref[i] / vo[i])))
     err = abs(vo - gps)
@@ -129,17 +133,15 @@ def load_views(tag, distance=False):
     flight = DEFAULT_FLIGHT
     if tag:
         summary = json.loads((run / 'summary.json').read_text(encoding='utf-8'))
-        if summary['flight'] == DECEMBER4_FLIGHT.name:
-            flight = DECEMBER4_FLIGHT
-        elif summary['flight'] == DECEMBER16_FLIGHT.name:
-            flight = DECEMBER16_FLIGHT
+        options = {f.name: f for f in (*CAPTURE_CLOCK_FLIGHTS, DECEMBER16_FLIGHT, DEFAULT_FLIGHT)}
+        flight = options[summary['flight']]
     cache = WORK_ROOT / '_cache' / flight.name
     info = json.loads((cache / 'timeline.json').read_text(encoding='utf-8'))
     segments = SEGMENTS
     if flight == DECEMBER16_FLIGHT:
         segments = december16_schedule()
     overrides = []
-    if flight == DECEMBER4_FLIGHT:
+    if flight in CAPTURE_CLOCK_FLIGHTS:
         info, segments = december4_schedule(flight, info)
         overrides = ['-phase-ortho', '1', '-phase-undistort', '1']
     metric = np.genfromtxt(run / 'metric.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
@@ -155,7 +157,7 @@ def load_views(tag, distance=False):
         xy -= xy[0]
         dist = metric['dist']
         host = 'RV1106 · повтор по USB' if summary['where'].startswith('board') else 'ПК · повтор'
-        gyro = 'SCALED_IMU' if not (flight / 'flight_controller/imu.csv').is_file() else 'IMU0'
+        gyro = 'SCALED_IMU' if flight == DECEMBER16_FLIGHT else 'IMU0'
         note = ('Координаты взяты из metric.csv без повторной коррекции. '
                 f'При расчёте использованы отсчёты {gyro} до текущей экспозиции включительно. '
                 'Время от начала расчёта поправки до результата ФК включает уменьшение кадра. '
@@ -179,7 +181,7 @@ def load_views(tag, distance=False):
     track = metric['t'] - info['origin_t'], xy, dist, metric['mode'], metric['ms']
 
     # GPS нужен лишь для оценки уже готового маршрута.
-    if flight == DECEMBER4_FLIGHT:
+    if flight in CAPTURE_CLOCK_FLIGHTS:
         board = december4_reference(flight, info)
     else:
         html = (flight / 'track_compare.html').read_text(encoding='utf-8')

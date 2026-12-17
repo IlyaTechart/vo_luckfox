@@ -244,10 +244,12 @@ function draw(){
         const r=f.runs[m], p=r.spatial;
         return r.tag+' · '+r.time+(p?' · принято пар '+p.valid+' из '+p.pairs+' · вызовов ФК '+p.phase_pairs:'');
     }).join('   /   ');
+    const hud=state.day.length===3 && state.zone!=='ALL';
     get('explain').textContent=time(view.t[0])+'–'+time(view.t.at(-1))+' · '+
         (state.zone==='ALL'?'Вся общая запись, включая стоянки. Вне зачёта.':
          state.zone==='FULL'?'Единый старт и начальное направление на всём активном маршруте.':
-         'Отдельное совмещение старта и направления на выбранном участке.')+' Масштаб 1:1.';
+         'Отдельное совмещение старта и направления на выбранном участке.')+' Масштаб 1:1.'+
+        (hud?' Интервал от первой до последней отметки HUD со скоростью от 1 м/с разбит на шесть равных частей по времени.':'');
     const rows=active.map(m=>{
         const s=view.series[m].stats;
         const cells=[labels[m],fmt(s.gps_m),fmt(s.vo_m),fmt(s.rmse_m)+' / '+fmt(s.rmse_pct),
@@ -262,7 +264,7 @@ function draw(){
     errors();
 }
 
-buttons('days','day',days.map(day=>[day,day+'.12']));
+buttons('days','day',days.map(day=>[day,day.length===3?'03.12 · '+day:day+'.12']));
 buttons('modes','mode',(modes.length>1?['overlay',...modes]:modes).map(m=>[m,labels[m]]));
 buttons('zones','zone',[['FULL','Весь маршрут'],...zones.map(z=>[z,z]),['ALL','Вся запись']]);
 get('seek').oninput=e=>selectPoint(nearest(view[get('axis').value],+e.target.value));
