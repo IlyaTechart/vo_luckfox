@@ -30,6 +30,11 @@ th{font-weight:550;background:#f4f8fb;color:#45647a}td,th{padding:9px 12px;borde
 summary{cursor:pointer}
 .key{display:inline-block;background:var(--color);height:3px;width:24px;vertical-align:middle;margin-right:6px}
 #legend{display:flex;gap:16px;flex-wrap:wrap}#legend span{white-space:nowrap}
+#overview button{font-size:14px;padding:4px 10px}
+#overview td:first-child,#overview th:first-child{text-align:left}
+#overview tr.current{background:#ecf6fc}
+#overview .ok{color:#08734f;font-weight:600}
+#overview .bad{color:#af440c;font-weight:600}
 @media(max-width:700px){body{font-size:14px}section,details,.controls{padding:10px}button{padding:7px 9px}#cursor{font-size:12px;gap:1px 10px}.controls{position:static}}
 </style>
 <script>__PLOTLY__</script>
@@ -40,6 +45,8 @@ summary{cursor:pointer}
 <div class="row"><h1>GPS и визуальная одометрия</h1><div class="choices" id="days"></div></div>
 <div class="tag">__HOST__ · <span id="name"></span></div>
 </header>
+<section id="overview" hidden><h2>ФК и GPS · активные маршруты</h2><div class="scroll"></div>
+<small>Нажмите на полёт для просмотра. Точность и время расчёта приведены для активного маршрута. За всю запись показаны средний FPS, максимальное опоздание старта относительно сетки 25 Гц и число кадров, завершённых позже конца своего интервала в 40 мс. Опоздавший кадр учитывается в траектории.</small></section>
 <div class="row"><div class="choices" id="modes"></div><nav id="zones" aria-label="Интервал"></nav></div>
 <p class="note">__DETAIL__</p>
 <p id="explain" class="note"></p>
@@ -108,6 +115,30 @@ function buttons(id,field,items){
         btn.value=key;
         btn.onclick=()=>{if(state[field]!==key){state[field]=key;if(field!=='mode')state.index=0;draw();}};
         get(id).appendChild(btn);
+    }
+}
+
+/** @brief Показать сводку ФК только для серии с измеренным тактом USB 128×72. */
+function overview(){
+    if(!days.every(d=>flights[d].runs.phase?.usb128 && flights[d].runs.phase.pace))return;
+    const rows=days.map(d=>{
+        const f=flights[d],r=f.runs.phase,s=f.views.FULL.series.phase.stats;
+        const pass=zones.filter(z=>f.views[z].series.phase.stats.pass_3pct).length;
+        const name=d.length===3?'03.12 · '+d:d+'.12';
+        const cells=[fmt(s.gps_m),fmt(s.vo_m),fmt(s.rmse_m)+' / '+fmt(s.rmse_pct),
+            fmt(s.end_err_m)+' / '+fmt(s.end_err_pct)];
+        return '<tr data-day="'+d+'"><td><button value="'+d+'">'+name+'</button></td>'+
+            cells.map(v=>'<td>'+v+'</td>').join('')+
+            '<td class="'+(pass===6?'ok':'bad')+'">'+pass+'/6</td>'+
+            '<td>'+fmt(s.ms_mean)+' / '+fmt(s.ms_p95)+'</td><td>'+fmt(r.pace.fps)+'</td>'+
+            '<td>'+fmt(r.pace.late_max_ms)+'</td><td>'+r.pace.missed_deadlines+' / '+r.frames+'</td></tr>';
+    });
+    const head=['Полёт','GPS, м','ФК, м','RMSE, м / %','В конце, м / %','S1–S6','Среднее / p95, мс','FPS','Задержка старта, мс','Позже срока'];
+    get('overview').hidden=false;
+    get('overview').querySelector('.scroll').innerHTML='<table><thead><tr>'+
+        head.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+    for(const b of get('overview').querySelectorAll('button')){
+        b.onclick=()=>{state.day=b.value; state.index=0; state.zone='FULL'; draw()};
     }
 }
 
@@ -230,6 +261,10 @@ function errors(){
 /** @brief Обновить вид при выборе полёта, набора алгоритмов или интервала. */
 function draw(){
     const f=flights[state.day];
+    for(const row of get('overview').querySelectorAll('tr[data-day]')){
+        row.classList.toggle('current',row.dataset.day===state.day);
+        row.querySelector('button').setAttribute('aria-pressed',String(row.dataset.day===state.day));
+    }
     const modes=Object.keys(f.runs);
     // В расширенной серии у полётов 022 и 023 есть только ФК.
     if(get('modes').dataset.day!==state.day){
@@ -272,6 +307,7 @@ function draw(){
     errors();
 }
 
+overview();
 buttons('days','day',days.map(day=>[day,day.length===3?'03.12 · '+day:day+'.12']));
 buttons('zones','zone',[['FULL','Весь маршрут'],...zones.map(z=>[z,z]),['ALL','Вся запись']]);
 get('seek').oninput=e=>selectPoint(nearest(view[get('axis').value],+e.target.value));

@@ -4,6 +4,7 @@
 tools/webui/.venv/bin/python tools/vo_9runs_report.py --where board --tag solo
 Для двух записей 3 декабря используйте --where pc --dec03 --tag dec03.
 Для девяти аппаратных повторов и двух дополнительных ФК используйте --where board --with-dec03-phase.
+Для пяти полётов только с ФК используйте --where board --usb-128.
 """
 import argparse
 import contextlib
@@ -55,7 +56,8 @@ def load_run(tag, where, day, mode, flight):
     flight['name'] = data['flight']
     flight.setdefault('runs', {})[mode] = dict(
         tag=name, host=src['where'], time=src['timestamp'], spatial=src.get('spatial'),
-        frames=src['processed_frames'], seconds=src['wall_sec'])
+        frames=src['processed_frames'], seconds=src['wall_sec'],
+        usb128=src.get('usb128', False), pace=src.get('pace'))
     views = flight.setdefault('views', {})
     for key in ('FULL', *ZONES, 'ALL'):
         v = data['views'][key]
@@ -129,6 +131,11 @@ def page(path, template, flights, where):
               if independent else 'Показаны исходные методы без дополнительной взаимной проверки сдвига.')
     if all(set(f['runs']) == {'phase'} for f in flights.values()):
         detail = 'Обе координаты сдвига рассчитаны методом фазовой корреляции.'
+        if all(f['runs']['phase']['usb128'] for f in flights.values()):
+            detail = ('ПК уменьшает кадр до 128×72 и находит пятно лазера. '
+                      'RV1106 выполняет ортопроекцию, ФК 64×36 и расчёт перемещения. '
+                      'Время обработки на плате исключает подготовку на ПК и передачу по USB. '
+                      'FPS измерен по стартам расчёта на плате за всю запись.')
     elif any(set(f['runs']) == {'phase'} for f in flights.values()):
         detail += ' Для записей от 3 декабря выполнена только ФК.'
     text = text.replace('__DETAIL__', detail)
@@ -218,9 +225,14 @@ def main():
     parser.add_argument('--tag', default=None, help='Префикс каталогов <префикс>_<алгоритм>_<день>')
     series = parser.add_mutually_exclusive_group()
     series.add_argument('--dec03', action='store_true', help='Показать полёты 022 и 023 от 3 декабря')
+    series.add_argument('--usb-128', action='store_true', help='Пять аппаратных повторов ФК 128×72')
     series.add_argument('--with-dec03-phase', action='store_true',
                         help='Добавить к девяти прогонам на плате только ФК от 3 декабря')
     args = parser.parse_args()
+    if args.usb_128:
+        if args.where != 'board':
+            parser.error('--usb-128 требует --where board')
+        args.tag = args.tag or 'usb128'
     if args.with_dec03_phase and args.where != 'board':
         parser.error('--with-dec03-phase применяется к --where board')
     if args.dec03 and not args.tag:
@@ -230,13 +242,20 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.tag):
         parser.error('Префикс должен быть именем без пути')
     flights = {day: {} for day in (DECEMBER3_FLIGHTS if args.dec03 else DAYS)}
-    if args.with_dec03_phase:
+    if args.with_dec03_phase or args.usb_128:
         for day in DECEMBER3_FLIGHTS:
             flights[day] = {}
     for day, flight in flights.items():
-        modes = ('phase',) if args.with_dec03_phase and day in DECEMBER3_FLIGHTS else MODES
+        phase_only = args.usb_128 or (args.with_dec03_phase and day in DECEMBER3_FLIGHTS)
+        modes = ('phase',) if phase_only else MODES
         for mode in modes:
             load_run(args.tag, args.where, day, mode, flight)
+            run = flight['runs'][mode]
+            if args.usb_128 and not (run['usb128'] and run['pace']):
+                raise ValueError(f'Нет подтверждения USB 128×72 и такта платы для {day}')
+    if args.usb_128:
+        print(render(dict(sorted(flights.items())), args.where, WORK / 'public/phase128'))
+        return
     folder = WORK / 'public' / f'dec03_{args.where}' if args.dec03 else WORK
     if args.with_dec03_phase:
         folder = WORK / 'public' / 'usb17'
