@@ -7,7 +7,7 @@
  * при наличии --gyro gyro.txt — время экспозиций и отсчёты IMU0
  * и кадры яркости Y из stdin либо по TCP (--listen ПОРТ на плате).
  * ПК: --pack-128 готовит поток 128×72 с областью пятна для --usb-128 на RV1106.
- * Для исследования на ПК добавьте --gyro gyro.txt и --phase-study heading|position|both.
+ * Для исследования на ПК и RV1106 добавьте --gyro gyro.txt и --phase-study heading|position|both.
  * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
  *
  * Запуск на ПК:
@@ -67,7 +67,7 @@ struct FrameOptical {
     double noise = 0; ///< Вес штатной оценки положения в эксперименте.
 };
 
-static bool position_study=false; ///< Включено только явным параметром ПК-стенда.
+static bool position_study=false; ///< Включено только явным параметром стенда.
 static PhasePosition position_history; ///< История только выходных координат.
 static std::deque<std::pair<int, FrameOptical>> g_opt_queue; ///< Очередь оптических величин по id экспозиции (MetricTrack буферизует шаги в ожидании лазера).
 static int g_min_emit_id = -1; ///< Минимальный id кадра для печати в stdout при частичном прогоне --range.
@@ -307,7 +307,7 @@ int main(int argc, char **argv)
     }
 
     if ((legacy || spatial_only) && !strcmp(mode,"phase")) return 1;
-    if ((heading_study || position_study) && (listen_port || usb_128 || strcmp(mode,"phase") || !gyro_path))
+    if ((heading_study || position_study) && (strcmp(mode,"phase") || !gyro_path))
         return 1;
     if (usb_128 && (legacy || frame_ack || pc_25fps || strcmp(mode,"phase"))) return 1;
     if (legacy && spatial_only) return 1;

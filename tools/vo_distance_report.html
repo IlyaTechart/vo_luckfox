@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ru">
 <!-- @file vo_distance_report.html
-     @brief Два аппаратных повтора. Собрать через vo_hybrid_report.py --distance-runs ИМЯ1 ИМЯ2. -->
+     @brief Аппаратные повторы. Собрать через vo_hybrid_report.py --distance-runs ИМЯ1 ИМЯ2 … -->
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -20,6 +20,13 @@ small,.hint,footer,p{font-size:14px;color:var(--sub)}
 p{margin:5px 0}
 a{color:#095f95;text-underline-offset:4px}
 nav a{font-size:15px;font-weight:600}
+.overview{overflow-x:auto;background:white;border:1px solid var(--line);border-radius:12px;margin-top:16px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th,td{padding:9px 14px;text-align:right}
+th{background:#e9f1f7;color:#355369}
+td{border-top:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+tbody tr:hover{background:#f6fafe}
 article{margin:22px 0 32px;border-radius:16px;background:white;border:1px solid var(--line);padding:20px 24px;scroll-margin:12px}
 .badge{font-size:14px;font-weight:600;border-radius:22px;color:#096847;background:#e0f6ed;padding:5px 14px}
 .warn{background:#fff1da;color:#93460a}
@@ -67,6 +74,11 @@ details{margin-top:15px;color:var(--sub);font-size:14px}summary{cursor:pointer}
 <header><div><small>RV1106 · Бортовые прогоны по USB · Орто-ФК 64×36</small>
 <h1>GPS и VO · Ошибка положения по пути</h1></div>
 <nav aria-label="Перейти к полёту"></nav></header>
+<div class="overview">
+<table aria-label="Все полёты от начала S1 до конца S6">
+<thead><tr><th>Полёт · FULL</th><th>Путь GPS</th><th>RMSE</th><th>В конце</th><th>p95 ФК</th><th>Зоны ≤ 3%</th></tr></thead>
+<tbody></tbody></table>
+</div>
 <p>Двигайте ползунок или щёлкните по кривой. Метки на траектории покажут, где находились GPS и VO в выбранный момент.</p>
 <div id="runs"></div>
 <footer>RMSE учитывает всю историю от старта выбранного интервала. Для каждого момента квадрат расстояния между GPS и VO усредняется по времени, затем из среднего извлекается корень. По горизонтали отложена длина пути GPS. При стоянке время идёт, а путь может оставаться прежним.</footer>
@@ -124,16 +136,23 @@ function mount(run,n){
   const panel=document.querySelector('#panel').content.firstElementChild.cloneNode(true);
   const get=selector=>panel.querySelector(selector);
   const date=new Date(run.flight.slice(0,10)+'T00:00:00Z');
-  const day=date.toLocaleDateString('ru-RU',{day:'numeric',month:'long',timeZone:'UTC'});
+  const day=date.toLocaleDateString('ru-RU',{day:'numeric',month:'long',timeZone:'UTC'})+
+    ' · '+run.flight.slice(11,19).replaceAll('-',':');
   panel.id='flight-'+(n+1);
   document.querySelector('#runs').append(panel);
   const link=document.createElement('a');
   link.href='#'+panel.id;link.textContent=day;
   document.querySelector('nav').append(link);
-  get('h2').textContent=day+' '+date.getUTCFullYear();
-  get('.id').textContent=run.flight;
+  get('h2').textContent=day;
+  get('.id').textContent=[run.flight,run.method].filter(Boolean).join(' · ');
   const views=run.views,keys=Object.keys(views),zones=keys.filter(k=>k.startsWith('S'));
   const passed=zones.filter(k=>views[k].stats.pass_3pct).length;
+  const row=document.querySelector('.overview tbody').insertRow(),full=views.FULL.stats;
+  row.insertCell().append(link.cloneNode(true));
+  for(const value of [meters(full.gps_m),meters(full.rmse_m)+' · '+fmt(full.rmse_pct)+'%',
+    meters(full.end_err_m)+' · '+fmt(full.end_err_pct)+'%',fmt(full.ms_p95)+' мс',passed+' / '+zones.length]){
+    row.insertCell().textContent=value;
+  }
   get('.badge').textContent=passed+' из '+zones.length+' зон в пределах 3%';
   get('.badge').classList.toggle('warn',passed<zones.length);
   const map=get('.map'),curve=get('.curve'),slider=get('input'),windowSize=get('select');
@@ -181,7 +200,9 @@ function mount(run,n){
     const labels=t.map(stamp);
     for(const btn of get('.views').children)btn.setAttribute('aria-pressed',btn.dataset.key===key);
     get('.rule').textContent=s.span_label+' · '+(key==='FULL'?'Единый старт и курс для S1–S6':
-      key==='ALL'?'Вся запись с GPS, включая стоянки':'Собственный старт и начальный курс зоны '+key)+' · Масштаб 1:1';
+      key==='ALL'?'Включая стоянки, вне зачёта':'Собственный старт и начальный курс зоны '+key)+
+      ' · Масштаб 1:1 · Доворот VO '+fmt(s.align_deg)+'°'+
+      (key==='ALL'?' · На стоянке начальный курс может определяться неточно.':'');
     get('.stats').innerHTML=[['Путь GPS',s.gps_m],['Путь VO',s.vo_m],['RMSE за интервал',s.rmse_m,s.rmse_pct],
       ['Расхождение в конце',s.end_err_m,s.end_err_pct]].map(([label,x,p])=>
         '<div><small>'+label+'</small><b>'+meters(x)+(p==null?'':' <span>'+fmt(p)+'%</span>')+'</b></div>').join('');

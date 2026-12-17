@@ -210,7 +210,13 @@ def load_views(tag, distance=False):
         bounds = np.interp([max(track[0][0], board['gt'][0]), min(track[0][-1], board['gt'][-1])],
                            board['t'], board['video'])
         views['ALL'] = make_view(board, track, *bounds, distance=distance)
-    return dict(flight=flight.name, host=host, note=note, views=views)
+    result = dict(flight=flight.name, host=host, note=note, views=views)
+    if tag and summary.get('phase_study') == 'both':
+        if 'mean_age_s' not in metric.dtype.names:
+            raise ValueError('Нет покадровой диагностики сглаживания X,Y')
+        result['method'] = 'Поправка направления по гироскопу и ATTITUDE · Адаптивное сглаживание X,Y'
+        result['note'] += ' Окно сглаживания до 480 мс. Координаты показаны на момент выдачи.'
+    return result
 
 
 def main():

@@ -670,7 +670,7 @@ def format_markdown_table(summary):
     if summary.get('phase_study'):
         label = summary['phase_study']
         note = 'Дополнительная задержка среднего до 240 мс.' if label != 'heading' else 'Без дополнительного сглаживания.'
-        lines.insert(3, f'- Исследование ФК на ПК `{label}`. {note}')
+        lines.insert(3, f'- Исследование ФК `{label}`. {note}')
     if summary['where'].startswith('board'):
         mode = 'с подтверждением каждого кадра' if summary.get('frame_ack') else 'непрерывно'
         lines.insert(3, f'- Подача кадров по USB {mode}')
@@ -712,14 +712,14 @@ def main():
     ap.add_argument('--usb-128', action='store_true', help='ФК на плате с входом 128×72 и тактом 25 Гц')
     ap.add_argument('--pc-25fps', action='store_true', help='ПК, подача в ФК каждые 40 мс с исходными метками экспозиций')
     ap.add_argument('--phase-study', choices=('heading','position','both'),
-                    help='ПК и орто-ФК с гироскопом. Поправка курса, сглаживание выхода или оба изменения')
+                    help='Орто-ФК с гироскопом на ПК или RV1106. Поправка курса, сглаживание выхода или оба изменения')
     ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
     ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
                     help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
     args = ap.parse_args()
 
-    if args.usb_128 and (args.where != 'board' or args.mode != 'phase' or args.frame_ack):
-        ap.error('--usb-128 требует --where board --mode phase без --frame-ack')
+    if args.usb_128 and (args.where != 'board' or (args.mode and args.mode != 'phase') or args.frame_ack):
+        ap.error('--usb-128 требует --where board и ФК без --frame-ack')
     if args.frame_ack and args.where != 'board':
         ap.error('--frame-ack применяется только с --where board')
     if args.pc_25fps and args.where != 'pc':
@@ -729,8 +729,8 @@ def main():
         WORK_ROOT = ROOT / 'desktop/logs/klt_ccorr_dev'
     else:
         args.mode = 'phase'
-    if args.phase_study and (args.where != 'pc' or args.mode != 'phase'):
-        ap.error('--phase-study доступен только для ФК на ПК')
+    if args.phase_study and args.mode != 'phase':
+        ap.error('--phase-study доступен только для ФК')
     if args.spatial_only and (args.legacy or args.mode == 'phase'):
         ap.error('--spatial-only требует современного KLT или CCORR')
     flight = args.flight.resolve()

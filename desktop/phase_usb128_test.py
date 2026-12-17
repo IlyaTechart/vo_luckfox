@@ -40,6 +40,17 @@ def check():
         for a, b in zip(full.splitlines(), small.splitlines()):
             left, right = a.split(b','), b.split(b',')
             assert left[:12]+left[13:] == right[:12]+right[13:]
+        (d/'gyro').write_text('0 1 1 1 0 .1\n1 1.08 2 1.04 0 .1 1.08 0 .1\n')
+        for mode in ('heading', 'position', 'both'):
+            study = [*cmd, '--phase-study', mode, '--gyro', d/'gyro']
+            original = subprocess.check_output(study, input=raw).splitlines()
+            reduced = subprocess.check_output([*study, '--usb-128'], input=packed).splitlines()
+            assert len(original) == len(reduced) == 3
+            assert (b'mean_age_s' in reduced[0]) == (mode != 'heading')
+            for a, b in zip(original, reduced):
+                left, right = a.split(b','), b.split(b',')
+                assert left[:12]+left[13:] == right[:12]+right[13:]
+        assert subprocess.run([*cmd, '--usb-128', '--phase-study', 'both'], input=packed).returncode == 1
         for broken in (packed[:-1], packed[size:], packed + b'x',
                        packed[:8]+struct.pack('!I', 1921)+packed[12:]):
             run = subprocess.run([*cmd, '--usb-128'], input=broken, capture_output=True)
