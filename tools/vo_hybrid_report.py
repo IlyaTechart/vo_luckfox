@@ -105,6 +105,9 @@ def make_view(board, track, start, end, distance=False):
             raise ValueError('Конец кривой RMSE расходится с метриками участка')
         view['distance'] = path.round(6).tolist()
         view['rmse'] = rmse.round(6).tolist()
+        # Для выбора по худшему участку нужны доли процента до округления таблицы.
+        view['rmse_pct_exact'] = float(100 * rmse[-1] / path[-1])
+        view['end_pct_exact'] = float(100 * err[-1] / path[-1])
     return view
 
 

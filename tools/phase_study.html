@@ -17,9 +17,12 @@ td:first-child,th:first-child{text-align:left}tr.active{background:#eaf5fa}td.fa
 #peak{margin-left:auto}#stamp{color:#10688a}#modes{margin-top:10px}
 @media(max-width:700px){main{padding:8px}section{padding:10px}body{font-size:14px}}
 </style>
-<main><small>ИССЛЕДОВАНИЕ НА ПК · ОРТО-ФК 64 × 36</small>
+<main><small>ИССЛЕДОВАНИЕ НА ПК · ОРТО-ФК 64 × 36<span id="rate"></span></small>
 <h1>GPS и визуальная одометрия</h1>
 <p>Каждый вариант рассчитан от начала записи. GPS используется при оценке. На каждом выбранном интервале совмещены старт и направление первых метров, масштаб 1:1.</p>
+<section><h2>Сводка по пяти полётам</h2>
+<div class="scroll"><table><thead><tr><th>Вариант</th><th>Участки ≤ 3%</th><th>Худшая ошибка</th><th>Где</th><th>Средняя RMSE участков</th><th>Средняя RMSE FULL</th></tr></thead><tbody id="ranking"></tbody></table></div>
+<small>Сначала сравниваем число пройденных участков, затем худшую из двух ошибок на 30 участках, затем среднюю RMSE. Для FULL каждый полёт имеет одинаковый вес.</small></section>
 <section><div class="row" id="flights"></div><p id="name"></p><div class="row" id="spans"></div>
 <div id="modes" class="row"><label for="variant">Сравнить с исходной ФК</label><select id="variant"></select><b id="stamp"></b></div>
 <div class="scroll"><table><thead><tr><th>Вариант</th><th>RMSE, м</th><th>RMSE, %</th><th>Финиш, м</th><th>Финиш, %</th><th>Пик, м</th><th>Δ пути, %</th><th>Поворот, °</th><th>Вдоль, м</th><th>Влево, м</th><th>Участки ≤ 3%</th></tr></thead><tbody id="numbers"></tbody></table></div>
@@ -30,13 +33,47 @@ td:first-child,th:first-child{text-align:left}tr.active{background:#eaf5fa}td.fa
 <input type="range" min="0" id="time" aria-label="Момент видео">
 <h2>Накопленная RMSE по пройденному пути</h2><div id="error"></div>
 <small>Ошибка усредняется по времени с начала выбранного интервала. Нажмите на кривую, чтобы перейти к соответствующему моменту.</small>
-</section><a href="metrics.csv">Скачать все метрики в CSV</a></main>
+</section>
+<section><h2>Начальный доворот по участкам, °</h2>
+<div class="scroll"><table><thead><tr><th>Вариант</th><th>S1</th><th>S2</th><th>S3</th><th>S4</th><th>S5</th><th>S6</th><th>Изменение S1 → S6</th></tr></thead><tbody id="courses"></tbody></table></div>
+<small>Курс0 показывает поворот для совмещения начальных направлений движения. На короткой хорде его меняют также шум координат и задержка.</small>
+<div id="pace" hidden><h2>Подача и расчёт на ПК</h2>
+<div class="scroll"><table><thead><tr><th>Вариант</th><th>Кадры</th><th>Кадров/с</th><th>ФК p95, мс</th><th>Задержка старта p95, мс</th><th>Выходы за 40 мс</th></tr></thead><tbody id="times"></tbody></table></div>
+<small>p95 ФК учитывает подготовку изображения и трекер. Срок 40 мс отсчитывается от планового старта до завершения обработки с пересчётом метров.</small></div></section>
+<a href="metrics.csv">Скачать все метрики в CSV</a></main>
 <script>__PLOTLY__</script>
 <script>
 const data=__DATA__, el=id=>document.getElementById(id);
 const titles={base:'Исходная ФК',heading:'Только курс',position:'Только сглаживание',both:'Курс и сглаживание'};
 const names={'022':'03.12 · 022','023':'03.12 · 023','04':'04.12','10':'10.12','16':'16.12'};
 const fmt=n=>n==null?'—':n.toFixed(2).replace('.',',');
+const segments=['S1','S2','S3','S4','S5','S6'];
+const precise=n=>n.toFixed(4).replace('.',',')+'%';
+const mean=values=>values.reduce((a,b)=>a+b,0)/values.length;
+const paced=!!data['10'].timings.base;
+if(paced){el('rate').textContent=' · 25 КАДРОВ/С';el('pace').hidden=false}
+function ranking(m){
+ const trials=Object.keys(data).flatMap(d=>segments.map(k=>{
+  const s=data[d].views[k][m].stats;
+  return {s,worst:Math.max(s.rmse_pct_exact,s.end_pct_exact),where:names[d]+' · '+k+' · '+(s.rmse_pct_exact>s.end_pct_exact?'RMSE':'финиш')}
+ }));
+ const peak=trials.reduce((a,b)=>a.worst>b.worst?a:b);
+ const full=Object.values(data).map(d=>d.views.FULL[m].stats.rmse_pct_exact);
+ return {m,pass:trials.filter(t=>t.s.pass_3pct).length,peak,avg:mean(trials.map(t=>t.s.rmse_pct_exact)),full:mean(full)}
+}
+const series=Object.keys(titles).map(ranking).sort((a,b)=>b.pass-a.pass||a.peak.worst-b.peak.worst||a.avg-b.avg);
+el('ranking').innerHTML=series.map(r=>'<tr><td>'+titles[r.m]+'</td><td>'+r.pass+' / 30</td><td>'+precise(r.peak.worst)+'</td><td>'+r.peak.where+'</td><td>'+precise(r.avg)+'</td><td>'+precise(r.full)+'</td></tr>').join('');
+function details(){
+ const row=(m,fields)=>'<tr class="'+(m===mode?'active':'')+'"><td>'+titles[m]+'</td>'+fields.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+ el('courses').innerHTML=Object.keys(titles).map(m=>{
+  const stats=segments.map(k=>data[day].views[k][m].stats);
+  return row(m,[...stats.map(s=>fmt(s.align_deg)),fmt(stats.slice(1).reduce((sum,s)=>sum+s.delta_align_deg,0))])
+ }).join('');
+ if(paced)el('times').innerHTML=Object.keys(titles).map(m=>{
+  const t=data[day].timings[m];
+  return row(m,[t.frames,fmt(t.fps),fmt(t.p95_ms),fmt(t.late_p95_ms),t.missed_deadlines])
+ }).join('')
+}
 function stamp(s){let t=Math.round(s*10);return Math.floor(t/600)+':'+String(Math.floor(t/10)%60).padStart(2,'0')+','+t%10}
 let day='10', part='FULL', view, mode, timer;
 const slider=el('time'), select=el('variant');
@@ -52,7 +89,7 @@ function draw(focus){
  cancelAnimationFrame(timer);
  buttons('flights',['022','023','04','10','16'],day,k=>names[k],k=>{day=k;draw()});
  buttons('spans',Object.keys(data[day].views),part,k=>({FULL:'Активный полёт',ALL:'Вся запись'}[k]||k),k=>{part=k;draw()});
- mode=select.value; view=data[day].views[part];
+ mode=select.value; view=data[day].views[part];details();
  el('name').textContent=data[day].flight+' · '+view.base.stats.span_label+' · GPS '+fmt(view.base.stats.gps_m)+' м';
  el('numbers').innerHTML=Object.keys(titles).map(m=>{
  const s=view[m].stats,passed=Object.entries(data[day].views).filter(([k,v])=>k.startsWith('S')&&v[m].stats.pass_3pct).length;
