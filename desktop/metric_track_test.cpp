@@ -3,6 +3,7 @@
  */
 #include "../src/vo/metric_track.h"
 #include "../src/vo/phase_heading.h"
+#include "../tools/phase_position.h"
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -13,6 +14,41 @@ static std::vector<MetricResult> rows; ///< Записи приложения в
 static void save(const MetricResult &r) { rows.push_back(r); }
 /** @brief Проверка действует и в Release. @param[in] condition Ожидаемое условие. */
 #define check(condition) do { if (!(condition)) { std::fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
+
+/** @brief Проверяет профиль ПК, задержку на прямой и границы истории. */
+static void test_phase_study()
+{
+    PhaseHeading base{}, study{};
+    for (int i=0;i<5;++i) {
+        double t=1.+i*.04;
+        const PhaseGyro v{t,0.,.1};
+        phase_heading_update(base,t,1,0,-.35,0,&v,1,0,0,10.);
+        phase_heading_update(study,t,1,0,-.35,0,&v,1,0,0,10.,true);
+    }
+    check(base.gain==1. && std::abs(study.gain-(1.-.006/.9))<1e-10);
+    check(phase_noise_weight(.01,10.)==0. && phase_noise_weight(.01,30.)==1.);
+    PhasePosition s{};
+    double x=0, y=0;
+    // Неравномерные отсчёты и несколько оборотов кольца. Окно режет первый отрезок.
+    for (int i=0;i<81;++i) {
+        const double t=i*.04+(i%2)*.01;
+        x=10*t; y=-2*t;
+        phase_position_update(s,1,{t,x,y,0},x,y);
+        if (i>12) {
+            check(std::abs(s.age-.24)<1e-10);
+            check(std::abs(x-10*(t-.24))<1e-10 && std::abs(y+2*(t-.24))<1e-10);
+        }
+    }
+    phase_position_update(s,2,{3.24,0,0,1},x,y);
+    check(s.count==1 && s.age==0);
+    x=45; y=8;
+    phase_position_update(s,2,{3.28,4,2,1},x,y);
+    check(x==45 && y==8 && s.age==0);
+    phase_position_update(s,2,{4,1,1,0},x,y);
+    check(s.count==1 && x==45 && y==8);
+    phase_position_update(s,2,{4.04,NAN,1,0},x,y);
+    check(s.count==0 && x==45 && y==8);
+}
 
 /** @brief Проверяет проекцию гироскопа, переход ±π, перекрытие окон и паузы. */
 static void test_phase_heading()
@@ -269,6 +305,7 @@ int main()
     test_phase_rate_noise();
     test_phase_projection();
     test_phase_heading();
+    test_phase_study();
     test_phase_metric();
     test_phase_gap();
     test_phase_pause();

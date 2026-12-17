@@ -193,6 +193,8 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         if (predict_phase || predict_loss) update_prediction(s);
         raw_x = total.x;
         raw_y = total.y;
+        total.integral_x = raw_x;
+        total.integral_y = raw_y;
         if (predict_phase) stabilize(s);
         total.pose=s.frame.pose;
         total.measured=std::isfinite(measured_distance);

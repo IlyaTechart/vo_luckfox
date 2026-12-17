@@ -39,6 +39,7 @@ struct MetricResult {
     uint64_t laser_session = 0, laser_seq = 0;
     MetricPose pose{}; ///< Поза именно этого отложенного решения.
     bool measured=false; ///< Есть измеренный оптический шаг.
+    double integral_x=0, integral_y=0; ///< Координаты до оценки положения на прямой, м.
 };
 
 /** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */

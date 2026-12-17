@@ -7,6 +7,7 @@
  * при наличии --gyro gyro.txt — время экспозиций и отсчёты IMU0
  * и кадры яркости Y из stdin либо по TCP (--listen ПОРТ на плате).
  * ПК: --pack-128 готовит поток 128×72 с областью пятна для --usb-128 на RV1106.
+ * Для исследования на ПК добавьте --gyro gyro.txt и --phase-study heading|position|both.
  * Выводит в stdout покадровую таблицу с метрическими координатами, оптическими пикселями и временем кадра.
  *
  * Запуск на ПК:
@@ -26,6 +27,7 @@
 #include "capture_id.h"
 #include "metric_track.h"
 #include "phase_heading.h"
+#include "phase_position.h"
 
 #include <algorithm>
 #include <cmath>
@@ -61,8 +63,12 @@ struct FrameOptical {
     double psi = 0;    ///< Внутренний курс трекера, рад.
     double resp = 0;   ///< Отклик корреляции на кадре.
     double ms = 0;     ///< Время обработки кадра (уменьшение + трекер), мс.
+    unsigned epoch = 0; ///< Эпоха именно этой экспозиции.
+    double noise = 0; ///< Вес штатной оценки положения в эксперименте.
 };
 
+static bool position_study=false; ///< Включено только явным параметром ПК-стенда.
+static PhasePosition position_history; ///< История только выходных координат.
 static std::deque<std::pair<int, FrameOptical>> g_opt_queue; ///< Очередь оптических величин по id экспозиции (MetricTrack буферизует шаги в ожидании лазера).
 static int g_min_emit_id = -1; ///< Минимальный id кадра для печати в stdout при частичном прогоне --range.
 
@@ -226,9 +232,15 @@ static void emit_csv(const MetricResult &r)
         opt = g_opt_queue.front().second;
         g_opt_queue.pop_front();
     }
-    fprintf(csv,"%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s\n",
-           r.frame, r.t, r.x, r.y, r.dist, r.mode, r.h, r.reason,
+    double x=r.x, y=r.y;
+    if (position_study)
+        phase_position_update(position_history,opt.epoch,{r.t,r.integral_x,r.integral_y,opt.noise},x,y);
+    fprintf(csv,"%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s",
+           r.frame, r.t, x, y, r.dist, r.mode, r.h, r.reason,
            opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms, opt.rotation, r.src);
+    if (position_study)
+        fprintf(csv,",%.8f,%.8f,%.6f",r.x,r.y,position_history.age);
+    fputc('\n',csv);
 }
 
 /**
@@ -243,7 +255,7 @@ int main(int argc, char **argv)
     if (argc==2 && !strcmp(argv[1],"--pack-128")) return pack_small();
 #endif
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--legacy|--spatial-only] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--phase-study heading|position|both] [--legacy|--spatial-only] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
         return 1;
     }
 
@@ -254,6 +266,7 @@ int main(int argc, char **argv)
     bool frame_ack = false;
     bool pc_25fps = false;
     bool usb_128 = false;
+    bool heading_study = false;
     double first_ms = 0;
     const char *gyro_path = nullptr;
     int start_ord = 0;
@@ -261,7 +274,12 @@ int main(int argc, char **argv)
     std::vector<std::pair<std::string, std::string>> overrides;
 
     for (int i = 4; i < argc; i++) {
-        if (!strcmp(argv[i],"--usb-128")) usb_128=true;
+        if (!strcmp(argv[i],"--phase-study") && i+1<argc) {
+            const char *study=argv[++i];
+            heading_study=!strcmp(study,"heading") || !strcmp(study,"both");
+            position_study=!strcmp(study,"position") || !strcmp(study,"both");
+            if (!heading_study && !position_study) return 1;
+        } else if (!strcmp(argv[i],"--usb-128")) usb_128=true;
         else if (!strcmp(argv[i],"--legacy")) legacy=true;
         else if (!strcmp(argv[i],"--spatial-only")) spatial_only=true;
         else if (!strcmp(argv[i], "--mode") && i+1 < argc) {
@@ -289,6 +307,8 @@ int main(int argc, char **argv)
     }
 
     if ((legacy || spatial_only) && !strcmp(mode,"phase")) return 1;
+    if ((heading_study || position_study) && (listen_port || usb_128 || strcmp(mode,"phase") || !gyro_path))
+        return 1;
     if (usb_128 && (legacy || frame_ack || pc_25fps || strcmp(mode,"phase"))) return 1;
     if (legacy && spatial_only) return 1;
 #if !defined(BASE_KLT) && !defined(BASE_CCORR)
@@ -394,6 +414,7 @@ int main(int argc, char **argv)
     tracker_params()->imu_axes = ImuAxes::BodyFRD;
     tracker_reset();
     tracker_set_focal(focal);
+    if ((heading_study || position_study) && !ortho) return 3;
     if (usb_128 && (!ortho || tracker_params()->phase_width!=64)) return 3;
 
     // Резервная высота и прогноз пауз одинаковы для трёх современных режимов.
@@ -427,7 +448,8 @@ int main(int argc, char **argv)
     double t = 0, roll = 0, pitch = 0, yaw = 0, height = 0, tilt_t = 0;
     double continuous_yaw = NAN;
 
-    fprintf(csv,"frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms,rotation_rad,src\n");
+    fprintf(csv,"frame,t,x,y,dist,mode,h,reason,px_x,px_y,psi,resp,ms,rotation_rad,src%s\n",
+            position_study ? ",current_x,current_y,mean_age_s" : "");
 
     while (fscanf(meta, "%d%d%lf%d%lf%lf%lf%lf%d%lf",
                   &ordinal, &id, &t, &valid, &roll, &pitch, &yaw, &height, &epoch, &tilt_t) == 10) {
@@ -513,7 +535,7 @@ int main(int argc, char **argv)
         double stamp = phase_clock();
         const double rotation = gyro && ortho ? phase_heading_update(heading, exposure,
             epoch, roll*rad, pitch*rad, valid ? yaw*rad : NAN, samples, n,
-            tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, height) : 0;
+            tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, height, heading_study) : 0;
         prof.heading = phase_clock()-stamp;
         stamp = phase_clock();
         if (!usb_128) spot=m01_spot(gray);
@@ -539,7 +561,9 @@ int main(int argc, char **argv)
         const double elapsed_ms = monotonic_ms() - t0;
 
         const auto &s = *tracker_state();
-        g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
+        const double noise=position_study ? phase_noise_weight(heading.rate_energy,height) : 0.;
+        g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms,
+                                    (unsigned)epoch,noise}});
 
         stamp = phase_clock();
         metric.update({id, s.mode, t, s.X, s.Y, height, (unsigned)epoch,

@@ -667,6 +667,10 @@ def format_markdown_table(summary):
         "| Участок | Интервал | GPS, м | VO, м | ΔДлина, % | Курс0, ° | OK, % | RMSE, м (%) | В конце, м (%) | мс (ср / p95) | <= 3% |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
+    if summary.get('phase_study'):
+        label = summary['phase_study']
+        note = 'Дополнительная задержка среднего до 240 мс.' if label != 'heading' else 'Без дополнительного сглаживания.'
+        lines.insert(3, f'- Исследование ФК на ПК `{label}`. {note}')
     if summary['where'].startswith('board'):
         mode = 'с подтверждением каждого кадра' if summary.get('frame_ack') else 'непрерывно'
         lines.insert(3, f'- Подача кадров по USB {mode}')
@@ -707,6 +711,8 @@ def main():
     ap.add_argument('--frame-ack', action='store_true', help='Передавать следующий кадр по USB только после ответа платы')
     ap.add_argument('--usb-128', action='store_true', help='ФК на плате с входом 128×72 и тактом 25 Гц')
     ap.add_argument('--pc-25fps', action='store_true', help='ПК, подача в ФК каждые 40 мс с исходными метками экспозиций')
+    ap.add_argument('--phase-study', choices=('heading','position','both'),
+                    help='ПК и орто-ФК с гироскопом. Поправка курса, сглаживание выхода или оба изменения')
     ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
     ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
                     help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
@@ -723,6 +729,8 @@ def main():
         WORK_ROOT = ROOT / 'desktop/logs/klt_ccorr_dev'
     else:
         args.mode = 'phase'
+    if args.phase_study and (args.where != 'pc' or args.mode != 'phase'):
+        ap.error('--phase-study доступен только для ФК на ПК')
     if args.spatial_only and (args.legacy or args.mode == 'phase'):
         ap.error('--spatial-only требует современного KLT или CCORR')
     flight = args.flight.resolve()
@@ -759,6 +767,8 @@ def main():
     if args.legacy and (args.where != 'pc' or args.mode == 'phase'):
         ap.error('--legacy поддерживает только KLT и CCORR на ПК')
     options = ['--mode', args.mode]
+    if args.phase_study:
+        options.extend(['--phase-study', args.phase_study])
     if args.legacy:
         options.append('--legacy')
     if args.spatial_only:
@@ -780,6 +790,8 @@ def main():
         ap.error(f'Прогон {tag} уже завершён. Задайте уникальный --tag')
 
     gyro = prepare_gyro(flight, out_dir, info['capture_video_s'])
+    if args.phase_study and gyro is None:
+        ap.error('Для проверки --phase-study нужны отсчёты гироскопа')
     board_host, board_ip = None, None
     if args.where == 'pc':
         wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, options,
@@ -829,6 +841,7 @@ def main():
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
         'frame_ack': bool(board_host and args.frame_ack),
         'usb128': args.usb_128,
+        'phase_study': args.phase_study,
         'where': args.where if not board_host else f'board ({board_host} / {board_ip})',
         'flight': flight.name,
         'ordinal_range': [start_ord, end_ord],

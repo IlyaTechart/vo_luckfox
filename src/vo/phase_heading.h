@@ -28,6 +28,16 @@ struct PhaseHeading {
     double rotation = 0; ///< Поворот шага против часовой стрелки в осях трека, рад.
 };
 
+/** @brief Вес режима сильного разброса скорости в проекции на землю.
+ * @param energy Средний квадрат изменения угловой скорости, (рад/с)².
+ * @param height Высота контроллера, м.
+ * @return Плавный переход от 0 до 1 при росте разброса с 2 до 2,5 м/с. */
+inline double phase_noise_weight(double energy, double height)
+{
+    const double noise = std::isfinite(height) ? height*std::sqrt(energy) : 0.;
+    return std::fmin(1.,std::fmax(0.,(noise-2.)/0.5));
+}
+
 /** @brief Смешивает изменения курса от ATT и гироскопа без ожидания будущих кадров.
  * @param s Состояние одного маршрута.
  * @param t Время текущей экспозиции, с.
@@ -40,14 +50,16 @@ struct PhaseHeading {
  * @param bias_y Ноль вокруг правой оси, рад/с.
  * @param bias_z Ноль вокруг нижней оси, рад/с.
  * @param height_m Высота по контроллеру, м. Без высоты сохраняем исходный масштаб.
+ * @param tilt_gain Включить экспериментальную зависимость масштаба от тангажа на стенде.
  * @return Поворот метрического шага в осях предыдущей экспозиции, рад.
  */
 inline double phase_heading_update(PhaseHeading &s, double t, unsigned epoch,
                                    double roll, double pitch, double yaw,
                                    const PhaseGyro *data, int count,
-                                   double bias_y = 0, double bias_z = 0, double height_m = NAN)
+                                   double bias_y = 0, double bias_z = 0, double height_m = NAN,
+                                   bool tilt_gain = false)
 {
-    const double weight = 0.8;
+    const double weight = tilt_gain ? 0.9 : 0.8;
     const double gap = 0.2;
     const double turn = 6.283185307179586;
     if (epoch != s.epoch || t <= s.t) s = PhaseHeading{};
@@ -94,8 +106,14 @@ inline double phase_heading_update(PhaseHeading &s, double t, unsigned epoch,
             // Ограничиваем вклад одиночного выброса и поправку общего угла тремя процентами.
             const double dw = w-s.rate;
             s.rate_energy += (std::fmin(0.15*0.15, dw*dw)-s.rate_energy)*(dt/10.);
-            const double noise = std::isfinite(height_m) ? height_m*std::sqrt(s.rate_energy) : 0.;
-            s.gain = 1.-(0.03/weight)*std::fmin(1.,std::fmax(0.,(noise-2.)/0.5));
+            const double mix = phase_noise_weight(s.rate_energy,height_m);
+            s.gain = 1.-(0.03/weight)*mix;
+            if (tilt_gain && std::isfinite(height_m)) {
+                // На спокойном участке учитываем наклон до 20°. При большом разбросе
+                // используем отдельный предел. Оба коэффициента проверены на ПК.
+                const double tilt = std::fmin(1.,std::abs(p)/0.35);
+                s.gain = 1.-(0.006*tilt*(1.-mix)+0.028*mix)/weight;
+            }
             const double mean = 0.5*(s.rate+w)*s.gain;
             if (s.sample_t <= s.t && s.t <= v.t)
                 at_prev = s.integral + mean*(s.t-s.sample_t);
