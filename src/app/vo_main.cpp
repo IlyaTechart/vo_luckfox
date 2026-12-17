@@ -731,6 +731,9 @@ int main(int argc, char **argv)
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};
     const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;
+    const bool adaptive_phase = use_gyro && !strcmp(engine_name(), "phase");
+    if (adaptive_phase)
+        fprintf(stderr, "vo: phase adaptive heading (gyro + ATTITUDE), XY window 480 ms\n");
     if (use_gyro)
         setenv("VO_RECORD_IMU","1",1);
     else
@@ -1011,7 +1014,7 @@ int main(int argc, char **argv)
             }
             rotation = mav_yaw_sign * phase_heading_update(heading,boot,frame_mav.sync_epoch,
                 frame_mav.roll,frame_mav.pitch,aligned ? frame_mav.yaw : NAN,samples,n,
-                tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, fc_height);
+                tracker_params()->gyro_bias_y, tracker_params()->gyro_bias_z, fc_height, adaptive_phase);
         }
 #ifdef VO_PHASE_TRACE
         phase_profile().heading = phase_clock()-heading_begin;
@@ -1028,7 +1031,8 @@ int main(int argc, char **argv)
 #endif
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
                        state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,{},rotation,
-                       use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi},
+                       use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi,
+                       adaptive_phase ? phase_noise_weight(heading.rate_energy,fc_height) : NAN},
                       laser,write_metric);
 #ifdef VO_PHASE_TRACE
         phase_profile().metric = phase_clock()-metric_begin;

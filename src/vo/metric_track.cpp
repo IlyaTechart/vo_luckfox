@@ -101,6 +101,7 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
 void MetricTrack::finish(Writer writer)
 {
     resolve(M01History{},M01History{},0,true,writer);
+    position.count = 0;
     have_previous = false;
     measured.clear();
     last_ok_t = NAN;
@@ -196,6 +197,17 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         total.integral_x = raw_x;
         total.integral_y = raw_y;
         if (predict_phase) stabilize(s);
+        total.current_x = total.x;
+        total.current_y = total.y;
+        // Ответ лазера может закрыть несколько шагов. У каждого свой вес на момент съёмки.
+        if (fit == PHASE && std::isfinite(s.frame.phase_noise)) {
+            phase_position_update(position, s.frame.fc_epoch,
+                {total.t, raw_x, raw_y, s.frame.phase_noise}, total.x, total.y);
+        } else {
+            position.count = 0;
+            position.age = 0;
+        }
+        total.mean_age_s = position.age;
         total.pose=s.frame.pose;
         total.measured=std::isfinite(measured_distance);
         if (writer) writer(total);

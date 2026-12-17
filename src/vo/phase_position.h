@@ -1,12 +1,12 @@
 /** @file phase_position.h
- * @brief Сглаживание отображаемых координат в vo_replay --phase-study both.
+ * @brief Сглаживание координат орто-ФК на борту и в повторе vo_replay.
  * Кольцо хранит интеграл пути. Выход фильтра не возвращается в оценку шага.
  */
 #pragma once
 #include <algorithm>
 #include <cmath>
 
-/** @brief История одного непрерывного интервала повторного воспроизведения. */
+/** @brief История одного непрерывного интервала съёмки. */
 struct PhasePosition {
     struct Fix {
         double t, x, y, noise; ///< Время экспозиции, координаты до стабилизации и вес шума.
@@ -22,7 +22,7 @@ struct PhasePosition {
  * @param s История одного потока.
  * @param epoch Эпоха контроллера.
  * @param fix Текущее положение по интегралу движения.
- * @param[in,out] x,y На входе штатная оценка, на выходе координаты для графика, м.
+ * @param[in,out] x,y На входе штатная оценка, на выходе координаты трека, м.
  * @return Ничего. При сильной дрожи сохраняется штатная оценка на прямой. */
 inline void phase_position_update(PhasePosition &s, unsigned epoch, PhasePosition::Fix fix,
                                   double &x, double &y)

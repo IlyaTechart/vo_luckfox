@@ -4,6 +4,7 @@
 #pragma once
 #include "../hw/m01_scale.h"
 #include "track_mode.h"
+#include "phase_position.h"
 #include <cmath>
 #include <deque>
 
@@ -25,6 +26,7 @@ struct MetricFrame {
     MetricPose pose{}; ///< Поза на момент экспозиции.
     double rotation = 0; ///< Поправка направления шага ФК в осях трека, рад.
     double roll = NAN, pitch = NAN, psi = NAN; ///< Крен, тангаж и курс орто-ФК, рад.
+    double phase_noise = NAN; ///< Вес штатной оценки на этой экспозиции, NaN отключает окно.
 };
 
 /** @brief Итог решения для одного кадра и накопленный путь после этого решения. */
@@ -40,6 +42,8 @@ struct MetricResult {
     MetricPose pose{}; ///< Поза именно этого отложенного решения.
     bool measured=false; ///< Есть измеренный оптический шаг.
     double integral_x=0, integral_y=0; ///< Координаты до оценки положения на прямой, м.
+    double current_x=0, current_y=0; ///< Координаты до дополнительного сглаживания, м.
+    double mean_age_s=0; ///< Вклад скользящего среднего в запаздывание координат, с.
 };
 
 /** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */
@@ -99,6 +103,7 @@ private:
     Fix fixes[capacity]{}; ///< Кольцо исходных положений, до сглаживания.
     int next = 0, filled = 0; ///< Индекс записи и заполнение кольца.
     double raw_x = 0, raw_y = 0; ///< Интеграл шагов без обратной связи с оценкой положения.
+    PhasePosition position{}; ///< История выхода только этого трека орто-ФК.
     /** @brief Оценивает текущее положение по истории прямолинейного движения.
      * @param step Завершённый шаг орто-ФК. */
     void stabilize(const Step &step);

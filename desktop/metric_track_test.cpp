@@ -3,7 +3,7 @@
  */
 #include "../src/vo/metric_track.h"
 #include "../src/vo/phase_heading.h"
-#include "../tools/phase_position.h"
+#include "../src/vo/phase_position.h"
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -15,7 +15,7 @@ static void save(const MetricResult &r) { rows.push_back(r); }
 /** @brief Проверка действует и в Release. @param[in] condition Ожидаемое условие. */
 #define check(condition) do { if (!(condition)) { std::fprintf(stderr, "Failed at line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
 
-/** @brief Проверяет профиль ПК, задержку на прямой и границы истории. */
+/** @brief Проверяет общий профиль орто-ФК, задержку на прямой и границы истории. */
 static void test_phase_study()
 {
     PhaseHeading base{}, study{};
@@ -48,6 +48,28 @@ static void test_phase_study()
     check(s.count==1 && x==45 && y==8);
     phase_position_update(s,2,{4.04,NAN,1,0},x,y);
     check(s.count==0 && x==45 && y==8);
+}
+
+/** @brief Проверяет привязку окна к отложенному кадру, выдачу и отсутствие обратной связи. */
+static void test_phase_output()
+{
+    MetricTrack track(100,false,true);
+    M01History h{};
+    h.samples[h.count++] = {1,2000,10,1};
+    for (int i=0;i<3;++i) {
+        MetricFrame f{i,TM_OK,1+i*.04,10.*i,-20.*i,10.,1,true,false};
+        f.phase_noise = i==2 ? 1. : 0.;
+        track.update(f,h,save);
+    }
+    // Оба шага ждут лазер. На остановке они завершаются по высоте контроллера.
+    check(rows.size()==1);
+    track.finish(save);
+    check(rows.size()==3 && std::abs(rows[1].x-.5)<1e-9 && std::abs(rows[1].y-1.)<1e-9);
+    const auto &r=track.result();
+    check(std::abs(r.x-4./3.)<1e-9 && std::abs(r.y-8./3.)<1e-9);
+    check(r.integral_x==2. && r.current_y==4. && std::abs(r.dist-std::sqrt(20.))<1e-9);
+    check(rows.back().x==r.x && std::abs(r.mean_age_s-.08/3.)<1e-9);
+    rows.clear();
 }
 
 /** @brief Проверяет проекцию гироскопа, переход ±π, перекрытие окон и паузы. */
@@ -306,6 +328,7 @@ int main()
     test_phase_projection();
     test_phase_heading();
     test_phase_study();
+    test_phase_output();
     test_phase_metric();
     test_phase_gap();
     test_phase_pause();

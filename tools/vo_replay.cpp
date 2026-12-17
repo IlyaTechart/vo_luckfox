@@ -27,7 +27,6 @@
 #include "capture_id.h"
 #include "metric_track.h"
 #include "phase_heading.h"
-#include "phase_position.h"
 
 #include <algorithm>
 #include <cmath>
@@ -63,12 +62,9 @@ struct FrameOptical {
     double psi = 0;    ///< Внутренний курс трекера, рад.
     double resp = 0;   ///< Отклик корреляции на кадре.
     double ms = 0;     ///< Время обработки кадра (уменьшение + трекер), мс.
-    unsigned epoch = 0; ///< Эпоха именно этой экспозиции.
-    double noise = 0; ///< Вес штатной оценки положения в эксперименте.
 };
 
 static bool position_study=false; ///< Включено только явным параметром стенда.
-static PhasePosition position_history; ///< История только выходных координат.
 static std::deque<std::pair<int, FrameOptical>> g_opt_queue; ///< Очередь оптических величин по id экспозиции (MetricTrack буферизует шаги в ожидании лазера).
 static int g_min_emit_id = -1; ///< Минимальный id кадра для печати в stdout при частичном прогоне --range.
 
@@ -232,14 +228,11 @@ static void emit_csv(const MetricResult &r)
         opt = g_opt_queue.front().second;
         g_opt_queue.pop_front();
     }
-    double x=r.x, y=r.y;
-    if (position_study)
-        phase_position_update(position_history,opt.epoch,{r.t,r.integral_x,r.integral_y,opt.noise},x,y);
     fprintf(csv,"%d,%.9f,%.8f,%.8f,%.8f,%d,%.5f,%s,%.4f,%.4f,%.6f,%.4f,%.3f,%.9f,%s",
-           r.frame, r.t, x, y, r.dist, r.mode, r.h, r.reason,
+           r.frame, r.t, r.x, r.y, r.dist, r.mode, r.h, r.reason,
            opt.px_x, opt.px_y, opt.psi, opt.resp, opt.ms, opt.rotation, r.src);
     if (position_study)
-        fprintf(csv,",%.8f,%.8f,%.6f",r.x,r.y,position_history.age);
+        fprintf(csv,",%.8f,%.8f,%.6f",r.current_x,r.current_y,r.mean_age_s);
     fputc('\n',csv);
 }
 
@@ -561,15 +554,14 @@ int main(int argc, char **argv)
         const double elapsed_ms = monotonic_ms() - t0;
 
         const auto &s = *tracker_state();
-        const double noise=position_study ? phase_noise_weight(heading.rate_energy,height) : 0.;
-        g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms,
-                                    (unsigned)epoch,noise}});
+        const double noise=position_study ? phase_noise_weight(heading.rate_energy,height) : NAN;
+        g_opt_queue.push_back({id, {rotation, s.X, s.Y, s.psi, s.phase.response, elapsed_ms}});
 
         stamp = phase_clock();
         metric.update({id, s.mode, t, s.X, s.Y, height, (unsigned)epoch,
                        s.mode != TM_LOST && !s.no_height, !!s.initialized,
                        tilt_t, metric_beam_down(roll * rad, pitch * rad), {}, rotation,
-                       gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi},
+                       gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi, noise},
                       history, emit_csv);
         prof.metric = phase_clock()-stamp;
         if (pc_25fps || usb_128)

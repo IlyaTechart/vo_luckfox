@@ -50,7 +50,7 @@ inline double phase_noise_weight(double energy, double height)
  * @param bias_y Ноль вокруг правой оси, рад/с.
  * @param bias_z Ноль вокруг нижней оси, рад/с.
  * @param height_m Высота по контроллеру, м. Без высоты сохраняем исходный масштаб.
- * @param tilt_gain Включить экспериментальную зависимость масштаба от тангажа на стенде.
+ * @param tilt_gain Включить зависимость масштаба от тангажа для орто-ФК.
  * @return Поворот метрического шага в осях предыдущей экспозиции, рад.
  */
 inline double phase_heading_update(PhaseHeading &s, double t, unsigned epoch,
