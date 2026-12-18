@@ -149,6 +149,11 @@ def load_views(tag, distance=False):
         overrides = ['-phase-ortho', '1', '-phase-undistort', '1']
     metric = np.genfromtxt(run / 'metric.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
     if tag:
+        if summary.get('mode') == 'phase' and summary.get('usb128'):
+            for width in ('64', '128'):
+                if summary['overrides'] == overrides + ['-phase-width', width]:
+                    overrides += ['-phase-width', width]
+                    break
         if (summary['flight'] != flight.name or summary['overrides'] != overrides or
                 summary['processed_frames'] != len(metric) or len(metric) != len(info['capture_video_s']) or
                 'FULL' not in summary['segments'] or 'rotation_rad' not in metric.dtype.names or
@@ -161,7 +166,7 @@ def load_views(tag, distance=False):
         dist = metric['dist']
         host = 'RV1106 · повтор по USB' if summary['where'].startswith('board') else 'ПК · повтор'
         gyro = 'SCALED_IMU' if flight == DECEMBER16_FLIGHT else 'IMU0'
-        preparation = ('ПК подготовил кадры 128×72 и границы пятна до отправки по USB. '
+        preparation = ('ПК заранее подготовил пакеты яркости 128×72 и границы пятна. '
                        if summary.get('usb128') else
                        'Время от начала расчёта поправки до результата ФК включает уменьшение кадра. ')
         note = ('Координаты взяты из metric.csv без повторной коррекции. '
@@ -211,6 +216,17 @@ def load_views(tag, distance=False):
                            board['t'], board['video'])
         views['ALL'] = make_view(board, track, *bounds, distance=distance)
     result = dict(flight=flight.name, host=host, note=note, views=views)
+    if tag:
+        result['platform'] = 'RV1106 · USB' if summary['where'].startswith('board') else 'ПК'
+        result['grid'] = '128×72' if overrides[-2:] == ['-phase-width', '128'] else '64×36'
+        if 'phase_timing' in summary:
+            lines = (run / 'replay.err').read_text().splitlines()
+            if 'PHASE input=128x72 grid=' + result['grid'].replace('×', 'x') not in lines:
+                raise ValueError('Сетка ФК в журнале не совпала с параметрами повтора')
+            result.update(phase=summary['phase_timing'], step=summary['step_timing'],
+                          frames=len(metric), pace=summary['pace'],
+                          phase_over=sum(float(line.split()[2]) > 40 for line in lines
+                                         if line.startswith('PHASE_MS ')))
     if tag and summary.get('phase_study') == 'both':
         if 'mean_age_s' not in metric.dtype.names:
             raise ValueError('Нет покадровой диагностики сглаживания X,Y')
@@ -224,7 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description='Сравнение GPS и орто-ФК')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--run', help='Имя полного прогона с гироскопом в runs/')
-    group.add_argument('--distance-runs', nargs='+', help='Повторы RV1106 с графиками RMSE по пути GPS')
+    group.add_argument('--distance-runs', nargs='+', help='Повторы RV1106 или ПК с графиками RMSE по пути GPS')
     parser.add_argument('--web', action='store_true', help='Сделать HTML доступным в локальном веб-интерфейсе')
     args = parser.parse_args()
     if args.web and not (args.run or args.distance_runs):
@@ -232,8 +248,6 @@ def main():
     try:
         if args.distance_runs:
             data = [load_views(name, distance=True) for name in args.distance_runs]
-            if any(not item['host'].startswith('RV1106') for item in data):
-                parser.error('Для этого отчёта нужны аппаратные прогоны RV1106')
             tag = '_'.join(args.distance_runs) + '_rmse'
             template = Path(__file__).with_name('vo_distance_report.html').read_text(encoding='utf-8')
         else:
@@ -243,6 +257,7 @@ def main():
             template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
             template = template.replace('__HOST__', result['host']).replace('__METHOD__', result['note'])
             template = template.replace('__FLIGHT__', result['flight'])
+            template = template.replace('орто-ФК 64×36', 'орто-ФК ' + result['grid'])
     except ValueError as exc:
         parser.error(str(exc))
     output = WORK_ROOT / ('reports/' + tag if tag else 'hybrid_6of6')

@@ -50,6 +50,12 @@ def check():
             for a, b in zip(original, reduced):
                 left, right = a.split(b','), b.split(b',')
                 assert left[:12]+left[13:] == right[:12]+right[13:]
+        wide = subprocess.run([*cmd, '--phase-study', 'both', '--gyro', d/'gyro',
+                               '--usb-128', '-phase-width', '128'], input=packed,
+                              capture_output=True, check=True)
+        assert len(wide.stdout.splitlines()) == 3
+        assert b'PHASE input=128x72 grid=128x72' in wide.stderr
+        assert wide.stderr.count(b'PHASE_MS ') == 2
         assert subprocess.run([*cmd, '--usb-128', '--phase-study', 'both'], input=packed).returncode == 1
         for broken in (packed[:-1], packed[size:], packed + b'x',
                        packed[:8]+struct.pack('!I', 1921)+packed[12:]):

@@ -408,7 +408,8 @@ int main(int argc, char **argv)
     tracker_reset();
     tracker_set_focal(focal);
     if ((heading_study || position_study) && !ortho) return 3;
-    if (usb_128 && (!ortho || tracker_params()->phase_width!=64)) return 3;
+    const int width = tracker_params()->phase_width;
+    if (usb_128 && (!ortho || (width != 64 && width != 128))) return 3;
 
     // Резервная высота и прогноз пауз одинаковы для трёх современных режимов.
     MetricTrack metric(focal,legacy && !strcmp(mode,"ccorr"),!legacy,
@@ -566,6 +567,15 @@ int main(int argc, char **argv)
         prof.metric = phase_clock()-stamp;
         if (pc_25fps || usb_128)
             fprintf(stderr, "PACE %d %.6f %.6f\n", id, t0 - first_ms, monotonic_ms() - first_ms);
+#ifndef BASE_KLT
+        if (usb_128) {
+            // Время всех попыток ФК на экспозиции, включая орто и повторные опоры.
+            if (!processed)
+                fprintf(stderr,"PHASE input=%dx%d grid=%dx%d\n",small.cols,small.rows,
+                        regular_size.width,regular_size.height);
+            fprintf(stderr,"PHASE_MS %d %.6f\n",id,s.phase.ms);
+        }
+#endif
         phase_report(id);
         // ПК ждёт завершения обработки перед передачей следующей экспозиции.
         if (frame_ack && send(stream_fd, "+", 1, MSG_NOSIGNAL) != 1) return 6;

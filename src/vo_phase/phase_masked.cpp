@@ -453,7 +453,13 @@ double masked_phase_update(MaskedPhaseState &state, const cv::Mat &gray, double 
 #endif
     cv::Mat small;
     spot &= cv::Rect(0, 0, full.width, full.height);
-    if (scaled.size() == source_size && scaled.type() == CV_8UC1) {
+    bool prepared = scaled.size() == source_size;
+#if defined(VO_MULTI_REPLAY) && defined(VO_PHASE_ORTHO)
+    // В повторе Y128 нет полной яркости. Проецируем копию напрямую, без растяжения до 256×144.
+    if (gray.empty() && ortho && size == cv::Size(128,72) && scaled.size() == size)
+        prepared = true;
+#endif
+    if (prepared && scaled.type() == CV_8UC1) {
         small = spot.empty() ? scaled : scaled.clone();
     } else {
         CV_Assert(gray.size() == full);

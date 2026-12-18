@@ -332,7 +332,8 @@ def prepare_gyro(flight, out_dir, times):
     return path
 
 
-def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=None, pc_25fps=False):
+def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyro=None, pc_25fps=False,
+                  usb128=False):
     """@brief Выполнить повтор на ПК через ffmpeg -> desktop/build/vo_replay.
     @param flight Каталог полёта (только чтение).
     @param cache_dir Каталог кэша meta.txt и laser.txt.
@@ -342,6 +343,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @param pc_25fps Начинать обработку очередного изображения каждые 40 мс.
+    @param usb128 Подать с диска такие же пакеты Y128, как по USB на плату, с тактом 25 Гц.
     @return Длительность прогона на стене, с.
     """
     binary = ROOT / 'desktop/build/vo_replay'
@@ -367,6 +369,13 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
         *(['--gyro', str(gyro)] if gyro else []),
         *overrides,
     ]
+    if usb128:
+        packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1)
+        t0 = time.monotonic()
+        with packets.open('rb') as src, (out_dir / 'metric.csv').open('wb') as out_f, \
+                (out_dir / 'replay.err').open('wb') as err_f:
+            subprocess.run([*vo_cmd, '--usb-128'], stdin=src, stdout=out_f, stderr=err_f, check=True)
+        return time.monotonic() - t0
     t0 = time.monotonic()
     with subprocess.Popen(ff_cmd, stdout=subprocess.PIPE) as dec, \
             (out_dir / 'metric.csv').open('w', encoding='utf-8') as out_f, \
@@ -676,7 +685,7 @@ def format_markdown_table(summary):
         lines.insert(3, f'- Подача кадров по USB {mode}')
     if 'pace' in summary:
         pace = summary['pace']
-        platform = 'RV1106 · USB 128×72' if summary.get('usb128') else 'ПК'
+        platform = 'RV1106 · USB 128×72' if summary['where'].startswith('board') else 'ПК'
         lines.insert(3, f"- {platform} · {pace['fps']:.3f} кадра/с · p95 опоздания {pace['late_p95_ms']:.3f} мс"
                         f" · после срока следующего кадра завершено {pace['missed_deadlines']}")
     for key, m in summary['segments'].items():
@@ -709,17 +718,17 @@ def main():
                     help='Какой участок прогнать: all или список через запятую (например, S2 или S1,S2,S5)')
     ap.add_argument('--tag', default='', help='Короткое имя прогона для папки логов')
     ap.add_argument('--frame-ack', action='store_true', help='Передавать следующий кадр по USB только после ответа платы')
-    ap.add_argument('--usb-128', action='store_true', help='ФК на плате с входом 128×72 и тактом 25 Гц')
+    ap.add_argument('--usb-128', action='store_true', help='Вход ФК 128×72 при 25 Гц по USB на плате или локально на ПК')
     ap.add_argument('--pc-25fps', action='store_true', help='ПК, подача в ФК каждые 40 мс с исходными метками экспозиций')
     ap.add_argument('--phase-study', choices=('heading','position','both'),
                     help='Орто-ФК с гироскопом на ПК или RV1106. Поправка курса, сглаживание выхода или оба изменения')
     ap.add_argument('--port', type=int, default=9000, help='TCP-порт для --where board')
     ap.add_argument('--set', nargs=2, action='append', default=[], metavar=('KEY', 'VAL'),
-                    help='Переопределить ключ vo.cfg (можно указывать несколько раз: --set -phase-width 128)')
+                    help='Переопределить ключ vo.cfg, например --set phase-width 128. Допускается несколько ключей')
     args = ap.parse_args()
 
-    if args.usb_128 and (args.where != 'board' or (args.mode and args.mode != 'phase') or args.frame_ack):
-        ap.error('--usb-128 требует --where board и ФК без --frame-ack')
+    if args.usb_128 and ((args.mode and args.mode != 'phase') or args.frame_ack or args.pc_25fps):
+        ap.error('--usb-128 требует ФК без --frame-ack и --pc-25fps, такт 25 Гц уже включён')
     if args.frame_ack and args.where != 'board':
         ap.error('--frame-ack применяется только с --where board')
     if args.pc_25fps and args.where != 'pc':
@@ -795,7 +804,7 @@ def main():
     board_host, board_ip = None, None
     if args.where == 'pc':
         wall_sec = run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, options,
-                                 gyro=gyro, pc_25fps=args.pc_25fps)
+                                 gyro=gyro, pc_25fps=args.pc_25fps, usb128=args.usb_128)
     else:
         wall_sec, board_host, board_ip = run_board_replay(
             flight, cache_dir, out_dir, start_ord, end_ord, options, port=args.port, gyro=gyro,
@@ -883,6 +892,16 @@ def main():
                 not np.array_equal(stamps[:, 0], [int(r['frame']) for r in rows])):
             raise ValueError('Метки подачи не совпали с кадрами VO')
         plan = 40.0 * np.arange(len(rows))
+        if args.usb_128:
+            with (out_dir / 'replay.err').open() as stream:
+                times = np.array([line.split()[1:] for line in stream if line.startswith('PHASE_MS ')], dtype=float)
+            if (times.shape != (len(rows), 2) or not np.array_equal(times[:, 0], stamps[:, 0])
+                    or not np.isfinite(times).all() or (times[:, 1] < 0).any()):
+                raise ValueError('Нарушен порядок замеров ФК или их длительность')
+            for name, values in [('phase', times[:, 1]), ('step', stamps[:, 2] - stamps[:, 1])]:
+                summary[name + '_timing'] = dict(mean_ms=float(np.mean(values)),
+                                                p95_ms=float(np.percentile(values, 95)),
+                                                max_ms=float(np.max(values)))
         summary['pace'] = {
             'fps': (len(rows)-1)*1000.0 / (stamps[-1, 1] - stamps[0, 1]),
             'late_p95_ms': float(np.percentile(stamps[:, 1] - plan, 95)),
