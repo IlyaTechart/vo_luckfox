@@ -21,6 +21,9 @@
 #endif
 #include "phase_masked.h"
 #include "../src/vo_phase/phase_pyramid.h"
+#ifdef VO_FIVE
+#include "../src/vo_phase/five.h"
+#endif
 #include "phase_size.h"
 #include "phase_profile.h"
 #include "ortho.h"
@@ -448,6 +451,15 @@ int main(int argc, char **argv)
     }
 
     cv::Mat gray(1080, 1920, CV_8UC1), mid, small, patch;
+    bool packed_five=false;
+#ifdef VO_FIVE
+    const char *path=getenv("VO_CROPS");
+    FILE *crops=path ? fopen(path,"rb") : nullptr;
+    if (path && (!crops || !usb_128 || listen_port>0)) return 9;
+    packed_five=crops!=nullptr;
+    if (packed_five || getenv("VO_FIVE_STAGE"))
+        five_strip.create(5*PHASE_PATCH.height,PHASE_PATCH.width,CV_8UC1);
+#endif
 #ifndef BASE_KLT
     const cv::Size ortho_src_size = phase_source_size(gray.size(), tracker_params()->phase_width);
     const cv::Size regular_size = phase_copy_size(gray.size(), tracker_params()->phase_width);
@@ -522,9 +534,17 @@ int main(int argc, char **argv)
             return 6;
         }
 
+#ifdef VO_FIVE
+        if (packed_five) {
+            if (fread(five_strip.data,five_strip.total(),1,crops)!=1) return 9;
+            patch=five_patch(0);
+        } else if (!usb_128 && !five_strip.empty()) {
+            for (int i=0;i<5;i++) gray(PHASE_PATCH+five_offset[i]).copyTo(five_patch(i));
+        }
+#endif
         // Декодируем заранее. План от первого кадра исключает накопление времени ФК и сна.
         // Для VO и датчиков сохраняем исходную t, включая разрывы в записи.
-        if (pc_25fps || usb_128) {
+        if (pc_25fps || (usb_128 && !packed_five)) {
             if (!processed) first_ms = monotonic_ms();
             const double due_ms = first_ms + 40.0 * processed;
             double left_ms;
@@ -583,10 +603,10 @@ int main(int argc, char **argv)
                        gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi, noise},
                       history, emit_csv);
         prof.metric = phase_clock()-stamp;
-        if (pc_25fps || usb_128)
+        if (pc_25fps || (usb_128 && !packed_five))
             fprintf(stderr, "PACE %d %.6f %.6f\n", id, t0 - first_ms, monotonic_ms() - first_ms);
 #ifndef BASE_KLT
-        if (usb_128) {
+        if (usb_128 && !packed_five) {
             // Время всех попыток ФК на экспозиции, включая орто и повторные опоры.
             if (!processed)
                 fprintf(stderr,"PHASE input=%dx%d grid=%dx%d\n",small.cols,small.rows,
@@ -600,6 +620,9 @@ int main(int argc, char **argv)
         processed++;
     }
 
+#ifdef VO_FIVE
+    if (crops && (fgetc(crops)!=EOF || ferror(crops) || fclose(crops))) return 9;
+#endif
     if (gyro) fclose(gyro);
     metric.finish(emit_csv);
 

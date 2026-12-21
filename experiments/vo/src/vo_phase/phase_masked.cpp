@@ -362,6 +362,10 @@ static double phase_sharpness_ratio(const cv::Mat &a,const cv::Mat &b,cv::Point 
     return std::min(x,y)/std::max(1e-6,std::max(x,y));
 }
 
+#ifdef VO_FIVE
+#include "five.inc"
+#endif
+
 bool phase_refine(PhasePyramid &state, const cv::Mat &patch, cv::Rect spot,
                   cv::Matx33d a, cv::Matx33d b, double focal, MaskedPhaseResult &result)
 {

@@ -193,7 +193,7 @@ foreach(t vo_replay_klt vo_replay_ccorr)
 endforeach()
 add_dependencies(vo_replay vo_replay_klt vo_replay_ccorr)
 target_sources(vo_replay PRIVATE ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
-target_compile_definitions(vo_replay PRIVATE VO_MULTI_REPLAY)
+target_compile_definitions(vo_replay PRIVATE VO_MULTI_REPLAY VO_FIVE)
 
 add_executable(ortho_motion_test ortho_motion_test.cpp
     ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
