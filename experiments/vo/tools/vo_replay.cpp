@@ -239,7 +239,7 @@ static void emit_csv(const MetricResult &r)
 {
     if (g_min_emit_id >= 0 && r.frame < g_min_emit_id) return;
 #ifdef VO_FIVE
-    if (five_stage>=14)
+    if (five_stage>=14 && five_stage<=16)
         five_push(five_history,r.laser_session,r.t,
                   !strcmp(r.src,"jc02") && !strcmp(r.reason,"laser_confirmed") ? r.h : NAN);
 #endif
@@ -462,7 +462,7 @@ int main(int argc, char **argv)
     double previous_time=NAN;
     const char *stage=getenv("VO_FIVE_STAGE");
     if (stage) {
-        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>16) return 9;
+        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>22) return 9;
         five_stage=atoi(stage);
     }
     const char *path=getenv("VO_CROPS");
@@ -549,7 +549,7 @@ int main(int argc, char **argv)
         }
 
 #ifdef VO_FIVE
-        if (five_stage>=14) {
+        if (five_stage>=14 && five_stage<=16) {
             five_expansion=five_forecast(five_history,t,t-previous_time);
             previous_time=t;
         }

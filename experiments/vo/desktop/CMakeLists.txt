@@ -214,3 +214,8 @@ add_test(NAME five_check COMMAND five_check_test)
 
 add_executable(five_height_test ../research/height_test.cpp)
 add_test(NAME five_height COMMAND five_height_test)
+
+add_executable(peak_probe ../research/peak_probe.cpp ${SRC}/vo_phase/ortho.cpp ${SRC}/vo_klt/lens.cpp)
+target_compile_definitions(peak_probe PRIVATE VO_PHASE_ORTHO VO_FIVE)
+target_include_directories(peak_probe PRIVATE ${SRC}/vo_phase ${SRC}/vo ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(peak_probe PRIVATE ${OpenCV_LIBS})

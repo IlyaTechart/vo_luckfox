@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ФК · Доверие к локальным сдвигам</title>
+<style>
+body{background:#f2f6f8;color:#173248;font:16px/1.5 system-ui;margin:3vw auto;padding:0 3vw;max-width:1080px}
+section{background:white;border:1px solid #d0dfe6;border-radius:14px;padding:2%;margin:16px 0}
+h1,h2{margin:0 0 8px;line-height:1.25}h1{font-size:clamp(23px,4vw,38px)}h2{font-size:21px}
+header,small,p{color:#49657b}header{font-weight:600;margin-bottom:10px}
+label{display:inline-block;margin:0 12px 10px 0;font-size:14px}select{display:block;padding:8px;border:1px solid #a4bbc9;border-radius:6px;color:inherit;background:white;font:inherit;max-width:80vw}
+table{border-spacing:4px;width:100%;font-variant-numeric:tabular-nums;text-align:right}
+td,th{padding:6px 9px;white-space:nowrap;border-radius:4px}th:first-child{text-align:left}
+td{background:#f0f4f7}.down{background:#d7f2e7;color:#00583f}.up{background:#ffe7d8;color:#963809}
+.scroll{overflow:auto}small{display:block}svg{width:100%;min-width:640px}
+#summary{border-top:1px solid #dae3ea;padding-top:12px;font-weight:600}
+</style>
+<header>Песочница VO · 5 полётов · ПК</header>
+<h1>Как вес окна влияет на траекторию</h1>
+<section>
+<label>Вариант<select id="mode"></select></label>
+<label>С чем сравниваем<select id="base"></select></label>
+<label>Показатель<select id="unit"><option>RMSE, м</option><option>Ошибка финиша, м</option><option>Худшая из двух ошибок, %</option></select></label>
+<div id="summary"></div>
+<p>Верхнее число — значение выбранного варианта. Под ним — изменение относительно сравниваемого варианта. Для процентов разница указана в процентных пунктах.</p>
+<div class="scroll"><table id="grid"></table></div>
+<small>Зелёный фон означает уменьшение ошибки, оранжевый — рост. В каждом столбце одна привязка по началу соответствующего интервала. Масштаб 1:1.</small>
+</section>
+<section>
+<h2>Один и тот же фрагмент при разных сдвигах</h2>
+<p>На графике показана медиана отношения веса к весу при сдвиге ровно на 1 пиксель. Взяты 5 439 сочетаний текстуры и оси, прошедших проверку при всех девяти сдвигах.</p>
+<b style="color:#155cab">● Высота пика</b>　<b style="color:#af4d00">● Отклик в области 3×3</b>
+<div class="scroll"><svg viewBox="0 0 960 255" id="chart" role="img" aria-label="Зависимость относительного веса от дробного смещения"></svg></div>
+<small>По горизонтали — заданный сдвиг, пиксели. По вертикали — относительный вес. Изменение веса не равно ошибке смещения.</small>
+</section>
+<script>
+const [data,names,curves]=/*DATA*/;
+const el=id=>document.getElementById(id),fmt=(v,d=2)=>v.toFixed(d).replace('.',',');
+const flights=['03.12 · 022','03.12 · 023','04.12','10.12','16.12'];
+/** @brief Пересчитать разницы по неизменным интервалам и обновить таблицу. */
+function draw(){
+ const a=data[el('mode').value],b=data[el('base').value],u=el('unit').selectedIndex,d=u===2?4:2;
+ let html='<tr><th>Полёт</th>'+['FULL','S1','S2','S3','S4','S5','S6'].map(v=>'<th>'+v+'</th>').join('')+'</tr>';
+ flights.forEach((f,i)=>{
+   html+='<tr><th>'+f+'</th>';
+   for(let j=7*i;j<7*i+7;j++){
+     const delta=+(a[j][u]-b[j][u]).toFixed(d);
+     html+='<td class="'+(delta<0?'down':delta>0?'up':'')+'">'+fmt(a[j][u],d)+'<small>'+(delta>0?'+':'')+fmt(delta,d)+'</small></td>';
+   }
+   html+='</tr>';
+ });
+ el('grid').innerHTML=html;
+ const s=a.filter((v,i)=>i%7),full=a.filter((v,i)=>!(i%7));
+ el('summary').textContent=s.filter(v=>v[2]<=3).length+'/30 в допуске · Максимум на S1–S6 '+fmt(Math.max(...s.map(v=>v[2])),5)+'% · Среднее FULL '+fmt(full.reduce((t,v)=>t+v[u],0)/5,3)+(u===2?'%':' м');
+}
+for(const id of ['mode','base']){
+ el(id).innerHTML=Object.keys(data).map(k=>'<option value="'+k+'">'+k+' · '+names[k]+'</option>').join('');
+ el(id).value=id==='mode'?'21':'12';
+}
+for(const id of ['mode','base','unit'])el(id).onchange=draw;
+draw();
+const x=i=>75+i*104,y=v=>210-600*(v-.7);
+let svg='';
+for(let i=7;i<=10;i++)svg+='<path stroke="#d9e5ed" d="M65 '+y(i/10)+'h860"/><text x="16" y="'+(y(i/10)+5)+'">'+fmt(i/10,1)+'</text>';
+curves.forEach((v,i)=>svg+='<text text-anchor="middle" x="'+x(i)+'" y="241">'+String(v[0]).replace('.',',')+'</text>');
+for(const k of [1,2]){
+ const color=k===1?'#155cab':'#af4d00';
+ svg+='<polyline fill="none" stroke-width="3" stroke="'+color+'" points="'+curves.map((v,i)=>x(i)+','+y(v[k])).join(' ')+'"/>';
+ curves.forEach((v,i)=>svg+='<circle fill="'+color+'" cx="'+x(i)+'" cy="'+y(v[k])+'" r="5"><title>'+fmt(v[k],4)+'</title></circle>');
+}
+el('chart').innerHTML=svg;
+</script></html>
