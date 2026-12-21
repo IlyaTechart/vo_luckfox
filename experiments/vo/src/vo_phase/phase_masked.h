@@ -13,7 +13,7 @@ struct ImuSample;
 
 /** @brief Результат одной пары кадров. */
 struct MaskedPhaseResult {
-#ifdef VO_FIVE
+#ifdef VO_PEAK_PROBE
     double fine_weight=1; ///< Вес локального измерения в отдельной сборке для ПК.
 #endif
     cv::Point2d delta = {0,0};  ///< Сдвиг текстуры в пикселях исходного кадра.

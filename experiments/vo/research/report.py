@@ -70,6 +70,9 @@ def report():
            '|---|---|---|---|---|---|---|---|---|']
     details = []
     for stage,label in enumerate(LABEL):
+        # Архивные варианты доступны в отдельном коммите исследования.
+        if stage>=17 and not all((LOG/f's{stage}_{k}/stats.json').is_file() for k in FLIGHTS):
+            continue
         cells,segments,full = [],[],[]
         for k in FLIGHTS:
             folder = LOG/f's{stage}_{k}'

@@ -309,7 +309,7 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
         y=(y%spectrum.rows+spectrum.rows)%spectrum.rows;
         return spectrum.at<float>(y,x);
     };
-#ifdef VO_FIVE
+#ifdef VO_PEAK_PROBE
     if (fine) {
         // При дробном сдвиге часть отклика переходит к соседям даже без шума.
         double energy=0;
@@ -403,9 +403,6 @@ bool phase_refine(PhasePyramid &state, const cv::Mat &patch, cv::Rect spot,
     if (!(cv::norm(measured-guess)<=4)) return false;
     const cv::Point2d delta=(phase_horizontal_ray(b,center+measured)-start)*focal;
     if (!std::isfinite(delta.x) || !std::isfinite(delta.y)) return false;
-#ifdef VO_FIVE
-    result.fine_weight=five_stage>=21 ? match.fine_weight : match.response;
-#endif
     result.delta=delta;
     return true;
 }

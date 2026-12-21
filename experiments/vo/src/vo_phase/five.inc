@@ -12,10 +12,8 @@
 void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d b,
                  double focal, cv::Point2d coarse, bool center, MaskedPhaseResult &result)
 {
-    // Оцениваем вес до подгонки поля. Модель и выбор по полоскам сохраняем для сравнения.
-    const int mode=five_stage;
-    const int stage=(mode==20 || mode==22) ? 4 : (mode>=17 ? 12 : mode);
-    static const bool audit=getenv("VO_WINDOW_LOG")!=nullptr;
+    const int stage=five_stage;
+    const bool audit=stage>=11 && getenv("VO_WINDOW_LOG")!=nullptr;
     if (!stage || (!center && stage!=8) || !(focal>0)) return;
     const auto accepted=result.delta;
     const double c=cos(result.reference_yaw),s=sin(result.reference_yaw);
@@ -26,16 +24,6 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     int votes=0,bad=0,good=0;
     FivePoint points[5];
     points[0]={phase_horizontal_ray(a,{960,540})*focal,result.delta};
-    if (mode==18 || mode>=20) points[0].weight=result.fine_weight;
-    if (mode==19) {
-        const cv::Point2d pixel(960,540);
-        const auto p=phase_horizontal_ray(a,pixel);
-        const auto shift=five_predict(back,p,accepted/focal,pixel);
-        const auto d=five_predict(back,p,coarse/focal,pixel);
-        double gain;
-        five_local(history.left[0],five_patch(0),shift,d,gain);
-        points[0].weight=five_gain_weight(gain);
-    }
     int count=center ? 1 : 0;
     const bool measure=stage>=2;
     const bool photo=stage!=6 && center;
@@ -59,20 +47,15 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
                 if (match.response>=.25 && match.psr>=8 && cv::norm(shift-d)<=4) {
                     const auto flow=(phase_horizontal_ray(b,pixel+shift)-p)*focal;
                     if (std::isfinite(flow.x) && std::isfinite(flow.y)) {
-                        double gain=NAN,quality=NAN;
-                        if (audit || mode==17 || mode==19)
-                            quality=five_local(l,patch,shift,d,gain);
                         if (audit) {
+                            double gain;
+                            const double quality=five_local(l,patch,shift,d,gain);
                             const double test=five_audit(history,i,a,back,flow/focal,coarse/focal);
                             fprintf(stderr,"WINDOW %d %d %.8g %.8g %.8g %.8g %.8g %.8g\n",
                                     trace_capture_id,i,match.response,match.psr,cv::norm(shift-d),
                                     quality,gain,test);
                         }
-                        double w=1;
-                        if (mode==18 || mode==20) w=match.response;
-                        if (mode>=21) w=match.fine_weight;
-                        if (mode==19) w=five_gain_weight(gain);
-                        if (!(mode==17 && gain<-.005)) points[count++]={p*focal,flow,w};
+                        points[count++]={p*focal,flow};
                     }
                 }
             }

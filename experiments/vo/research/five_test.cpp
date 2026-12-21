@@ -23,31 +23,10 @@ static bool check(int stage,double spin,double scale,bool outlier)
            fabs(fit.spin-spin)<1e-10 && fabs(fit.scale-scale)<1e-10;
 }
 
-/** @brief Проверить веса на симметричных лучах с одной известной ошибкой в центре.
- * @return Успех при правильном среднем, устойчивости к общему множителю и отклонении NaN.
- */
-static bool weighted()
-{
-    FivePoint p[5]={{{0,0},{1,0},.25},{{400,0},{}},{{-400,0},{}},
-                    {{0,400},{}},{{0,-400},{}}};
-    for (int pass=0;pass<2;pass++) {
-        FiveFit fit;
-        if (!five_solve(p,31,4,fit) || cv::norm(fit.delta-cv::Point2d(1./17,0))>1e-10 ||
-            fabs(fit.spin)+fabs(fit.scale)>1e-10) return false;
-        for (auto &v:p) v.weight*=2;
-    }
-    FiveFit bad;
-    p[0].weight=NAN;
-    if (five_solve(p,31,4,bad)) return false;
-    p[0].weight=0;
-    return !five_solve(p,31,4,bad);
-}
-
 /** @brief Выполнить тесты без зависимости от флага NDEBUG.
  * @return Ноль при совпадении с заданным переносом и отклонении вырожденных групп. */
 int main()
 {
-    if (!weighted()) return 5;
     FivePoint empty[5]={};
     if (five_consensus(empty,5,4).count || five_consensus(empty,2,4).count) return 1;
     for (bool outlier : {false,true}) {
