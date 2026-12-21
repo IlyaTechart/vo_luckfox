@@ -24,6 +24,7 @@
 #include "../vo_phase/phase_profile.h"
 #ifdef VO_PHASE_ORTHO
 #include "ortho.h"
+#include "../vo_phase/phase_pyramid.h"
 #endif
 #ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
@@ -238,10 +239,11 @@ static cv::Rect phase_valid_rect(const cv::Mat &mask)
  * @param previous предыдущий кадр CV_8U или CV_32F @param current выровненный кадр того же типа
  * @param scale_x масштаб по x @param scale_y масштаб по y @param[out] result результат
  * @param state пороги оценки отклика и PSR
- * @param debug 1 — сохранить цветную корреляционную поверхность. */
+ * @param debug 1 — сохранить цветную корреляционную поверхность.
+ * @param fine Для второго этапа требовать контраст от 3 и не менять диагностику основной пары. */
 static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
                             double scale_x, double scale_y, MaskedPhaseState &state,
-                            MaskedPhaseResult &result, int debug)
+                            MaskedPhaseResult &result, int debug, bool fine=false)
 {
     // Окно Ханна само образует пик даже на совершенно однотонной паре.
     // Такая пара не содержит информации о сдвиге и не должна считаться измерением.
@@ -249,9 +251,9 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     cv::meanStdDev(previous,mean_a,sigma_a);
     cv::meanStdDev(current,mean_b,sigma_b);
 #ifdef VO_PHASE_TRACE
-    phase_trace_contrast(sigma_a[0],sigma_b[0]);
+    if (!fine) phase_trace_contrast(sigma_a[0],sigma_b[0]);
 #endif
-    if (sigma_a[0]<1e-6 || sigma_b[0]<1e-6) return;
+    if (std::min(sigma_a[0],sigma_b[0]) < (fine ? 3.0 : 1e-6)) return;
     cv::Mat a,b,window;
     // Убираем фон до окна Ханна, чтобы его неподвижный рисунок не тянул пик к нулю.
     previous.convertTo(a,CV_32F,1,-mean_a[0]);
@@ -296,7 +298,7 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
     cv::Point where;
     cv::minMaxLoc(spectrum,NULL,&peak,NULL,&where);
 #ifdef VO_PHASE_TRACE
-    phase_trace_peaks(spectrum,where);
+    if (!fine) phase_trace_peaks(spectrum,where);
 #endif
     result.response=peak;
     cv::Point2d integer(where.x>spectrum.cols/2 ? where.x-spectrum.cols : where.x,
@@ -336,6 +338,71 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
         cv::circle(result.peak,center,5,cv::Scalar(80,255,80),1);
     }
 }
+
+#ifdef VO_PHASE_ORTHO
+/** @brief Перенести точку матрицы на горизонтальную плоскость в системе опоры.
+ * @param rot Матрица из камеры в горизонтальные оси. @param p Точка исходника.
+ * @return Луч в долях высоты. */
+static cv::Point2d phase_horizontal_ray(cv::Matx33d rot, cv::Point2d p)
+{
+    const cv::Point2d u=klt_lens_ray(phase_ortho_lens,p);
+    const cv::Vec3d q=rot*cv::Vec3d(u.x,u.y,1);
+    if (!(q[2]>1e-5)) return {NAN,NAN};
+    return {q[0]/q[2],q[1]/q[2]};
+}
+
+/** @brief Сопоставить резкость по одной оси на соседних кадрах.
+ * @param a Первое окно. @param b Второе окно. @param h Смещение на один пиксель.
+ * @return Отношение меньшего градиента к большему, ноль для пустых окон. */
+static double phase_sharpness_ratio(const cv::Mat &a,const cv::Mat &b,cv::Point h)
+{
+    const cv::Rect r(0,0,a.cols-h.x,a.rows-h.y);
+    const double x=cv::norm(a(r),a(r+h),cv::NORM_L2);
+    const double y=cv::norm(b(r),b(r+h),cv::NORM_L2);
+    return std::min(x,y)/std::max(1e-6,std::max(x,y));
+}
+
+bool phase_refine(PhasePyramid &state, const cv::Mat &patch, cv::Rect spot,
+                  cv::Matx33d a, cv::Matx33d b, double focal, MaskedPhaseResult &result)
+{
+    if (state.previous.size()!=PHASE_CENTER.size() || state.previous.type()!=CV_8UC1 ||
+        patch.size()!=PHASE_PATCH.size() || patch.type()!=CV_8UC1 || !(focal>0)) return false;
+
+    // Прогноз задан на горизонтальной плоскости в осях курса опорного кадра.
+    const double c=cos(result.reference_yaw), s=sin(result.reference_yaw);
+    const cv::Matx33d level(c,s,0,-s,c,0,0,0,1);
+    a=level*a;
+    b=level*b;
+    const cv::Point2d center(960,540);
+    const cv::Point2d start=phase_horizontal_ray(a,center);
+    const cv::Point2d predicted=start+result.delta/focal;
+    const cv::Vec3d ray=b.t()*cv::Vec3d(predicted.x,predicted.y,1);
+    if (!(ray[2]>1e-5)) return false;
+    const cv::Point2d guess=cv::Point2d(klt_lens_pixel(phase_ortho_lens,{ray[0]/ray[2],ray[1]/ray[2]}))-center;
+    if (!(cv::norm(guess)<=PHASE_RADIUS)) return false;
+    const cv::Point jump(cvRound(guess.x),cvRound(guess.y));
+    const cv::Rect right=PHASE_CENTER+jump;
+    if (!((PHASE_CENTER+PHASE_PATCH.tl())&state.spot).empty() ||
+        !((right+PHASE_PATCH.tl())&spot).empty()) return false;
+
+    // Резкое изменение смаза между экспозициями может дать ложный узкий пик.
+    const cv::Mat &l=state.previous;
+    const cv::Mat r=patch(right);
+    if (phase_sharpness_ratio(l,r,{1,0})<.70 || phase_sharpness_ratio(l,r,{0,1})<.70) return false;
+    MaskedPhaseResult match;
+    phase_correlate(l,r,1,1,state.fine,match,0,true);
+    if (!(match.response>=.25 && match.psr>=8 &&
+          (result.response<.80 || match.response>=.90))) return false;
+
+    // Целый перенос окна уже сделан. Второй пик определяет только остаток.
+    const cv::Point2d measured=cv::Point2d(jump)+match.delta;
+    if (!(cv::norm(measured-guess)<=4)) return false;
+    const cv::Point2d delta=(phase_horizontal_ray(b,center+measured)-start)*focal;
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y)) return false;
+    result.delta=delta;
+    return true;
+}
+#endif
 
 #endif
 

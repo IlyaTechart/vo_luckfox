@@ -16,6 +16,11 @@ int tracker_option(const char *key, const char *value)
         return 1;
 #endif
     }
+    if (!strcmp(key,"phase-pyramid")) {
+        if (strcmp(value,"0") && strcmp(value,"1")) return -1;
+        tracker_params()->phase_pyramid=value[0]=='1';
+        return 1;
+    }
     if (strcmp(key,"gyro-bias-y") && strcmp(key,"gyro-bias-z") &&
         strcmp(key,"vo-height") && strcmp(key,"phase-width") && strcmp(key,"phase-response") &&
         strcmp(key,"phase-overlap") && strcmp(key,"phase-crop") && strcmp(key,"phase-psr") &&

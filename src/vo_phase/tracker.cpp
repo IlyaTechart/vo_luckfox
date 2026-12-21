@@ -13,6 +13,12 @@
 #endif
 #include "sensor_filter.h"
 #include "phase_masked.h"
+#include "../vo_phase/phase_pyramid.h"
+#include "../vo_phase/phase_profile.h"
+#if defined(VO_PHASE_ORTHO) && !defined(VO_ORTHO_KLT) && !defined(VO_ORTHO_ZNCC) && !defined(VO_USE_CCORR)
+#include "ortho.h"
+#define VO_PHASE_PYRAMID 1 ///< Только цели, содержащие реализацию фазовой корреляции с ортокартой.
+#endif
 #include "feature_grid.h" // Размер сетки для воспроизведения старых points.bin.
 #include <limits>
 #include <cmath>
@@ -31,6 +37,21 @@ const TrackerState *tracker_state() { return &st; }
 void tracker_set_focal(double f) { focal = f; }
 
 static MaskedPhaseState phase_state; ///< Предыдущая малая копия; полного дополнительного кадра нет.
+#ifdef VO_PHASE_PYRAMID
+static PhasePyramid pyramid; ///< Только соседняя пара, в кольцо старых опор не входит.
+#endif
+
+bool phase_pyramid_enabled(cv::Size full)
+{
+#ifdef VO_PHASE_PYRAMID
+    return tp_.phase_pyramid && ortho_method()==VO_PHASE && phase_ortho_lens.fx>0 &&
+           tp_.phase_width==64 && full==cv::Size(1920,1080);
+#else
+    (void)full;
+    return false;
+#endif
+}
+
 static const int PHASE_ANCHORS = 10; ///< Ёмкость кольца принятых опор.
 static const double PHASE_RECOVERY_SECONDS = .2; ///< Предел возраста опоры, с.
 static const double PHASE_HINT_SECONDS = .15; ///< Срок доверия скорости после принятого измерения.
@@ -75,6 +96,9 @@ static double phase_yaw_offset = 0;  ///< Привязка IMU к общему �
 /** @brief Освободить опорные данные после завершения фоновых задач, сохранив общий путь. */
 static void discard_reference(void)
 {
+#ifdef VO_PHASE_PYRAMID
+    pyramid.previous.release();
+#endif
     tilt_filter = TiltFilter{};
     st.vx=st.vy=st.vth=0;
     st.m=Motion(); st.guess=Motion();
@@ -100,9 +124,10 @@ void tracker_reset(void)
  * @param gray Полная яркость для программной подготовки или пустая при готовой копии.
  * @param full Размер изображения, в пикселях которого выражаются все сдвиги.
  * @param t Время экспозиции. @param imu Углы или nullptr. @param spot Засветка в исходнике.
- * @param scaled Подготовленная яркость либо пустая матрица. */
+ * @param scaled Подготовленная яркость либо пустая матрица.
+ * @param patch Центральная область Full HD до уменьшения. */
 static void update_phase(const cv::Mat &gray, cv::Size full, double t, const ImuSample *imu,
-                         cv::Rect spot, const cv::Mat &scaled)
+                         cv::Rect spot, const cv::Mat &scaled, const cv::Mat &patch)
 {
     st.phase_min_response=NAN;
     st.algorithm=ortho_method();
@@ -165,6 +190,9 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
     }
 #endif
     MaskedPhaseResult result;
+#ifdef VO_PHASE_PYRAMID
+    const cv::Matx33d previous_r=phase_state.previous_r;
+#endif
     double ms=masked_phase_update(phase_state,gray,focal,valid_imu,
                                   valid_imu?imu->roll:0,valid_imu?imu->pitch:0,yaw,result,0,hint,spot,scaled,full);
     // Окна перекрываются. Интегрируем среднюю скорость только за последний шаг.
@@ -271,6 +299,24 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
 #ifdef VO_PHASE_TRACE
     phase_trace_finish(decision,result.accepted?(recovered?"retry":"pair"):"",forecast_error,disagreement);
 #endif
+#ifdef VO_PHASE_PYRAMID
+    // Уточняем после выбора опоры, до обновления скорости и координат.
+    if (phase_pyramid_enabled(full) && patch.size()==PHASE_PATCH.size() && patch.type()==CV_8UC1) {
+        const auto begin=cv::getTickCount();
+        if (valid_imu && result.accepted && !recovered && span==1)
+            phase_refine(pyramid,patch,spot,previous_r,phase_state.previous_r,focal,result);
+        patch(PHASE_CENTER).copyTo(pyramid.previous);
+        pyramid.spot=spot;
+        const double extra=(cv::getTickCount()-begin)*1000/cv::getTickFrequency();
+        ms+=extra;
+        if (phase_profile_enabled()) phase_profile().fft+=extra;
+    } else {
+        // Пакеты без центра нельзя связывать с более старым окном.
+        pyramid.previous.release();
+    }
+#else
+    (void)patch;
+#endif
     st.guess.dx=hint.x; st.guess.dy=hint.y;
     st.phase_min_response=result.min_response;
     st.phase={result.ready,(float)result.delta.x,(float)result.delta.y,(float)result.response,
@@ -312,12 +358,14 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
 
 void tracker_update(const cv::Mat &gray, int, double t, const ImuSample *imu, double, cv::Rect spot, const cv::Mat &scaled)
 {
-    update_phase(gray, gray.size(), t, imu, spot, scaled);
+    const cv::Mat patch=phase_pyramid_enabled(gray.size()) ? gray(PHASE_PATCH) : cv::Mat();
+    update_phase(gray, gray.size(), t, imu, spot, scaled, patch);
 }
 
-void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu, cv::Rect spot)
+void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu,
+                           cv::Rect spot, const cv::Mat &patch)
 {
-    update_phase({}, full, t, imu, spot, copy);
+    update_phase({}, full, t, imu, spot, copy, patch);
 }
 
 // ---- Снимок для рисования из другого потока ----

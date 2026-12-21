@@ -60,8 +60,10 @@ void masked_phase_init(MaskedPhaseState &state, int width, double response,
 
 /** @brief Передать трекеру готовую малую яркость без владения исходным кадром.
  * @param copy Копия размера phase_source_size. @param full Размер кадра камеры.
- * @param t Время экспозиции. @param imu Углы или nullptr. @param spot Засветка в полном кадре. */
-void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu, cv::Rect spot);
+ * @param t Время экспозиции. @param imu Углы или nullptr. @param spot Засветка в полном кадре.
+ * @param patch Центральная область PHASE_PATCH без уменьшения либо пустая матрица. */
+void phase_update_prepared(const cv::Mat &copy, cv::Size full, double t, const ImuSample *imu,
+                           cv::Rect spot, const cv::Mat &patch = {});
 
 /** @brief Размер входной копии до выравнивания или ортопроекции.
  * @param full Размер исходника. @param width Ширина сетки ФК. @return Размер яркости для одной экспозиции. */

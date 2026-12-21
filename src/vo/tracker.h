@@ -89,6 +89,7 @@ struct TrackerState {
 struct TrackerParams {
     double gyro_bias_y = 0, gyro_bias_z = 0; ///< Измеренный ноль гироскопа FRD, рад/с.
     int phase_width = 64;    ///< Ширина малой копии для FFT.
+    bool phase_pyramid = true; ///< Уточнение орто-ФК 64×36 исходными пикселями центра Full HD.
     float phase_response = .2f; ///< Минимальный отклик.
     double ccorr_min_peak_gap = CCORR_DEFAULT_PEAK_GAP; ///< Требуемая разница между двумя пиками ZNCC.
     float phase_overlap = .5f;  ///< Минимальная доля настоящего изображения.

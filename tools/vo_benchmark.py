@@ -343,7 +343,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
     @param overrides Список дополнительных аргументов [-ключ, значение, ...].
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @param pc_25fps Начинать обработку очередного изображения каждые 40 мс.
-    @param usb128 Подать с диска такие же пакеты Y128, как по USB на плату, с тактом 25 Гц.
+    @param usb128 Подать с диска такие же пакеты Y128 или Y12P, как по USB на плату, с тактом 25 Гц.
     @return Длительность прогона на стене, с.
     """
     binary = ROOT / 'desktop/build/vo_replay'
@@ -370,7 +370,7 @@ def run_pc_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, gyr
         *overrides,
     ]
     if usb128:
-        packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1)
+        packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1, usb128_center(flight, overrides))
         t0 = time.monotonic()
         with packets.open('rb') as src, (out_dir / 'metric.csv').open('wb') as out_f, \
                 (out_dir / 'replay.err').open('wb') as err_f:
@@ -416,23 +416,40 @@ def send_frames_with_ack(ff_cmd, ip, port, count):
                 dec.kill()
 
 
-def prepare_usb128(ff_cmd, out_dir, count):
+def usb128_center(flight, overrides):
+    """@brief Выбрать пакет с центром только для сетки 64 с включённой пирамидой.
+    @param flight Каталог полёта. @param overrides Ключи повтора после настроек записи.
+    @return True, если в пакет нужно включить исходные пиксели центра.
+    """
+    settings = {'phase-width': '64', 'phase-pyramid': '1'}
+    for line in (flight / 'vo.cfg').read_text().splitlines():
+        fields = line.partition('#')[0].split()
+        if len(fields) == 2:
+            settings[fields[0].lstrip('-')] = fields[1]
+    for key, value in zip(overrides, overrides[1:]):
+        if key.lstrip('-') in settings:
+            settings[key.lstrip('-')] = value
+    return float(settings['phase-width']) == 64 and settings['phase-pyramid'] == '1'
+
+
+def prepare_usb128(ff_cmd, out_dir, count, center=False):
     """@brief Подготовить поток яркости и масок на ПК до запуска такта 25 Гц.
     @param ff_cmd Полный декодер с адресом назначения в последнем аргументе.
     @param out_dir Отдельный каталог повтора.
     @param count Ожидаемое число экспозиций.
-    @return Проверенный файл пакетов Y128.
+    @param center Добавлять область 184×156 из исходного изображения.
+    @return Проверенный файл пакетов Y128 или Y12P.
     """
     path = out_dir / 'frames.y128'
     packer = ROOT / 'desktop/build/vo_replay'
     with path.open('wb') as dst, subprocess.Popen([*ff_cmd[:-1], 'pipe:1'], stdout=subprocess.PIPE) as dec:
         try:
-            subprocess.run([str(packer), '--pack-128'], stdin=dec.stdout, stdout=dst, check=True)
+            subprocess.run([str(packer), '--pack-128-center' if center else '--pack-128'], stdin=dec.stdout, stdout=dst, check=True)
         finally:
             dec.stdout.close()
         if dec.wait():
             raise RuntimeError('Ошибка декодирования видео для Y128')
-    if path.stat().st_size != count * (128 * 72 + 24):
+    if path.stat().st_size != count * (128 * 72 + 24 + (184 * 156 if center else 0)):
         raise ValueError('Число пакетов Y128 расходится с индексом видео')
     return path
 
@@ -449,7 +466,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
     @param port TCP-порт передачи сырых кадров Y на плату.
     @param gyro Файл отсчётов гироскопа либо None для повтора без гироскопа.
     @param frame_ack Дожидаться обработки перед отправкой каждой следующей экспозиции.
-    @param usb128 Передавать готовые пакеты Y128 и выдерживать 25 Гц на плате.
+    @param usb128 Передавать готовые пакеты Y128 или Y12P и выдерживать 25 Гц на плате.
     @return Кортеж (длительность с, SSH-хост платы, IP платы).
     """
     ctl = ROOT / 'scripts/board_ctl.sh'
@@ -502,7 +519,7 @@ def run_board_replay(flight, cache_dir, out_dir, start_ord, end_ord, overrides, 
         '-threads', '1','-frames:v',str(end_ord-start_ord+1), '-f', 'rawvideo', f'tcp://{ip}:{port}',
     ]
 
-    packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1) if usb128 else None
+    packets = prepare_usb128(ff_cmd, out_dir, end_ord - start_ord + 1, usb128_center(flight, overrides)) if usb128 else None
     t0 = time.monotonic()
     with (out_dir / 'metric.csv').open('w', encoding='utf-8') as out_f, \
             (out_dir / 'replay.err').open('w', encoding='utf-8') as err_f:

@@ -72,6 +72,7 @@
 #ifdef VO_PHASE_TRACE
 #include "phase_trace.h"
 #include "phase_masked.h"
+#include "../vo_phase/phase_pyramid.h"
 #endif
 #include "rga_prep.h"
 #include "tracker_frames.h"
@@ -449,6 +450,7 @@ static void *capture_thread(void *arg)
 /** @brief Готовая к ФК экспозиция. Все координаты пятна относятся к полному кадру. */
 struct PhaseExposure {
     cv::Mat small;       ///< Независимая яркость до применения маски и прогноза.
+    cv::Mat patch;       ///< Независимая область исходной яркости для уточнения смещения.
     ExposureStatus exposure; ///< Копия показаний автоматики для главного потока.
     PhaseProfile profile; ///< Замеры подготовки передаются вместе с кадром.
     cv::Rect spot;       ///< Область пятна, найденная на полном кадре.
@@ -475,6 +477,7 @@ static void *prepare_phase(void *arg)
     (void)arg;
     const cv::Size full(CAM_W, CAM_H);
     const cv::Size size = phase_source_size(full, tracker_params()->phase_width);
+    const bool pyramid = phase_pyramid_enabled(full);
     bool use_rga = size == cv::Size(64,36) && !phase_ortho;
     int dropped = 0, peak = 0;
     PhaseExposure item{};
@@ -510,6 +513,8 @@ static void *prepare_phase(void *arg)
         item.profile.spot = phase_clock()-stamp;
         stamp = phase_clock();
         if (!use_rga) phase_resize_area(gray, item.small, size);
+        // После возврата DMA-буфера камера может сразу перезаписать исходник.
+        if (pyramid) gray(PHASE_PATCH).copyTo(item.patch);
         item.profile.resize = phase_clock()-stamp;
         if (RK_MPI_MMZ_FlushCacheEnd(prep_input,0,full.area(),RK_MMZ_SYNC_READONLY)) {
             prepare_failed = true;
@@ -988,7 +993,7 @@ int main(int argc, char **argv)
         const int prev_refs = tracker_state()->refs;
 #ifdef VO_PHASE_TRACE
         phase_profile() = prepared ? item.profile : PhaseProfile{};
-        if (prepared) phase_update_prepared(item.small, {out_w,out_h}, t_frame, imu.valid?&imu:nullptr, item.spot);
+        if (prepared) phase_update_prepared(item.small, {out_w,out_h}, t_frame, imu.valid?&imu:nullptr, item.spot, item.patch);
         else
 #endif
             engine_update(gray,t_frame,imu.valid?&imu:NULL,m01_spot(gray));

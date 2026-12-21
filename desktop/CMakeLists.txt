@@ -69,6 +69,7 @@ target_include_directories(phase_buffer_probe PRIVATE ../src/vo ../src/vo_phase 
 target_link_libraries(phase_buffer_probe ${OpenCV_LIBS})
 add_test(NAME phase_undistort COMMAND phase_buffer_probe --undistort-test)
 add_test(NAME phase_ortho COMMAND phase_buffer_probe --ortho-test)
+add_test(NAME phase_pyramid COMMAND phase_buffer_probe --pyramid-test)
 add_test(NAME phase_prepared COMMAND phase_buffer_probe --prepared-test)
 add_test(NAME phase_buffer_probe COMMAND phase_buffer_probe --self-test)
 

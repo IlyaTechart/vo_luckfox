@@ -14,6 +14,7 @@
 #include <string>
 #include <opencv2/opencv.hpp>
 #include "phase_masked.h"
+#include "phase_pyramid.h"
 #include "ortho.h"
 
 struct Sample {
@@ -289,11 +290,55 @@ static int prepared_self_test()
     return 0;
 }
 
+/** @brief Проверить остаточный сдвиг и сохранение первого измерения при отбраковке.
+ * @return Ноль при прохождении всех проверок границ и качества.
+ */
+static int pyramid_self_test()
+{
+    klt_lens_parse("1440,1440,960,540,0,0,0,0,0",phase_ortho_lens);
+    PhasePyramid state;
+    // Шаг строки больше ширины области, как при чтении прямо из кадра камеры.
+    cv::Mat full(1080,1920,CV_8UC1);
+    cv::Mat patch=full(PHASE_PATCH);
+    cv::RNG(117).fill(patch,cv::RNG::UNIFORM,0,180);
+    const cv::Matx33d r=cv::Matx33d::eye();
+    MaskedPhaseResult step;
+    step.response=.7;
+    for (const cv::Point move : {cv::Point(2,0),{4,0},{10,0},{-60,0},{0,60},{0,-60},{8,-2}}) {
+        state.previous=patch(PHASE_CENTER+move).clone();
+        step.delta=cv::Point2d(move)*.995;
+        if (!phase_refine(state,patch,{},r,r,1440,step) || cv::norm(step.delta-cv::Point2d(move))>.001)
+            return 1;
+    }
+    // Остаток одного пикселя нужно добавить к прогнозу ровно один раз.
+    const cv::Point2d predicted(9,0);
+    step.delta=predicted;
+    state.previous=patch(PHASE_CENTER+cv::Point(10,0)).clone();
+    if (!phase_refine(state,patch,{},r,r,1440,step) || cv::norm(step.delta-cv::Point2d(10,0))>.1)
+        return 2;
+    step.delta=predicted;
+    const cv::Rect spot(960,540,2,2);
+    if (phase_refine(state,patch,spot,r,r,1440,step)) return 3;
+    state.spot=spot;
+    if (phase_refine(state,patch,{},r,r,1440,step)) return 4;
+    state.spot={};
+    if (phase_refine(state,{}, {},r,r,1440,step)) return 5;
+    cv::Mat blurred;
+    cv::blur(patch,blurred,{17,1});
+    if (phase_refine(state,blurred,{},r,r,1440,step)) return 6;
+    state.previous=patch(PHASE_CENTER+cv::Point(15,0)).clone();
+    if (phase_refine(state,patch,{},r,r,1440,step) || step.delta!=predicted) return 7;
+    step.delta={61,0};
+    if (phase_refine(state,patch,{},r,r,1440,step) || step.delta!=cv::Point2d(61,0)) return 8;
+    return 0;
+}
+
 /** @brief Прочитать серый поток и метаданные; записать все варианты в один CSV.
  * @param argc число аргументов @param argv meta.csv result.csv @return код завершения. */
 int main(int argc,char **argv)
 {
     cv::setNumThreads(1);
+    if(argc==2 && !strcmp(argv[1],"--pyramid-test"))return pyramid_self_test();
     if(argc==2 && !strcmp(argv[1],"--prepared-test"))return prepared_self_test();
     if(argc==2 && !strcmp(argv[1],"--undistort-test"))return undistort_self_test();
     if(argc==2 && !strcmp(argv[1],"--ortho-test"))return ortho_self_test();

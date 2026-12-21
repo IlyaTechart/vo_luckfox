@@ -20,6 +20,7 @@
 #include "klt.h"
 #endif
 #include "phase_masked.h"
+#include "../src/vo_phase/phase_pyramid.h"
 #include "phase_size.h"
 #include "phase_profile.h"
 #include "ortho.h"
@@ -98,14 +99,16 @@ static bool read_exact(int fd, unsigned char *dst, size_t size)
     return true;
 }
 
-enum { SMALL_MAGIC = 0x59313238 }; ///< Метка Y128. За ней номер в потоке и прямоугольник пятна.
+static constexpr uint32_t PATCH_MAGIC = 0x59313250; ///< Y12P содержит исходный центр сразу после малой яркости.
+static constexpr uint32_t SMALL_MAGIC = 0x59313238; ///< Метка Y128. За ней номер в потоке и прямоугольник пятна.
 
 #if defined(VO_MULTI_REPLAY) && !defined(VO_REPLAY_DMA)
 /** @brief Уменьшить кадры до ортообработки тем же кодом, что и на борту.
+ * @param center Добавить область для уточнения сдвига на принимающей стороне.
  * @return Ноль при полном вводе и выводе без ошибок. */
-static int pack_small()
+static int pack_small(bool center)
 {
-    cv::Mat gray(1080,1920,CV_8UC1), small;
+    cv::Mat gray(1080,1920,CV_8UC1), small, patch;
     unsigned index=0;
     cv::setNumThreads(1);
     for (;;) {
@@ -114,10 +117,14 @@ static int pack_small()
         if (bytes!=gray.total()) return 6;
         const cv::Rect spot=m01_spot(gray);
         phase_resize_area(gray,small,{128,72});
-        const uint32_t head[]={htonl(SMALL_MAGIC),htonl(index++),htonl(spot.x),
+        const uint32_t head[]={htonl(center ? PATCH_MAGIC : SMALL_MAGIC),htonl(index++),htonl(spot.x),
                                htonl(spot.y),htonl(spot.width),htonl(spot.height)};
         if (fwrite(head,sizeof(head),1,stdout)!=1 ||
             fwrite(small.data,small.total(),1,stdout)!=1) return 6;
+        if (center) {
+            gray(PHASE_PATCH).copyTo(patch);
+            if (fwrite(patch.data,patch.total(),1,stdout)!=1) return 6;
+        }
     }
     return index && fflush(stdout)==0 ? 0 : 6;
 }
@@ -128,17 +135,24 @@ static int pack_small()
  * @param index Номер кадра от начала потока.
  * @param spot Маска в координатах 1920×1080.
  * @param small Готовая яркость 128×72.
+ * @param patch Область исходника, пустая для старого формата Y128.
  * @return Успех при полном корректном пакете. */
-static bool read_small(int fd, unsigned index, cv::Rect &spot, cv::Mat &small)
+static bool read_small(int fd, unsigned index, cv::Rect &spot, cv::Mat &small, cv::Mat &patch)
 {
     uint32_t h[6];
     if (!read_exact(fd,reinterpret_cast<unsigned char *>(h),sizeof(h))) return false;
     for (auto &value : h) value=ntohl(value);
-    if (h[0]!=SMALL_MAGIC || h[1]!=index || h[2]>1920 || h[3]>1080 ||
+    if ((h[0]!=SMALL_MAGIC && h[0]!=PATCH_MAGIC) || h[1]!=index || h[2]>1920 || h[3]>1080 ||
         h[4]>1920-h[2] || h[5]>1080-h[3]) return false;
     spot=cv::Rect(h[2],h[3],h[4],h[5]);
     small.create(72,128,CV_8UC1);
-    return read_exact(fd,small.data,small.total());
+    if (!read_exact(fd,small.data,small.total())) return false;
+    if (h[0]==SMALL_MAGIC) {
+        patch.release();
+        return true;
+    }
+    patch.create(PHASE_PATCH.size(),CV_8UC1);
+    return read_exact(fd,patch.data,patch.total());
 }
 
 /**
@@ -245,7 +259,8 @@ static void emit_csv(const MetricResult &r)
 int main(int argc, char **argv)
 {
 #if defined(VO_MULTI_REPLAY) && !defined(VO_REPLAY_DMA)
-    if (argc==2 && !strcmp(argv[1],"--pack-128")) return pack_small();
+    if (argc==2 && !strcmp(argv[1],"--pack-128")) return pack_small(false);
+    if (argc==2 && !strcmp(argv[1],"--pack-128-center")) return pack_small(true);
 #endif
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vo.cfg> <meta.txt> <laser.txt> [--mode phase|klt|ccorr] [--phase-study heading|position|both] [--legacy|--spatial-only] [--listen PORT [--frame-ack] | --pc-25fps] [--range START END] [-key val ...]\n", argv[0]);
@@ -432,7 +447,7 @@ int main(int argc, char **argv)
         }
     }
 
-    cv::Mat gray(1080, 1920, CV_8UC1), mid, small;
+    cv::Mat gray(1080, 1920, CV_8UC1), mid, small, patch;
 #ifndef BASE_KLT
     const cv::Size ortho_src_size = phase_source_size(gray.size(), tracker_params()->phase_width);
     const cv::Size regular_size = phase_copy_size(gray.size(), tracker_params()->phase_width);
@@ -499,7 +514,7 @@ int main(int argc, char **argv)
 #ifdef VO_REPLAY_DMA
         if (!usb_128) dst=replay_dma_begin();
 #endif
-        if (usb_128 ? !read_small(stream_fd,processed,spot,small)
+        if (usb_128 ? !read_small(stream_fd,processed,spot,small,patch)
                     : (!dst || !read_exact(stream_fd,dst,gray.total()))) {
             fprintf(stderr, "vo_replay: premature EOF on frame ordinal %d (id %d)\n", ordinal, id);
             fclose(meta);
@@ -550,7 +565,10 @@ int main(int argc, char **argv)
             }
         }
         prof.resize = phase_clock()-stamp;
-        phase_update_prepared(small, gray.size(), t, valid ? &imu : nullptr, spot);
+        if (!usb_128 && phase_pyramid_enabled(gray.size())) patch=gray(PHASE_PATCH);
+        if (usb_128 && !processed && phase_pyramid_enabled(gray.size()) && patch.empty())
+            fprintf(stderr,"Y128 without center: phase pyramid disabled for this frame format\n");
+        phase_update_prepared(small, gray.size(), t, valid ? &imu : nullptr, spot, patch);
 #endif
         const double elapsed_ms = monotonic_ms() - t0;
 
