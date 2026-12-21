@@ -31,9 +31,16 @@
 
 /**
  * @brief Открыть камеру (UYVY 1920×1080), выделить буферы и включить захват.
+ * @param buffered Увеличить запас DMA для автономной записи с ФК.
  * @return длина строки кадра в байтах (bytesperline, обычно 3840) или -1 при ошибке
  */
-int camera_open(void);
+int camera_open(bool buffered = false);
+
+/** @brief Проверить, что загрузчик драйверов выбрал указанный профиль CSI.
+ * @param[in] model Имя профиля imx290 или imx462.
+ * @return 1 при наличии привязанного драйвера выбранной камеры.
+ */
+int camera_profile_ready(const char *model);
 
 /**
  * @brief Дождаться следующего кадра.
@@ -66,6 +73,9 @@ int camera_fd(int index);
  * @return время, секунды от произвольной точки отсчёта
  */
 double camera_time(int index);
+
+/** @brief Номер экспозиции V4L2. @param index Индекс из camera_wait. @return Счётчик драйвера. */
+unsigned camera_sequence(int index);
 
 /**
  * @brief Вернуть буфер камере, чтобы она записала в него новый кадр.

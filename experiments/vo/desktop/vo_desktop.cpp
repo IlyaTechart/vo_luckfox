@@ -1,11 +1,10 @@
 /**
  * @file vo_desktop.cpp
- * @brief vo_desktop — алгоритм vo на ПК: те же файлы src/vo (точки, KLT, RANSAC, путь), что и на
+ * @brief vo_desktop — алгоритм vo на ПК: те же файлы src/vo (фазовая корреляция и путь), что и на
  *        плате, но кадры — из синтетического пролёта над снимком земли или из видеофайла.
  *
  * Зачем: на ПК можно остановить кадр, пройти по шагам, поменять параметры и сразу увидеть
  * результат; а на синтетике путь камеры известен точно — видно, на сколько ошибся алгоритм.
- * KLT здесь считает OpenCV (как `vo -cpu` на плате; результаты RVE совпадают до сотых пикселя).
  *
  * Запуск (из папки проекта, после ./desktop/build.sh):
  *   ./desktop/build/vo_desktop [ключи]              — все настройки из ОДНОГО файла desktop/vo_desktop.cfg
@@ -52,7 +51,7 @@
 #include "overlay.h"
 #include "synth.h"
 #include "remote.h"
-#include "feature_grid.h"
+
 
 #define DISP_W     1280     ///< ширина окна с кадром, пикселей
 #define LOG_DIR    "logs"   ///< папка логов рядом с папкой сборки: desktop/logs
@@ -267,7 +266,6 @@ int main(int argc0, char **argv0)
     double dur = -1, fps = 30;
     int gui = 1;
     const char *board_host = NULL;  // ПК: трекер — на плате по этому адресу (кадры по сети, scripts/synth_usb.sh)
-    int rve_mineig = 100;           // порог «цепкости» RVE (на ПК — передаётся плате при --board)
     int prefilter = 0;              // >= 3 — сгладить кадр фильтром Гаусса K×K до трекера (против шума камеры)
     int realtime = 0;               // Очередь камеры: на ПК по профилю RV1106, на плате по измеренному времени.
     int cam_queue = 4;              // …очередь камеры, кадров
@@ -294,7 +292,6 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--blur")) { sp.blur = atof(v); i++; }
         else if (!strcmp(a, "--blur-k")) { sp.blur_k = atoi(v); i++; }
         else if (!strcmp(a, "--prefilter")) { prefilter = atoi(v); i++; }
-        else if (!strcmp(a, "--rve-mineig")) { rve_mineig = atoi(v); i++; }   // только для платы (--board)
         else if (!strcmp(a, "--noise")) { sp.noise = atof(v); i++; }
         else if (!strcmp(a, "--shake")) { sp.shake = atof(v); i++; }
         else if (!strcmp(a, "--shake-rot")) { sp.shake_rot = atof(v); i++; }
@@ -310,18 +307,11 @@ int main(int argc0, char **argv0)
         else if (!strcmp(a, "--gyro-noise")) { sp.gyro_noise = atof(v); gyro = 1; i++; }
         else if (!strcmp(a, "--gyro-bias")) { sp.gyro_bias = atof(v); gyro = 1; i++; }
         else if (!strcmp(a, "--nolog")) nolog = onoff(argv, argc, i);
-        else if (!strcmp(a, "--rot-max")) { tracker_params()->rot_max_deg = (float)atof(v); i++; }
-        else if (!strcmp(a, "--min-keep")) { tracker_params()->min_keep = atoi(v); i++; }
-        else if (!strcmp(a, "--shift-frac")) { tracker_params()->shift_frac = (float)atof(v); i++; }
-        else if (!strcmp(a, "--rve-guess")) tracker_params()->shift_only_guess = onoff(argv, argc, i);
-        else if (!strcmp(a, "--fill-async")) tracker_params()->fill_async = onoff(argv, argc, i);
-        else if (!strcmp(a, "--auto-tune")) tracker_params()->auto_tune = onoff(argv, argc, i);
-        else if (!strcmp(a, "--heading-imu")) tracker_params()->heading_imu = onoff(argv, argc, i);
-        else if (!strcmp(a, "--fdw")) { features_params()->detect_w = atoi(v); i++; }
-        else if (!strcmp(a, "--fq")) { features_params()->quality = (float)atof(v); i++; }
-        else if (!strcmp(a, "--fcq")) { features_params()->cell_quality = (float)atof(v); i++; }
-        else if (!strcmp(a, "--feig")) { features_params()->min_eig = (float)atof(v); i++; }
-        else if (!strcmp(a, "--fedge")) { features_params()->edge_ratio = (float)atof(v); i++; }
+        else if (!strcmp(a,"--rve-guess") || !strcmp(a,"--fill-async") ||
+                 !strcmp(a,"--auto-tune") || !strcmp(a,"--heading-imu")) onoff(argv,argc,i);
+        else if (!strcmp(a,"--rot-max") || !strcmp(a,"--min-keep") || !strcmp(a,"--shift-frac") ||
+                 !strcmp(a,"--fdw") || !strcmp(a,"--fq") || !strcmp(a,"--fcq") ||
+                 !strcmp(a,"--feig") || !strcmp(a,"--fedge") || !strcmp(a,"--rve-mineig")) ++i;
         else if (!strcmp(a, "--crop")) { sscanf(v, "%d,%d,%d,%d", &sp.crop[0], &sp.crop[1], &sp.crop[2], &sp.crop[3]); i++; }
         else if (!strcmp(a, "--dur")) { dur = atof(v); i++; }
         else if (!strcmp(a, "--fps")) { fps = atof(v); i++; }
@@ -381,7 +371,7 @@ int main(int argc0, char **argv0)
     // Источник кадров: видео (по расширению) или пролёт над снимком.
     const char *ext = strrchr(input, '.');
     int is_video = ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".avi") || !strcasecmp(ext, ".mkv") ||
-                           !strcasecmp(ext, ".mov") || !strcasecmp(ext, ".h264"));
+                           !strcasecmp(ext, ".mov") || !strcasecmp(ext, ".h264") || !strcasecmp(ext, ".h265"));
     cv::VideoCapture cap;
     if (is_video) {
         if (!cap.open(input)) { fprintf(stderr, "cannot open video %s\n", input); return 1; }
@@ -406,7 +396,6 @@ int main(int argc0, char **argv0)
                      "ref_age,ref_switch,coarse,guess_dx,guess_dy,guess_rot_deg,m_dx,m_dy,m_rot_deg,imu,feig,fdw,dropped,lat_ms,noise,tracker_ms,rv1106_est_ms\n");
     }
 
-    tracker_use_rve(NULL, NULL);    // KLT — OpenCV, без железа платы
     // --board: трекер — на плате; ПК только рисует кадры, шлёт их и принимает результат.
     int bfd = -1;
     TrackerState rst = TrackerState();          // результат платы на этом кадре
@@ -431,17 +420,22 @@ int main(int argc0, char **argv0)
         if (bfd < 0) { fprintf(stderr, "cannot connect to the board %s:%d (is vo_synth --listen running?)\n", board_host, REMOTE_PORT); return 1; }
         remote_mode = 1;
         // Настройки трекера и поиска — плате: она считает с теми же, что заданы здесь.
-        const FeatureParams *fp = features_params();
         const TrackerParams *tp = tracker_params();
-        RemoteConfig c = { REMOTE_CONFIG_MAGIC, fp->detect_w, fp->quality, fp->cell_quality, fp->min_eig, fp->edge_ratio,
-                           tp->rot_max_deg, tp->shift_frac, tp->min_keep, tp->shift_only_guess, tp->fill_async,
-                           tp->auto_tune, rve_mineig, realtime, cam_queue,
-                           tp->algorithm,tp->phase_width,tp->heading_imu,tp->height_threshold,
-                           tp->phase_response,tp->phase_overlap,tp->phase_crop,tp->required_phase_psr(),prep_ms };
+        RemoteConfig c{};
+        c.magic=REMOTE_CONFIG_MAGIC;
+        c.algorithm=VO_PHASE;
+        c.phase_width=tp->phase_width;
+        c.phase_response=tp->phase_response;
+        c.phase_overlap=tp->phase_overlap;
+        c.phase_crop=tp->phase_crop;
+        c.phase_psr=tp->required_phase_psr();
+        c.realtime=realtime;
+        c.cam_queue=cam_queue;
+        c.prep_ms=prep_ms;
         if (tp->tilt_filter_ms > 0) c.magic = REMOTE_CONFIG_TILT_MAGIC;
         if (remote_send(bfd, &c, sizeof(c)) < 0 ||
             (c.magic == REMOTE_CONFIG_TILT_MAGIC && remote_send(bfd, &tp->tilt_filter_ms, sizeof(float)) < 0)) { fprintf(stderr, "board: cannot send settings\n"); return 1; }
-        say("  KLT: RVE on the board %s (frames over the network), RVE MinEigThr %d, %s\n", board_host, rve_mineig,
+        say("  Phase tracker on board %s (frames over the network), %s\n", board_host,
             realtime ? cv::format("like a camera (%.0f frames/s, queue %d, prep %.1f ms)", fps, cam_queue, prep_ms).c_str()
                      : "every frame (lockstep)");
     }
@@ -504,7 +498,6 @@ int main(int argc0, char **argv0)
         if (prefilter >= 3) cv::GaussianBlur(gray, gray, cv::Size(prefilter | 1, prefilter | 1), 0);
 
         cv::Mat in = gray;          // кадр для трекера
-        int slot = -1;              // его ячейка RVE (-1 — ПК, KLT на OpenCV)
         ImuSample imu = {};
         if (gyro) {
             SynthImu g = synth_imu(t);
@@ -545,7 +538,7 @@ int main(int argc0, char **argv0)
             ++rt_dropped;
         } else {
             frame_dropped = 0;
-            tracker_update(in,slot,t,imu.valid?&imu:NULL,input_height);
+            tracker_update(in,-1,t,imu.valid?&imu:NULL,input_height);
             tt = (cv::getTickCount() - tt0) * 1000.0 / cv::getTickFrequency();
             if (model) {
                 const TrackerState *state = tracker_state();

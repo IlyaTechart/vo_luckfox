@@ -2,7 +2,9 @@
  * @brief Получатель RF v1 для кадров камеры. Единственный владелец UART — rangefinder.
  */
 #define _GNU_SOURCE
+#include "../record/record_ipc.h"
 #include "m01.h"
+#include "../ipc/child_stop.h"
 #include "../ipc/range_packet.h"
 #include "../ipc/range_addr.h"
 #include <errno.h>
@@ -96,13 +98,17 @@ static pid_t launch(void)
 {
     pid_t owner = getpid();
     long fd_limit = sysconf(_SC_OPEN_MAX);
+    int logfd = record_sender(REC_RF);
+    char number[24];
+    snprintf(number, sizeof(number), "%d", logfd);
     pid_t pid = fork();
     if (pid != 0) return pid;
     signal(SIGTERM,SIG_DFL); // Закрывает окно между fork и установкой обработчиков после exec.
     if (prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid() != owner) _exit(1);
     if (lease >= 0 && fcntl(lease,F_SETFD,0) < 0) _exit(1);
-    for (long fd = 3; fd < fd_limit; ++fd) if (fd != lease) close((int)fd);
-    execl(executable,executable,uart_path,address,log_path,(char *)NULL);
+    if (logfd >= 0 && fcntl(logfd,F_SETFD,0) < 0) _exit(1);
+    for (long fd = 3; fd < fd_limit; ++fd) if (fd != lease && fd != logfd) close((int)fd);
+    execl(executable,executable,uart_path,address,log_path,logfd >= 0 ? number : (char *)NULL,(char *)NULL);
     _exit(127);
 }
 
@@ -134,8 +140,8 @@ static void *run(void *arg)
         if (poll(&port,1,100) > 0 && (port.revents & POLLIN)) receive_one(child,&session,&seq);
     }
     if (child > 0) {
-        kill(child,SIGTERM);
-        while (waitpid(child,NULL,0) < 0 && errno == EINTR) {}
+        int rc = child_stop(child, 200);
+        if (rc) fprintf(stderr,"vo: rangefinder forced shutdown, result=%d\n",rc);
     }
     return NULL;
 }

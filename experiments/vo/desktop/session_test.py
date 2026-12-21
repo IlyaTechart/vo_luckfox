@@ -44,7 +44,8 @@ def active(pid):
     stat = Path('/proc', str(pid), 'stat')
     try:
         return stat.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Если процесс завершился после открытия stat, чтение /proc может вернуть ESRCH.
         return False
 
 
@@ -52,8 +53,8 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for directory in ('flights', 'userdata', 'led', 'run', 'tmp'):
         (root / directory).mkdir()
-    for name in ('rangefinder', 'flight_controller', 'vo'):
-        (root / 'userdata' / name).symlink_to(probe if name == 'vo' else probe.parent / name)
+    for name in ('rangefinder', 'flight_controller', 'vo', 'vo_phase', 'vo_klt', 'vo_ccorr'):
+        (root / 'userdata' / name).symlink_to(probe if name.startswith('vo') else probe.parent / name)
     (root / 'userdata/vo.cfg').touch()
     # Изменяются только системные пути. Штатные процессы и flock остаются настоящими.
     for name in ('flight_run.sh', 'flight_control.sh'):
@@ -78,11 +79,12 @@ with tempfile.TemporaryDirectory() as temp:
     env.update(PATH=str(root) + ':' + env['PATH'], TEST_OWNER=str(probe))
     heartbeat = mav(0, 50, bytes([0, 0, 0, 0, 1, 3, 0, 0, 3]))
     gps = mav(24, 24, bytes(28) + bytes([3, 9]))
+    imu = mav(26, 170, struct.pack('<I9h', 1234, 1, 2, 3, 100, -200, 300, 0, 0, 0))
     payload = bytes.fromhex('1700850000002A') + bytes(14) + b'\x01'
     measurement = b'\xae\xa7' + payload + bytes([sum(payload) % 256, 0xbc, 0xbe])
 
     def received(folder):
-        os.write(fc, heartbeat + gps)
+        os.write(fc, heartbeat + imu + gps)
         os.write(laser, measurement)
         log = folder / 'vo.log'
         return log.exists() and 'both sensors received' in log.read_text()
@@ -118,6 +120,12 @@ with tempfile.TemporaryDirectory() as temp:
                 subprocess.run(['sh', str(root/'flight_control.sh')], env=env, check=True, timeout=20)
                 assert runner.wait(timeout=2) == 0 and not any(map(active, [owner, *sensors]))
                 assert 'vo_exit_code=0' in (folder/'manifest.txt').read_text()
+                if env.get("PROBE_BIN"):
+                    assert (folder/'vo.log.gz').is_file() and not (folder/'range.csv').exists()
+                    subprocess.run([sys.executable, scripts.parents[1]/'tools/flight_unpack.py', folder], check=True)
+                    assert 'both sensors received' in (folder/'vo.log').read_text()
+                    with (folder/'imu.csv').open() as f:
+                        assert any(r['boot_ms'] == '1234' and float(r['gy_rad_s']) == -0.2 for r in csv.DictReader(f))
                 assert 'closed' in (folder/'range.csv').read_text()
                 with (folder/'gps_track.csv').open() as f:
                     assert any(r['fix'] == '3' for r in csv.DictReader(f))

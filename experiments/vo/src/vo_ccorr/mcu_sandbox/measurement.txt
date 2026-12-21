@@ -1,0 +1,14 @@
+initial reset=0000001e boot=00000000 status=0/0
+measured_hz=296989686
+trial=1 cycles=71628841 calc_ms=241.183 total_ms=241.205 mismatches=0
+trial=2 cycles=71258747 calc_ms=239.937 total_ms=239.957 mismatches=0
+trial=3 cycles=71242930 calc_ms=239.884 total_ms=239.904 mismatches=0
+trial=4 cycles=71254731 calc_ms=239.923 total_ms=239.942 mismatches=0
+trial=5 cycles=71252431 calc_ms=239.916 total_ms=239.932 mismatches=0
+trial=6 cycles=71354163 calc_ms=240.258 total_ms=240.277 mismatches=0
+trial=7 cycles=71294056 calc_ms=240.056 total_ms=240.076 mismatches=0
+trial=8 cycles=71474098 calc_ms=240.662 total_ms=244.913 mismatches=0
+trial=9 cycles=71522884 calc_ms=240.826 total_ms=240.848 mismatches=0
+trial=10 cycles=71630457 calc_ms=241.188 total_ms=241.210 mismatches=0
+exit=0 ready=56524d43 cmd/seq=2/c reply=2/c
+host_exit=0

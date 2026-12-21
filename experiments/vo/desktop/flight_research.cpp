@@ -265,6 +265,8 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
     double masked_psr = getenv("VO_PHASE_MIN_PSR") ? atof(getenv("VO_PHASE_MIN_PSR")) : (pw>=128 ? 60 : 40);
     MaskedPhaseState masked;
     masked_phase_init(masked,pw,min_response,masked_overlap,masked_crop,masked_psr);
+    masked.imu_axes = ImuAxes::BodyFRD;
+    tracker_params()->imu_axes = ImuAxes::BodyFRD;
     int use_r = atoi(argv[6]), use_p = atoi(argv[7]), use_y = atoi(argv[8]);
     double sr = atof(argv[9]), sp = atof(argv[10]), sy = atof(argv[11]);
     double hfov = atof(argv[12]), h0 = atof(argv[13]);
@@ -375,8 +377,10 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
             tracker_use_rve(rve.full,rve.small);
         }
         slot = tracker_next_slot();
-        gray.copyTo(rve_lk_slot_mat(rve.full,slot));
-        rve_lk_slot_written(rve.full,slot);
+        cv::Mat dst = rve_lk_slot_mat(rve.full,slot);
+        if (dst.empty() || !rve_lk_slot_begin_write(rve.full,slot)) return 19;
+        gray.copyTo(dst);
+        if (!rve_lk_slot_written(rve.full,slot)) return 19;
         gray = rve_lk_slot_mat(rve.full,slot);
 #endif
         if (core) {
@@ -429,11 +433,10 @@ static int run_frames(int argc, char **argv, int fd = -1, int metrics_only = 0, 
         // Фаза сравнивает соседние кадры. Выравнивание по углам даёт ту же геометрию лучей, что и IMU трекера.
         cv::Mat aligned = gray;
         if (imu.valid) {
-            double cr=cos(imu.roll), rr=sin(imu.roll), cp=cos(imu.pitch), pp=sin(imu.pitch);
             double cy=cos(imu.yaw), yy=sin(imu.yaw);
             cv::Matx33d K(f,0,gray.cols/2.0, 0,f,gray.rows/2.0, 0,0,1);
             cv::Matx33d R = cv::Matx33d(cy,-yy,0,yy,cy,0,0,0,1) *
-                cv::Matx33d(cp,0,pp,0,1,0,-pp,0,cp) * cv::Matx33d(1,0,0,0,cr,-rr,0,rr,cr);
+                camera_tilt(imu.roll,imu.pitch,ImuAxes::BodyFRD);
             aligned.release();
             cv::warpPerspective(gray, aligned, cv::Mat(K*R*K.inv()), gray.size());
         }

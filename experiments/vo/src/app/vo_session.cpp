@@ -2,6 +2,8 @@
  * @brief Управление сеансом vo для автозаписи, ручного запуска и просмотра через SSH.
  */
 #include "vo_session.h"
+#include "../record/record_ipc.h"
+#include "../record/record_io.h"
 #include "../hw/m01.h"
 #include "../flight_controller/fc_client.h"
 #include <cerrno>
@@ -24,8 +26,8 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
         return false;
     }
     if (*directory) {
-        const char *outputs[] = {"video.h264", "video_index.csv", "frames.csv", "track.csv",
-                                 "points.bin", "range.csv", "mav.csv", "gps_track.csv"};
+        const char *outputs[] = {"flight.bin", "video.h265", "video.h264", "video_index.csv", "frames.csv", "track.csv",
+                                 "points.bin", "range.csv", "mav.csv", "gps_track.csv", "imu.csv"};
         for (const char *name : outputs) {
             std::string output = std::string(directory) + "/" + name;
             struct stat st;
@@ -36,7 +38,7 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
             }
         }
     }
-    // fd 3 занят FC01 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
+    // fd 3 занят FC02 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
     lock_fd = fcntl(fd, F_DUPFD_CLOEXEC, 4);
     close(fd);
     if (lock_fd < 0) { perror("duplicate session lock"); return false; }
@@ -59,9 +61,22 @@ bool VoSession::start_sensors(const char *range_uart, const char *endpoint,
     return fc_started;
 }
 
-VoSession::~VoSession()
+void VoSession::stop_sensors()
 {
     if (fc_started) fc_stop();
     if (range_started) m01_stop();
+    fc_started = range_started = false;
+#ifdef VO_RECORD_IO
+    record_links_stop();
+#endif
+}
+
+VoSession::~VoSession()
+{
+    stop_sensors();
+#ifdef VO_RECORD_IO
+    // При раннем выходе из main блокировку нельзя отдавать до завершения писателя.
+    if (record_finish()) perror("vo: finish recording");
+#endif
     if (lock_fd >= 0) close(lock_fd);
 }

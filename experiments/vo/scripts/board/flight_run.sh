@@ -4,8 +4,8 @@
 #
 #   1. ждёт до DELAY секунд работы Linux (камера и система просыпаются) — светодиод мигает ЧАСТО;
 #   2. создаёт папку /flights/NNN_ММДД_ЧЧММ и запускает /userdata/vo -rec ПАПКА:
-#      video.h264 (сырое видео 1920×1080), frames.csv (журнал по кадрам), vo.log (сообщения vo);
-#   3. пока идёт запись и video.h264 растёт — светодиод мигает РЕДКО (раз в секунду);
+#      video.h265 (сырое видео 1920×1080), flight.bin (журналы), vo.log (диагностика запуска);
+#   3. пока идёт запись и video.h265 растёт — светодиод мигает РЕДКО (раз в секунду);
 #      файл не растёт > 5 с или места < MIN_FREE_MB — светодиод ГОРИТ (ошибка), запись не прерывается;
 #   4. vo вышла сама (сбой) — через 2 с новый запуск в новую папку (не больше MAX_RESTARTS раз),
 #      потом светодиод горит постоянно.
@@ -73,12 +73,13 @@ while :; do
         echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
         echo "launch_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
         echo "clock=V4L2_MONOTONIC_plus_MAVLink_TIMESYNC"
+        echo "video_codec=hevc"
         echo "video_mapping=video_index.csv"
-        sha256sum "$VO" /userdata/flight_controller /userdata/rangefinder "$d/vo.cfg"
+        sha256sum "$VO" /userdata/vo_phase /userdata/vo_klt /userdata/vo_ccorr /userdata/flight_controller /userdata/rangefinder "$d/vo.cfg"
     } > "$d/manifest.txt"
     log "vo -> $d"
     cd /userdata
-    "$VO" -rec "$d" > "$d/vo.log" 2>&1 9>&- &
+    "$VO" "$d/vo.cfg" -rec "$d" > "$d/vo.log" 2>&1 9>&- &
     pid=$!
 
     # 3. Пока vo жива: светодиод мигает раз в секунду, если видео растёт.
@@ -88,7 +89,7 @@ while :; do
             kill -TERM "$pid" 2>/dev/null
             break
         fi
-        size=$(ls -l $d/video.h264 2>/dev/null | awk '{print $5}')
+        size=$(ls -l $d/video.h265 2>/dev/null | awk '{print $5}')
         size=${size:-0}
         if [ "$size" -gt "$last" ]; then still=0; else still=$((still + 1)); fi
         last=$size
@@ -111,6 +112,14 @@ while :; do
         echo "vo_exit_code=$rc"
         echo "end_uptime_s=$(cut -d' ' -f1 /proc/uptime)"
     } >> "$d/manifest.txt"
+    if [ -f "$d/flight.bin" ]; then
+        echo "logs=flight.bin" >> "$d/manifest.txt"
+        grep '^flight_summary=' "$d/vo.log" >> "$d/manifest.txt"
+        # Аварийная консоль доступна с первых секунд, даже если VO не запустился.
+        if [ "$rc" = 0 ]; then
+            gzip "$d/vo.log" || log "console left uncompressed"
+        fi
+    fi
     log "vo exited, code $rc"
     [ "$disk_full" -eq 1 ] && { led 1; exit 1; }
     [ -f /tmp/flight.stop ] && { log "stopped"; led 0; exit 0; }

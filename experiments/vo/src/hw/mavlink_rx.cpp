@@ -10,6 +10,7 @@
  * данных отрезаются — перед разбором данные дополняются нулями до полной длины.
  * Числа в пакете — little-endian, как и у процессора платы и ПК, поэтому поля читаются memcpy по смещению.
  */
+#include "../record/flight_codec.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -36,6 +37,7 @@
 #define ID_HEARTBEAT    0
 #define ID_SYSTEM_TIME  2
 #define ID_GPS_RAW_INT  24
+#define ID_SCALED_IMU   26 ///< Основной IMU автопилота.
 #define ID_ATTITUDE     30
 #define ID_GLOBAL_POS   33
 #define ID_VFR_HUD      74
@@ -44,6 +46,9 @@
 #define CMD_SET_MESSAGE_INTERVAL 511    ///< MAV_CMD_SET_MESSAGE_INTERVAL: param1 — тип, param2 — период, мкс
 
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
+static FILE *imu_f; ///< Отдельный журнал акселерометра и гироскопа.
+static double imu_request; ///< Последний запрос SCALED_IMU.
+static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -79,6 +84,7 @@ static int crc_extra(unsigned id)
     case ID_HEARTBEAT:    return 50;
     case ID_SYSTEM_TIME:  return 137;
     case ID_GPS_RAW_INT:  return 24;
+    case ID_SCALED_IMU:   return 170;
     case ID_ATTITUDE:     return 39;
     case ID_GLOBAL_POS:   return 104;
     case ID_VFR_HUD:      return 20;
@@ -108,29 +114,36 @@ static void update_sync(double t)
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
-        fabs(ms.t_att + ms.sync_offset - ms.att_boot_ms*.001) > 2.) ms.sync_valid = 0;
+        !(fabs(ms.t_att + ms.sync_offset - ms.att_boot_ms*.001) <= 2.)) ms.sync_valid = 0;
 }
 
 /**
  * @brief Записать строку журнала. Пустые поля — у сообщений, где этих величин нет.
  */
-static void log_line(double t, const char *msg, const char *fields, uint64_t source_us=0,
+static void log_line(double t, const char *msg, const char *fields, int field_size, uint64_t source_us=0,
                      const char *domain="", int64_t tc1=0, int64_t ts1=0)
 {
     if (!log_f && !gps_f) return;
     update_sync(t);
-    if (log_f) fprintf(log_f, "%.9f,%s,%s,%llu,%s,%d,%.9f,%.6f,%u,%lld,%lld\n", t, msg, fields,
+    if (log_f) {
+        LOG_ROW(log_f,Mav,t,msg);
+        if (field_size >= 0 && field_size < 256) fwrite(fields,1,field_size,log_f);
+        else if (fileno(log_f) < 0) fputs("\377\376", log_f);
+        LOG_ROW(log_f,MavEnd,
             (unsigned long long)source_us, domain, ms.sync_valid, ms.sync_offset, ms.sync_rtt,
             ms.sync_epoch, (long long)tc1, (long long)ts1);
+    }
     log_dirty=true;
 }
 
-/** @brief Сбрасывает накопленные CSV по таймеру, включая паузу в потоке UART. */
-static void flush_logs()
+/** @brief Сбрасывает накопленные CSV по таймеру, включая паузу в потоке UART. @param final Подтвердить запись при закрытии. */
+static void flush_logs(bool final)
 {
-    if (!log_dirty) return;
-    if (log_f) { fflush(log_f); fsync(fileno(log_f)); }
-    if (gps_f) { fflush(gps_f); fsync(fileno(gps_f)); }
+    if (!log_dirty && !final) return;
+    bool sync_files = final || !getenv("VO_RECORD_GROUP_SYNC");
+    if (log_f) { fflush(log_f); if (sync_files && fileno(log_f)>=0) fsync(fileno(log_f)); }
+    if (gps_f) { fflush(gps_f); if (sync_files && fileno(gps_f)>=0) fsync(fileno(gps_f)); }
+    if (imu_f) { fflush(imu_f); if (sync_files && fileno(imu_f)>=0) fsync(fileno(imu_f)); }
     log_dirty=false;
 }
 
@@ -149,6 +162,7 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
     if (id != ID_HEARTBEAT && (!ms.sysid || sysid != ms.sysid || compid != ms.compid)) {
         return;
     }
+    int length;
     switch (id) {
     case ID_HEARTBEAT: {
         int type = p[4], autopilot = p[5];
@@ -156,12 +170,28 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if (!ms.sysid && type != 6 && autopilot != 8) { ms.sysid = sysid; ms.compid = compid; }
         break;
     }
+    case ID_SCALED_IMU:
+        if (!want_imu) return;
+        ms.imu_ms = get<uint32_t>(p,0);
+        ms.t_imu = t;
+        for (int i=0; i<3; ++i) {
+            ms.acc[i] = get<int16_t>(p,4+2*i)*0.00980665f;
+            ms.gyro[i] = get<int16_t>(p,10+2*i)*0.001f;
+        }
+        if (imu_f) {
+            LOG_ROW(imu_f,Imu,t,ms.imu_ms,
+                    clock_sync.epoch,ms.acc[0],ms.acc[1],ms.acc[2],ms.gyro[0],ms.gyro[1],ms.gyro[2]);
+            log_dirty=true;
+        }
+        break;
     case ID_ATTITUDE:
+        // Плохой пакет не должен обновить ни возраст позы, ни эпоху синхронизации.
+        if (!isfinite(get<float>(p,4)) || !isfinite(get<float>(p,8)) || !isfinite(get<float>(p,12))) return;
         if (ms.t_att && get<uint32_t>(p,0) + 1000ULL < ms.att_boot_ms) {
             unsigned epoch=clock_sync.epoch+1;
             clock_sync=TimeSync{}; clock_sync.epoch=epoch;
 
-            ms.t_pos=ms.t_hud=ms.t_gps=0; // данные до перезагрузки не относятся к новому полёту
+            ms.t_imu=ms.t_pos=ms.t_hud=ms.t_gps=0; // данные до перезагрузки не относятся к новому полёту
         }
         ms.att_boot_ms = get<uint32_t>(p,0);
         ms.t_att = t;
@@ -169,9 +199,9 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.pitch = pitch_k * get<float>(p, 8);
         ms.yaw = get<float>(p, 12);
         ms.n_att++;
-        snprintf(f, sizeof(f), "%.3f,%.3f,%.3f,,,,,,,,,,,,,", ms.roll * 180 / M_PI, ms.pitch * 180 / M_PI,
+        length = LOG_PACK(f,Att,ms.roll * 180 / M_PI, ms.pitch * 180 / M_PI,
                  ms.yaw * 180 / M_PI);
-        log_line(t, "ATT", f, (uint64_t)ms.att_boot_ms*1000, "boot");
+        log_line(t, "ATT", f,length, (uint64_t)ms.att_boot_ms*1000, "boot");
         break;
     case ID_GLOBAL_POS:
         ms.pos_boot_ms = get<uint32_t>(p,0);
@@ -183,38 +213,39 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.vn = get<int16_t>(p, 20) * 0.01f;
         ms.ve = get<int16_t>(p, 22) * 0.01f;
         ms.vd = get<int16_t>(p, 24) * 0.01f;
-        snprintf(f, sizeof(f), ",,,%.2f,%.2f,%.7f,%.7f,%.2f,%.2f,%.2f,,,,,,", ms.alt_rel, ms.alt_msl, ms.lat, ms.lon,
+        length = LOG_PACK(f,Pos,ms.alt_rel, ms.alt_msl, ms.lat, ms.lon,
                  ms.vn, ms.ve, ms.vd);
-        log_line(t, "POS", f, (uint64_t)ms.pos_boot_ms*1000, "boot");
+        log_line(t, "POS", f,length, (uint64_t)ms.pos_boot_ms*1000, "boot");
         break;
     case ID_VFR_HUD:
+        for (int i=0; i<16; i+=4) if (!isfinite(get<float>(p,i))) return;
         ms.t_hud = t;
         ms.airspeed = get<float>(p, 0);
         ms.groundspeed = get<float>(p, 4);
         ms.hud_alt = get<float>(p, 8);
         ms.climb = get<float>(p, 12);
-        snprintf(f, sizeof(f), ",,,,%.2f,,,,,,%.2f,%.2f,%.2f,,,", ms.hud_alt, ms.airspeed, ms.groundspeed, ms.climb);
-        log_line(t, "HUD", f);
+        length = LOG_PACK(f,Hud,ms.hud_alt, ms.airspeed, ms.groundspeed, ms.climb);
+        log_line(t, "HUD", f,length);
         break;
     case ID_GPS_RAW_INT:
         ms.gps_time_us = get<uint64_t>(p,0);
         ms.t_gps = t;
         ms.fix = p[28];
         ms.sats = p[29];
-        snprintf(f, sizeof(f), ",,,,%.2f,%.7f,%.7f,,,,,,,%d,%d,", get<int32_t>(p, 16) * 1e-3, get<int32_t>(p, 8) * 1e-7,
+        length = LOG_PACK(f,Fix,get<int32_t>(p, 16) * 1e-3, get<int32_t>(p, 8) * 1e-7,
                  get<int32_t>(p, 12) * 1e-7, ms.fix, ms.sats);
         if (gps_f && ms.fix >= 2) {
-            fprintf(gps_f,"%.9f,%llu,%s,%.7f,%.7f,%.3f,%d,%d\n",t,
+            LOG_ROW(gps_f,Gps,t,
                     (unsigned long long)ms.gps_time_us,ms.gps_time_us>100000000000000ULL?"utc":"boot",
                     get<int32_t>(p,8)*1e-7,get<int32_t>(p,12)*1e-7,get<int32_t>(p,16)*.001,ms.fix,ms.sats);
         }
-        log_line(t, "GPS", f, ms.gps_time_us, ms.gps_time_us>100000000000000ULL?"utc":"boot");
+        log_line(t, "GPS", f,length, ms.gps_time_us, ms.gps_time_us>100000000000000ULL?"utc":"boot");
         break;
     case ID_SYSTEM_TIME:
         ms.system_boot_ms = get<uint32_t>(p,8);
         ms.unix_us = get<uint64_t>(p, 0);
-        snprintf(f, sizeof(f), ",,,,,,,,,,,,,,,%llu", (unsigned long long)ms.unix_us);
-        log_line(t, "TIME", f, (uint64_t)ms.system_boot_ms*1000, "boot");
+        length = LOG_PACK(f,Time,(unsigned long long)ms.unix_us);
+        log_line(t, "TIME", f,length, (uint64_t)ms.system_boot_ms*1000, "boot");
         break;
     case ID_TIMESYNC: {
         int64_t tc1=get<int64_t>(p,0), ts1=get<int64_t>(p,8);
@@ -222,8 +253,8 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if ((p[16] && p[16]!=MY_SYSID) || (p[17] && p[17]!=MY_COMPID)) break;
         unsigned before=clock_sync.epoch;
         int accepted=time_sync_reply(clock_sync,ts1,tc1,t);
-        if (before!=clock_sync.epoch) ms.t_att=ms.t_pos=ms.t_hud=ms.t_gps=0;
-        log_line(t, accepted?"SYNC":"SYNC_REJECT", ",,,,,,,,,,,,,,,", 0, "", tc1, ts1);
+        if (before!=clock_sync.epoch) ms.t_att=ms.t_imu=ms.t_pos=ms.t_hud=ms.t_gps=0;
+        log_line(t, accepted?"SYNC":"SYNC_REJECT", ",,,,,,,,,,,,,,,", 15, 0, "", tc1, ts1);
         }
         break;
     }
@@ -329,7 +360,7 @@ int mav_poll(int timeout_ms)
     if (port.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
     double t = mono();
     if (log_dirty && t-log_sync>=1.) {
-        flush_logs();
+        flush_logs(false);
         log_sync=t;
     }
     if (is_tty) {
@@ -337,6 +368,11 @@ int mav_poll(int timeout_ms)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
+        if (want_imu && s.sysid && t-imu_request>REQ_EVERY &&
+            (!imu_request || t-s.t_imu>.2)) {
+            request_interval(s.sysid,ID_SCALED_IMU,40000);
+            imu_request=t;
+        }
         if (s.sysid && t-t_timesync>=1.) { request_timesync(s); t_timesync=t; }
         if (s.sysid && t - t_req > REQ_EVERY && (s.t_att == 0 || t - s.t_att > ATT_STALE || s.n_att < 3)) {
             request_interval(s.sysid, ID_ATTITUDE, 20000);
@@ -371,6 +407,8 @@ static speed_t baud_const(int baud)
 
 int mav_open(const char *dev, int baud,unsigned epoch)
 {
+    want_imu=getenv("VO_RECORD_IMU")!=nullptr;
+    imu_request=0;
     memset(&ms, 0, sizeof(ms));
     clock_sync=TimeSync{}; clock_sync.epoch=epoch; buf_n=0; t_req=t_timesync=log_sync=0;
     fd = strcmp(dev, "-") ? open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK) : 0;
@@ -402,7 +440,8 @@ int mav_open(const char *dev, int baud,unsigned epoch)
 static bool needs_header(FILE *f)
 {
     struct stat st;
-    return f && !fstat(fileno(f),&st) && st.st_size==0;
+    // При IPC каждая служба присылает заголовок. Повтор отсекает получатель.
+    return f && (fileno(f)<0 || (!fstat(fileno(f),&st) && st.st_size==0));
 }
 
 void mav_set_log(FILE *f)
@@ -417,6 +456,13 @@ void mav_set_log(FILE *f)
 void mav_on_sample(void (*callback)(const FcTelemetry &,double))
 {
     on_sample=callback;
+}
+
+void mav_set_imu_log(FILE *f)
+{
+    imu_f=f;
+    if (f && (fileno(f)<0 || ftell(f)==0))
+        fputs("receive_s,boot_ms,epoch,ax_m_s2,ay_m_s2,az_m_s2,gx_rad_s,gy_rad_s,gz_rad_s\n",f);
 }
 
 void mav_set_gps_log(FILE *f)
@@ -479,9 +525,9 @@ void mav_write_live(const char *path, const char *who)
 
 void mav_close(void)
 {
-    flush_logs();
+    flush_logs(true);
     if (fd > 0) close(fd);
     fd = -1;
-    gps_f = log_f = NULL;
+    imu_f = gps_f = log_f = NULL;
     on_sample=NULL;
 }

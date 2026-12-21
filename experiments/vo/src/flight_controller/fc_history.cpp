@@ -22,6 +22,8 @@ struct Measurement {
     double values[8]; ///< углы или координаты/высоты/скорости
 };
 static Measurement attitudes[256], positions[128]; ///< Кольца измерений под mutex клиента.
+static FcImuSample inertial[256]; ///< Кольцо по исходным меткам ФК.
+static unsigned imu_count; ///< Номер следующего слота.
 static unsigned att_count=0, pos_count=0; ///< число измерений текущей эпохи
 
 /** @brief Найти значения для кадра без ожидания будущих пакетов.
@@ -90,7 +92,12 @@ void fc_history_accept(const FcPacket &packet,bool gap)
     const FcTelemetry &s=packet.data;
     pthread_mutex_lock(&ms_mtx);
     if (gap || s.sync_epoch!=ms.sync_epoch) {
-        att_count=pos_count=0;
+        imu_count=att_count=pos_count=0;
+    }
+    if (s.t_imu && s.t_imu!=ms.t_imu && (!imu_count || s.imu_ms>inertial[(imu_count-1)%256].ms)) {
+        FcImuSample &sample=inertial[imu_count++ % 256];
+        sample.ms=s.imu_ms;
+        for (int i=0;i<3;++i) { sample.acc[i]=s.acc[i]; sample.gyro[i]=s.gyro[i]; }
     }
     if (s.t_att && s.t_att!=ms.t_att)
         attitudes[att_count++ % 256]={s.att_boot_ms*.001,s.t_att,{s.roll,s.pitch,s.yaw}};
@@ -107,6 +114,28 @@ void fc_history_reset()
     pthread_mutex_lock(&ms_mtx);
     ms=MavState{};
     last_publish=0;
-    att_count=pos_count=0;
+    imu_count=att_count=pos_count=0;
     pthread_mutex_unlock(&ms_mtx);
+}
+
+int fc_imu_window(unsigned epoch,uint32_t begin,uint32_t end,FcImuSample *out,int capacity)
+{
+    pthread_mutex_lock(&ms_mtx);
+    int n=0;
+    if (epoch==ms.sync_epoch && capacity>0 && end>begin) {
+        // Идём назад до опоры начала, чтобы не просматривать всю историю на каждом кадре.
+        for (unsigned i=0; i<imu_count && i<256; ++i) {
+            const auto &v=inertial[(imu_count-1-i)%256];
+            if (v.ms>end) continue;
+            if (n==capacity || (n ? out[n-1].ms : end)-v.ms>100) { n=0; break; }
+            out[n++]=v;
+            if (v.ms<=begin) break;
+        }
+        if (n && out[n-1].ms>begin) n=0;
+        for (int i=0;i<n/2;++i) {
+            const auto tmp=out[i]; out[i]=out[n-1-i]; out[n-1-i]=tmp;
+        }
+    }
+    pthread_mutex_unlock(&ms_mtx);
+    return n;
 }

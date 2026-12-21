@@ -1,7 +1,10 @@
 /** @file range_service.c
  * @brief Разбор пакетов и цикл UART3 для автономного процесса и встроенного приёмника.
  */
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
+#include "range_reset.h"
+#include <sys/socket.h>
+#include <stdio.h>
 #include "range_service.h"
 #include "jc02_protocol.h"
 #include <errno.h>
@@ -14,6 +17,8 @@
 #include <unistd.h>
 
 static const uint8_t continuous[] = {0xAE, 0xA7, 0x04, 0x00, 0x0E, 0x12, 0xBC, 0xBE}; ///< Непрерывные измерения.
+
+static const uint8_t reset[] = {0xAE,0xA7,0x05,0x00,0x0B,0x00,0x10,0xBC,0xBE}; ///< RESET из таблицы 3-1.
 
 /** @brief Общие часы камеры и событий. @return Наносекунды с монотонной эпохи. */
 static uint64_t mono_ns(void)
@@ -43,36 +48,62 @@ static int configure(int fd)
  * @param[in] stopping Проверка остановки. @param[in] event Обработчик события.
  * @param[in] raw Приёмник исходных байтов или NULL.
  * @param[in,out] context Данные обработчика.
+ * @param[in] control Сокет команд RESET или -1.
  * @param[in] fd Настроенный неблокирующий UART, принадлежит потоку.
  */
-static void receive(int fd, int (*stopping)(void), void (*event)(void *, const RangeEvent *), RangeRawWriter raw, void *context)
+static void receive(int control, int fd, int (*stopping)(void), void (*event)(void *, const RangeEvent *), RangeRawWriter raw, void *context)
 {
 
     uint8_t buf[256];
     size_t used = 0, sent = sizeof(continuous);
     double retry = 0, last_byte = 0;
+    const uint8_t *cmd = continuous;
+    size_t size = sizeof(continuous);
+    int client = -1;
+    double deadline = 0;
     while (!stopping()) {
         double now = (mono_ns() * 1e-9);
-        if (now >= retry && sent == sizeof(continuous)) {
+        if (client >= 0 && now >= deadline) {
+            close(client);
+            client = -1;
+            if (sent < size) break; // Неполный пакет требует повторного открытия UART.
+            cmd = continuous; size = sizeof(continuous); sent = 0; retry = now + 1.5;
+        }
+        if (control >= 0 && sent == size) {
+            int request = accept4(control, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (request >= 0) {
+                struct ucred peer;
+                socklen_t length = sizeof(peer);
+                if (client >= 0 || getsockopt(request, SOL_SOCKET, SO_PEERCRED, &peer, &length) ||
+                    peer.uid != geteuid()) {
+                    close(request);
+                } else {
+                    client = request;
+                    cmd = reset; size = sizeof(reset); sent = 0;
+                    deadline = now + 2;
+                }
+            }
+        }
+        if (client < 0 && now >= retry && sent == size) {
             if (retry > 0)
                 event(context, &(RangeEvent){"STATUS","timeout",mono_ns(),-2,NULL,0});
             sent = 0;
             retry = now + 1.5;
         }
         struct pollfd port = {fd, POLLIN, 0};
-        if (sent < sizeof(continuous)) port.events |= POLLOUT;
+        if (sent < size) port.events |= POLLOUT;
         if (poll(&port, 1, 100) < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (port.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         if (port.revents & POLLOUT) {
-            ssize_t n = write(fd, continuous + sent, sizeof(continuous) - sent);
+            ssize_t n = write(fd, cmd + sent, size - sent);
             if (n > 0) {
-                if (raw) raw(context, mono_ns(), "TX", continuous + sent, (size_t)n);
+                if (raw) raw(context, mono_ns(), "TX", cmd + sent, (size_t)n);
                 sent += (size_t)n;
-                if (sent == sizeof(continuous))
-                    event(context, &(RangeEvent){"TX","continuous9600",mono_ns(),-1,continuous,sent});
+                if (sent == size)
+                    event(context, &(RangeEvent){"TX",cmd == reset ? "reset" : "continuous9600",mono_ns(),-1,cmd,sent});
             }
             else if (n < 0 && errno != EAGAIN && errno != EINTR) break;
         }
@@ -94,6 +125,12 @@ static void receive(int fd, int (*stopping)(void), void (*event)(void *, const R
             size_t consumed = jc02_parse(buf + pos, used - pos, &mm, &result, &length);
             if (!consumed) break;
             if (result) event(context, &(RangeEvent){"RX",result,stamp,mm,buf + pos,length});
+            if (client >= 0 && sent == size && result && !strcmp(result, "reset_ack")) {
+                send(client, "K", 1, MSG_NOSIGNAL);
+                close(client);
+                client = -1;
+                cmd = continuous; size = sizeof(continuous); sent = 0; retry = now + 1.5;
+            }
             pos += consumed;
             if (mm != -2) {
                 retry = now + 1.5;
@@ -102,6 +139,7 @@ static void receive(int fd, int (*stopping)(void), void (*event)(void *, const R
         memmove(buf, buf + pos, used - pos);
         used -= pos;
     }
+    if (client >= 0) close(client);
 }
 
 void range_run(const char *device, int (*stopping)(void),
@@ -115,7 +153,10 @@ void range_run(const char *device, int (*stopping)(void),
                 status = "busy";
             } else if (configure(fd) == 0 && tcflush(fd, TCIFLUSH) == 0) {
                 event(context, &(RangeEvent){"STATUS","opened",mono_ns(),-2,NULL,0});
-                receive(fd, stopping, event, raw, context);
+                int control = range_reset_listen(device);
+                if (control < 0) perror("rangefinder: reset socket");
+                receive(control, fd, stopping, event, raw, context);
+                if (control >= 0) close(control);
                 event(context, &(RangeEvent){"STATUS","closed",mono_ns(),-2,NULL,0});
                 status = NULL;
             }

@@ -26,3 +26,14 @@ void fc_latest(MavState *out);
 void fc_frame(MavState *out,double capture_t);
 /** @brief Завершает клиента и ждёт закрытия журналов дочернего процесса. Повторный вызов безопасен. */
 void fc_stop();
+
+/** @brief Отсчёт IMU в осях корпуса вперёд, вправо, вниз. */
+struct FcImuSample {
+    uint32_t ms; ///< Время измерения по часам ФК, мс.
+    float acc[3], gyro[3]; ///< м/с² и рад/с.
+};
+/** @brief Копирует последнюю опору до начала и все следующие измерения до конца.
+ * @param epoch Эпоха ФК. @param begin Начало шага, мс. @param end Конец, мс.
+ * @param out Буфер назначения. @param capacity Ёмкость. @return Число отсчётов или 0 при разрыве.
+ */
+int fc_imu_window(unsigned epoch,uint32_t begin,uint32_t end,FcImuSample *out,int capacity);

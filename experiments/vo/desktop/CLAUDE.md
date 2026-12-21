@@ -3,6 +3,8 @@
 Сборка `./desktop/build.sh` (системный g++ и OpenCV 4.6 WSL) → `desktop/build/vo_desktop`. Те же `src/vo/*`, KLT — OpenCV,
 RVE/RGA — заглушки (`hw_stubs.cpp`). Выводы прошлых экспериментов — `docs/findings.md`, история — `docs/journal.md`.
 
+Перед повтором реальной записи и сравнением с бортом прочитайте [правила покадрового повтора](../docs/flight_replay.md).
+
 ## Файлы
 
 `flight_research.cpp` — повторная обработка реальных кадров и телеметрии, общий KLT + фазовая
@@ -22,7 +24,7 @@ int32 w/h и w*h яркостей; ответ — CSV-строка резуль�
 | `synth.cpp` | синтетический пролёт «восьмёркой» над снимком: перспектива, курс по скорости, крен, болтанка, вибрация, смаз (`--blur-k` положений), шум, истина, IMU |
 | `phase_synth.cpp`, `phase_synth.py` | фазовая корреляция на известном сдвиге: absolute/relative/маска, 64/128, PSR и подпиксельный пик; `python3 phase_synth.py --jobs 16 --frames 240` → `logs/phase_synth_*`; отчёт `docs/research/research_phase_synth_20261116.md` |
 | `../src/vo/phase_masked.cpp/.h` | общий ПК/плата эксперимент `flight_research`: относительный поворот на копии, маска/ROI, один FFT, PSR; CSV `masked_*`, `VO_PHASE_MASKED=1` выбирает для пути; отчёт `docs/research/research_phase_masked_board_20261116.md` |
-| `flight_render.cpp` | отладочное видео полёта «как в вебе»: `video.h264` + `points.bin` → `tracker_set_snapshot` + `tracker_draw/text` (тот же код, что на плате) → ffmpeg libx264 → `video_debug.mp4` (960×540); кадры видео ↔ записи по флагу `rec`; хвосты — по `id` точки. Запуск: `flight_render ПАПКА` или `./scripts/flight.sh render N` |
+| `flight_render.cpp` | отладочное видео полёта «как в вебе»: `video.h265` (также прежний `video.h264`) + `points.bin` → `tracker_set_snapshot` + `tracker_draw/text` (тот же код, что на плате) → ffmpeg libx264 → `video_debug.mp4` (960×540); кадры видео ↔ записи по флагу `rec`; хвосты — по `id` точки. Запуск: `flight_render ПАПКА` или `./scripts/flight.sh render N` |
 | `remote.cpp/.h` | протокол TCP 9000 «ПК рисует — плата считает»: `RemoteConfig` → `RemoteFrame`+кадр → `WireState`+точки (упакованные структуры) |
 | `sweep.py` | классический перебор: `--mode oat|grid|auto`, `--scenario plane|simple`, `--resume CSV` → `logs/sweep_*.csv/.md` |
 | `explore.py` | исследование случайными сочетаниями: задание JSON (fixed / dynamic с пределами) → `logs/explore_*.jsonl` (итог + кривая ошибки). `"where": "board"` — трекер на плате, по одному прогону (vo_synth заново на прогон по ssh); `twin_of` — повтор на ПК для сравнения |

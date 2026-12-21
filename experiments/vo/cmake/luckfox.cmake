@@ -2,7 +2,7 @@
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR arm)
 
-set(LUCKFOX_SDK ${CMAKE_CURRENT_LIST_DIR}/../../../../luckfox-pico)
+set(LUCKFOX_SDK ${CMAKE_CURRENT_LIST_DIR}/../../luckfox-pico)
 set(TOOLCHAIN_DIR ${LUCKFOX_SDK}/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf)
 set(TOOLCHAIN_PREFIX ${TOOLCHAIN_DIR}/bin/arm-rockchip830-linux-uclibcgnueabihf-)
 

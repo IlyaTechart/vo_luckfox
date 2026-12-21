@@ -14,6 +14,7 @@
 #ifndef REMOTE_H
 #define REMOTE_H
 #include <stdint.h>
+#include <cmath>
 #include <vector>
 #include <opencv2/core.hpp>
 #include "tracker.h"
@@ -55,6 +56,35 @@ struct __attribute__((packed)) RemoteFrame {
     float height;      ///< Высота над землёй, -1/NaN — неизвестна.
     float    roll, pitch, yaw;  ///< углы IMU, радианы
 };
+
+/** @brief Проверить параметры, которые vo_synth использует до первого кадра.
+ * @param c Настройки. @param tilt_ms Окно сглаживания. @return true для допустимого пакета. */
+inline bool remote_config_valid(const RemoteConfig &c, float tilt_ms)
+{
+    return (c.magic == REMOTE_CONFIG_MAGIC || c.magic == REMOTE_CONFIG_TILT_MAGIC) &&
+           c.algorithm == VO_PHASE && c.phase_width >= 32 && c.phase_width <= 512 &&
+           c.phase_response >= 0 && c.phase_response <= 1 &&
+           c.phase_overlap >= 0 && c.phase_overlap <= 1 &&
+           c.phase_crop >= 0 && c.phase_crop <= 1 &&
+           std::isfinite(c.phase_psr) && c.phase_psr >= 0 &&
+           std::isfinite(tilt_ms) && tilt_ms >= 0 &&
+           (c.realtime == 0 || c.realtime == 1) &&
+           (!c.realtime || (c.cam_queue >= 1 && c.cam_queue <= 64)) &&
+           std::isfinite(c.prep_ms) && c.prep_ms >= 0;
+}
+
+/** @brief Проверить геометрию и измерения до выделения памяти.
+ * @param h Заголовок. @param width Проверенная ширина ФК. @return true для рабочего кадра. */
+inline bool remote_frame_valid(const RemoteFrame &h, int width)
+{
+    if (h.w < 32 || h.w > 4096 || h.h < 32 || h.h > 4096) return false;
+    // Для очень узких кадров даже допустимая ширина даёт огромную высоту FFT.
+    int rows = cvRound(h.h * double(width) / h.w);
+    return rows >= 8 && rows <= 512 && std::isfinite(h.t * 1000.) &&
+           std::isfinite(h.focal) && h.focal >= 0 && !std::isinf(h.height) &&
+           (h.imu_valid == 0 || (h.imu_valid == 1 && std::isfinite(h.roll) &&
+                                std::isfinite(h.pitch) && std::isfinite(h.yaw)));
+}
 
 /**
  * @brief Подключиться к плате (ноутбук).

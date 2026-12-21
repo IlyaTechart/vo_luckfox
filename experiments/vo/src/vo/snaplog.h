@@ -53,7 +53,7 @@ struct SnapExtra {
 struct __attribute__((packed)) SnapRec {
     uint32_t magic;                 ///< SNAP_REC_MAGIC
     uint32_t frame;                 ///< номер кадра (тот же, что в frames.csv)
-    uint8_t  rec;                   ///< 1 — кадр есть в video.h264 (кодер мог пропустить кадр)
+    uint8_t  rec;                   ///< 1 — кадр есть в видеозаписи (кодер мог пропустить кадр)
     uint16_t n_pts;                 ///< сколько точек следует за записью
     double   t;                     ///< время кадра, с (камера)
     int32_t  points, tracked, cells, ok, mode, added, refs, ref_age, coarse, imu, pred_run;
@@ -99,7 +99,7 @@ int snaplog_open(const char *path, int w, int h);
 void snaplog_write(int frame, int rec, double t, const SnapExtra &ex);
 
 /**
- * @brief Сбросить на диск (fflush + fsync) — раз в секунду, вместе с остальными файлами полёта.
+ * @brief Передать накопленные снимки писателю на плате или синхронизировать файл при прямой записи на ПК.
  */
 void snaplog_sync(void);
 

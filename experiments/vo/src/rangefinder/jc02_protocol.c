@@ -29,6 +29,7 @@ size_t jc02_parse(const uint8_t *b, size_t n, int *mm, const char **result, size
     *result = "other";
     if (b[3] != 0) return len;
     if (len == 8) {
+        if (b[4] == 0x8B) *result = "reset_ack";
         if (b[4] == 0x8E || b[4] == 0x0E) {
             *result = b[4] == 0x8E ? "ack" : "no_value";
             *mm = -1;

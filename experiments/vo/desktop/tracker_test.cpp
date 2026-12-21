@@ -76,28 +76,6 @@ static void test_tilt_filter()
     check(filter.update({1,rad,rad,0}, 1.02, 0).roll==rad, "disabled tilt returns raw input");
 }
 
-/** @brief Проверить остановку поиска на заимствованном кадре и повторный запуск потока.
- * @param[in] texture Текстура с достаточным числом точек для фонового поиска.
- */
-static void test_fill_shutdown(const cv::Mat &texture)
-{
-    TrackerParams *params = tracker_params();
-    params->algorithm = VO_KLT;
-    params->fill_async = 1;
-    params->min_keep = 1;
-    for (int session = 0; session < 2; ++session) {
-        tracker_reset();
-        std::vector<unsigned char> storage(texture.total());
-        cv::Mat frame(texture.size(), CV_8UC1, storage.data());
-        texture.copyTo(frame);
-        for (int i = 0; i < 4; ++i)
-            tracker_update(frame, tracker_next_slot(), i / 30.0);
-        check(tracker_state()->ms_fill_bg > 0, "background fill ran on borrowed pixels");
-        tracker_stop_fill();
-        tracker_stop_fill();  // Повторная остановка до освобождения storage.
-    }
-}
-
 /** @brief Выполнить детерминированные проверки. @return 0 при успехе. */
 int main(void)
 {
@@ -105,8 +83,7 @@ int main(void)
     cv::setNumThreads(1);
     cv::Mat base(540,960,CV_8U); cv::RNG rng(123); rng.fill(base,cv::RNG::UNIFORM,0,255);
     cv::GaussianBlur(base,base,cv::Size(9,9),2);
-    TrackerParams *p=tracker_params(); p->algorithm=VO_PHASE; p->phase_width=128;
-    p->auto_tune=0; p->fill_async=1;
+    TrackerParams *p=tracker_params(); p->phase_width=128;
     tracker_set_focal(2000); tracker_reset();
     tracker_update(base,-1,0);
     check(tracker_state()->initialized && tracker_state()->X==0,"first frame no displacement");
@@ -124,6 +101,30 @@ int main(void)
     check(s->ok && fabs(s->X-x+15)<2,"IMU heading origin kept continuous");
     x=s->X; tracker_update(base,-1,2,&imu);
     check(s->initialized && s->X==x,"time gap does not bridge missing frames");
+    imu.yaw += 7.76*M_PI/180;
+    tracker_update(base,-1,2.24036,&imu);
+    check(s->initialized && s->X==x && fabs(s->psi-7.76*M_PI/180)<1e-6,
+          "camera gap preserves IMU turn without a translation");
+    const double heading=s->psi;
+    ++imu.epoch;
+    imu.yaw=-2.3;
+    tracker_update(base,-1,2.49,&imu);
+    check(s->initialized && s->X==x && fabs(s->psi-heading)<1e-6,
+          "controller restart reanchors heading across camera gap");
+    ++imu.epoch;
+    imu.yaw=179*M_PI/180;
+    tracker_update(base,-1,2.53,&imu);
+    check(s->initialized && fabs(s->psi-heading)<1e-6,
+          "new controller epoch reanchors even at normal frame rate");
+    // На вход ФК поступает непрерывный yaw: -179 градусов после +179 соответствуют +181.
+    imu.yaw=181*M_PI/180;
+    tracker_update(base,-1,2.79,&imu);
+    check(fabs(s->psi-heading-2*M_PI/180)<1e-6,"short turn across the yaw wrap after a gap");
+    tracker_update(base,-1,2.83,nullptr);
+    const double without_imu=s->psi;
+    imu.yaw=0;
+    tracker_update(base,-1,3.15,&imu);
+    check(s->initialized && fabs(s->psi-without_imu)<1e-6,"gap after lost IMU reanchors heading");
     tracker_reset();
     imu={1,0,0,0}; tracker_update(base,-1,0,&imu);
     cv::Mat rotated;
@@ -147,37 +148,34 @@ int main(void)
     }
     printf("pure roll sequence max false position: %.3f px\n",worst);
     check(worst<5,"repeated tilt does not corrupt reference orientation");
-    p->algorithm=VO_HEIGHT; tracker_reset();
-    tracker_update(base,-1,0,NULL,8);
-    check(s->algorithm==VO_PHASE,"height chooses phase");
-    tracker_update(shifted(base,15),-1,.04,NULL,10.9);
-    check(s->algorithm==VO_PHASE && s->ok,"hysteresis retains phase"); x=s->X;
-    tracker_update(base,-1,.08,NULL,11.1);
-    check(s->algorithm==VO_KLT && s->initialized && s->X==x,"switch preserves path");
-    tracker_update(shifted(base,1),-1,.12,NULL,9.1);
-    check(s->algorithm==VO_KLT,"hysteresis retains KLT");
-    tracker_update(shifted(base,2),-1,.16,NULL,11);
-    x=s->X;
-    tracker_update(base,-1,.20,NULL,8.9);
-    check(s->algorithm==VO_PHASE && s->initialized && s->X==x,"switch joins pending fill safely");
-    tracker_update(shifted(base,15),-1,.24,NULL,NAN);
-    check(s->no_height && s->X==x && !s->ok,"unknown height pauses");
-    tracker_update(base,-1,.28,NULL,10);
-    check(s->initialized && s->algorithm==VO_PHASE && s->X==x,"height recovery restarts pair, keeps band");
-    p->height_threshold=14; p->algorithm=VO_HEIGHT; tracker_reset();
-    tracker_update(base,-1,0,NULL,14.9);
-    check(s->algorithm==VO_PHASE,"startup below 15 chooses phase");
-    tracker_update(base,-1,.04,NULL,15);
-    check(s->algorithm==VO_KLT && s->initialized,"exactly 15 activates KLT");
-    tracker_update(base,-1,.08,NULL,13);
-    check(s->algorithm==VO_KLT,"exactly 13 retains KLT");
-    tracker_update(base,-1,.12,NULL,12.99);
-    check(s->algorithm==VO_PHASE && s->initialized,"below 13 activates phase");
-    tracker_update(base,-1,.16,NULL,14.99);
-    check(s->algorithm==VO_PHASE,"phase retained below 15");
-    tracker_reset(); tracker_update(base,-1,0,NULL,15);
-    check(s->algorithm==VO_KLT,"startup at 15 chooses KLT");
-    p->algorithm=VO_PHASE; tracker_reset();
+    // Независимая проекция физического монтажа: положительный крен вокруг −y,
+    // положительный тангаж вокруг +x. Совмещённый наклон проверяет порядок вращений.
+    p->imu_axes=ImuAxes::BodyFRD;
+    p->tilt_filter_ms=0;
+    tracker_reset();
+    for (int i=0;i<=40;++i) {
+        const double r=.04*sin(i*.2), a=.03*sin(i*.31);
+        const cv::Matx33d pitch(1,0,0, 0,cos(a),-sin(a), 0,sin(a),cos(a));
+        const cv::Matx33d roll(cos(r),0,-sin(r), 0,1,0, sin(r),0,cos(r));
+        const cv::Matx33d orientation=pitch*roll;
+        check(cv::norm(camera_tilt(r,a,ImuAxes::BodyFRD)-orientation)<1e-10,
+              "nose-up image: physical roll and pitch axes");
+        cv::Mat image;
+        cv::warpPerspective(base,image,cv::Mat(K*orientation.t()*K.inv()),base.size());
+        imu={1,r,a,0}; tracker_update(image,-1,i/30.,&imu);
+        if(i) check(s->ok && hypot(s->X,s->Y)<5,"mounted phase: tilt without translation");
+    }
+    p->imu_axes=ImuAxes::Camera;
+    p->tilt_filter_ms=20;
+    for (const char *legacy_mode : {"klt", "height"}) {
+        check(tracker_option("--vo-mode",legacy_mode)==1,"old board configs are readable");
+        tracker_reset();
+        tracker_update(base,-1,0,NULL,1);
+        tracker_update(shifted(base,15),-1,.04,NULL,100);
+        check(s->algorithm==VO_PHASE && s->ok && !s->initialized,"phase across former height threshold");
+        tracker_update(shifted(base,30),-1,.08,NULL,NAN);
+        check(s->ok && !s->no_height && fabs(s->X+30)<3,"missing range does not interrupt phase");
+    }
     cv::Mat blank(base.size(),CV_8U,cv::Scalar(80));
     // После двух нечитаемых кадров измеряем полный мост, а не только последний шаг.
     tracker_reset();
@@ -219,10 +217,33 @@ int main(void)
     check(hr.accepted && fabs(hr.delta.x-15)<2,"prediction warp does not overwrite source reference");
     masked_phase_update(hinted,blank,2000,0,0,0,0,hr,0,cv::Point2d(10,0));
     check(!hr.accepted,"prediction alone cannot accept textureless measurement");
+    // Большой кадр пуст: сдвиг можно получить только из переданной малой копии.
+    masked_phase_init(hinted,128,.2,.5,.2,0);
+    cv::Size phase_size(128,cvRound(base.rows*128.0/base.cols));
+    cv::Mat first, next;
+    cv::resize(base,first,phase_size,0,0,cv::INTER_AREA);
+    cv::resize(shifted(base,15),next,phase_size,0,0,cv::INTER_AREA);
+    cv::Mat saved=first.clone();
+    cv::Rect spot(100,80,30,30);
+    masked_phase_update(hinted,blank,2000,0,0,0,0,hr,0,{},spot,first);
+    masked_phase_update(hinted,blank,2000,0,0,0,0,hr,0,{},spot,next);
+    check(hr.accepted && fabs(hr.delta.x-15)<2,"hardware copy uses full-resolution pixel units");
+    check(cv::norm(saved,first,cv::NORM_INF)==0,"spot mask preserves reusable small copy");
+    // Два пикселя копии 64×36 соответствуют 60 пикселям исходного кадра по каждой оси.
+    cv::Mat full(1080,1920,CV_8U,cv::Scalar(0)), tiny(36,64,CV_8U), moved;
+    rng.fill(tiny,cv::RNG::UNIFORM,0,255);
+    cv::warpAffine(tiny,moved,cv::Mat(cv::Matx23d(1,0,2,0,1,2)),tiny.size(),cv::INTER_NEAREST,cv::BORDER_WRAP);
+    masked_phase_init(hinted,64,.2,.5,.2,0);
+    masked_phase_update(hinted,full,2000,0,0,0,0,hr);
+    check(hinted.previous.size()==tiny.size(),"CPU fallback uses 64x36");
+    masked_phase_update(hinted,full,2000,1,0,0,0,hr,0,{}, {},tiny);
+    masked_phase_update(hinted,full,2000,1,0,0,0,hr,0,{}, {},moved);
+    check(hr.accepted && fabs(hr.delta.x-60)<2 && fabs(hr.delta.y-60)<2,
+          "64x36 phase returns the expected displacement on both axes");
     check(tracker_option("--phase-width","nan")==-1 && tracker_option("--vo-mode","bad")==-1,"reject invalid configuration");
     tracker_reset();
     check(tracker_option("--phase-response-auto","-1")==-1, "reject negative adaptive threshold");
-    p->algorithm=VO_PHASE;
+
     p->phase_psr=0;
     p->phase_response=.01f;
     check(tracker_option("-phase-response-auto","0")==1, "disable adaptive threshold");
@@ -231,6 +252,5 @@ int main(void)
     check(tracker_option("--phase-response-auto","10000")==1, "enable adaptive threshold");
     tracker_reset(); tracker_update(base,-1,0); tracker_update(shifted(base,15),-1,.03);
     check(!s->ok && s->phase_min_response>s->phase.response, "background raises effective threshold");
-    test_fill_shutdown(base);
     puts("VO core checks passed"); return 0;
 }

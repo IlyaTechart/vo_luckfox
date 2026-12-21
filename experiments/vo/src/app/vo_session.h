@@ -28,9 +28,11 @@ public:
      */
     bool start_sensors(const char *range_uart, const char *endpoint,
                        const char *fc_uart, int baud, int roll, int pitch);
+    /** @brief Завершить службы и доставить остатки журналов до закрытия файлов. */
+    void stop_sensors();
 private:
     std::string rec_dir;       ///< Единый каталог для обоих поставщиков.
     int lock_fd = -1;          ///< Удерживается до выхода всех писателей.
     bool range_started = false; ///< Этому сеансу принадлежит клиент RF.
-    bool fc_started = false;    ///< Этому сеансу принадлежит клиент FC01.
+    bool fc_started = false;    ///< Этому сеансу принадлежит клиент FC02.
 };
