@@ -453,11 +453,18 @@ int main(int argc, char **argv)
     cv::Mat gray(1080, 1920, CV_8UC1), mid, small, patch;
     bool packed_five=false;
 #ifdef VO_FIVE
+    const char *stage=getenv("VO_FIVE_STAGE");
+    if (stage) {
+        if (strcmp(stage,"10") && (strlen(stage)!=1 || *stage<'0' || *stage>'9')) return 9;
+        five_stage=atoi(stage);
+    }
     const char *path=getenv("VO_CROPS");
     FILE *crops=path ? fopen(path,"rb") : nullptr;
     if (path && (!crops || !usb_128 || listen_port>0)) return 9;
     packed_five=crops!=nullptr;
-    if (packed_five || getenv("VO_FIVE_STAGE"))
+    if (five_stage && ((usb_128 && !packed_five) || listen_port>0 ||
+        strcmp(mode,"phase") || !phase_pyramid_enabled(gray.size()))) return 9;
+    if (packed_five || five_stage)
         five_strip.create(5*PHASE_PATCH.height,PHASE_PATCH.width,CV_8UC1);
 #endif
 #ifndef BASE_KLT

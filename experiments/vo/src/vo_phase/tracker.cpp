@@ -335,7 +335,7 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
         // Пакеты без центра нельзя связывать с более старым окном.
         pyramid.previous.release();
 #ifdef VO_FIVE
-    sides.left[0].release();
+        sides.left[0].release();
 #endif
     }
 #else

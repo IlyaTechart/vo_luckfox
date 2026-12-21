@@ -47,8 +47,9 @@ static double five_photo(const cv::Mat &left, const cv::Mat &patch, cv::Point2d 
 void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d b,
                  double focal, cv::Point2d coarse, bool center, MaskedPhaseResult &result)
 {
-    static const int stage=getenv("VO_FIVE_STAGE") ? atoi(getenv("VO_FIVE_STAGE")) : 0;
-    if (!stage || !center || !(focal>0)) return;
+    const int stage=five_stage;
+    if (!stage || (!center && stage!=8) || !(focal>0)) return;
+    const auto accepted=result.delta;
     const double c=cos(result.reference_yaw),s=sin(result.reference_yaw);
     const cv::Matx33d level(c,s,0,-s,c,0,0,0,1);
     a=level*a;
@@ -57,9 +58,9 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     int votes=0,bad=0,good=0;
     FivePoint points[5];
     points[0]={phase_horizontal_ray(a,{960,540})*focal,result.delta};
-    int count=1;
+    int count=center ? 1 : 0;
     const bool measure=stage>=2;
-    const bool photo=stage<=5;
+    const bool photo=stage!=6 && center;
     for (int i=1;i<5;i++) {
         const cv::Point2d pixel=cv::Point(960,540)+five_offset[i];
         const cv::Point2d p=phase_horizontal_ray(a,pixel);
@@ -95,16 +96,22 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     const bool reject=bad>=2 && bad*2>votes;
     const FiveFit fit=five_consensus(points,count,stage);
     // При нехватке согласованных окон сохраняем решение предыдущего этапа.
-    const bool use=fit.count>=3 && cv::norm(fit.delta-coarse)<=4;
+    const bool use=fit.count>=((!center || stage>=9) ? 4 : 3) && cv::norm(fit.delta-coarse)<=4;
     if (reject) result.delta=coarse;
     else if (use) result.delta=fit.delta;
     double weight=reject ? 0. : 1.;
-    if (stage>=5 && !reject) {
+    if (stage==5 && !reject) {
         // Согласованность влияет только на уточнение. Нулевой вес возвращает первую ФК.
         const double support=use ? (fit.count/5.)/(1+fit.scatter*fit.scatter) : 0.;
         const double evidence=votes ? (good-bad)/double(votes) : 0.;
         weight=std::clamp(.5+.25*support+.25*evidence,0.,1.);
         result.delta=coarse+(result.delta-coarse)*weight;
+    }
+    if (stage>=7 && stage!=9 && use && !reject) {
+        // Не тянем подтверждённый центр к грубой ФК при нехватке боковых точек.
+        // Для режима 8 без центра нужна согласованность всех четырёх окон.
+        weight=(fit.count/(center ? 5. : 4.))/(1+fit.scatter*fit.scatter);
+        result.delta=accepted+(fit.delta-accepted)*weight;
     }
     fprintf(stderr,"FIVE %d %d %d %d %d %d %d %d %.8g %.8g %.6g %.5g\n",
             trace_capture_id,votes,good,bad,reject,count,fit.count,use&&!reject,
