@@ -60,7 +60,21 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     }
     // Отклоняем уточнение только когда большинство независимых окон уверенно против.
     const bool reject=bad>=2 && bad*2>votes;
-    const FiveFit fit=five_consensus(points,count,stage);
+    FiveFit fit=five_consensus(points,count,stage);
+    if (stage>=14) {
+        // Прогноз JC02 задаёт только радиальную часть. ФК сохраняет измерение переноса и поворота.
+        const bool valid=std::isfinite(five_expansion);
+        if (stage==16) {
+            if (!valid || !(fabs(fit.scale-five_expansion)<fabs(five_expansion)))
+                fit=five_consensus(points,count,3);
+        } else {
+            const double radial=valid ? five_expansion : 0.;
+            for (int j=0;j<count;j++) points[j].flow-=points[j].ray*radial;
+            fit=five_consensus(points,count,3);
+            fit.scale=radial;
+        }
+        fprintf(stderr,"RANGE %d %.8g %.8g\n",trace_capture_id,five_expansion,fit.scale);
+    }
     // При нехватке согласованных окон сохраняем решение предыдущего этапа.
     const bool use=fit.count>=((!center || stage==9 || stage==10) ? 4 : 3) && cv::norm(fit.delta-coarse)<=4;
     if (reject) result.delta=coarse;
@@ -79,11 +93,11 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
         weight=(fit.count/(center ? 5. : 4.))/(1+fit.scatter*fit.scatter);
         result.delta=accepted+(fit.delta-accepted)*weight;
     }
-    if (stage>=11) {
+    if ((stage>=11 && stage<=13) || stage==15) {
         FiveFit models[5];
         models[0].delta=accepted;
         int n=1;
-        if (stage==11) {
+        if (stage==11 || stage==15) {
             if (reject) models[n++].delta=coarse;
             else if (use) models[n++]=fit;
         } else if (stage==12) {

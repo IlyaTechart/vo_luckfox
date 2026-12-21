@@ -23,6 +23,7 @@
 #include "../src/vo_phase/phase_pyramid.h"
 #ifdef VO_FIVE
 #include "../src/vo_phase/five.h"
+static FiveHeight five_history; ///< Завершённые результаты дальномера в ПК-повторе.
 #endif
 #include "phase_size.h"
 #include "phase_profile.h"
@@ -237,6 +238,11 @@ static bool apply_setting(const std::string &key, const std::string &value,
 static void emit_csv(const MetricResult &r)
 {
     if (g_min_emit_id >= 0 && r.frame < g_min_emit_id) return;
+#ifdef VO_FIVE
+    if (five_stage>=14)
+        five_push(five_history,r.laser_session,r.t,
+                  !strcmp(r.src,"jc02") && !strcmp(r.reason,"laser_confirmed") ? r.h : NAN);
+#endif
     FrameOptical opt{};
     while (!g_opt_queue.empty() && g_opt_queue.front().first != r.frame) {
         g_opt_queue.pop_front();
@@ -453,9 +459,10 @@ int main(int argc, char **argv)
     cv::Mat gray(1080, 1920, CV_8UC1), mid, small, patch;
     bool packed_five=false;
 #ifdef VO_FIVE
+    double previous_time=NAN;
     const char *stage=getenv("VO_FIVE_STAGE");
     if (stage) {
-        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>13) return 9;
+        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>16) return 9;
         five_stage=atoi(stage);
     }
     const char *path=getenv("VO_CROPS");
@@ -542,6 +549,10 @@ int main(int argc, char **argv)
         }
 
 #ifdef VO_FIVE
+        if (five_stage>=14) {
+            five_expansion=five_forecast(five_history,t,t-previous_time);
+            previous_time=t;
+        }
         if (packed_five) {
             if (fread(five_strip.data,five_strip.total(),1,crops)!=1) return 9;
             patch=five_patch(0);

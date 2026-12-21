@@ -3,6 +3,9 @@
  */
 #pragma once
 #include "phase_pyramid.h"
+#include "five_height.h"
+
+inline double five_expansion=NAN; ///< Прогноз на текущую пару в режимах 14–16.
 
 inline const cv::Point five_offset[]={{0,0},{-480,-270},{480,-270},{-480,270},{480,270}}; ///< Смещения центров от оси кадра.
 inline int five_stage=0; ///< Номер опыта на ПК. Ноль сохраняет исходное поведение.
