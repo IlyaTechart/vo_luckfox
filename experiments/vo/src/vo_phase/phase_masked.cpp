@@ -340,17 +340,6 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
 }
 
 #ifdef VO_PHASE_ORTHO
-/** @brief Перенести точку матрицы на горизонтальную плоскость в системе опоры.
- * @param rot Матрица из камеры в горизонтальные оси. @param p Точка исходника.
- * @return Луч в долях высоты. */
-static cv::Point2d phase_horizontal_ray(cv::Matx33d rot, cv::Point2d p)
-{
-    const cv::Point2d u=klt_lens_ray(phase_ortho_lens,p);
-    const cv::Vec3d q=rot*cv::Vec3d(u.x,u.y,1);
-    if (!(q[2]>1e-5)) return {NAN,NAN};
-    return {q[0]/q[2],q[1]/q[2]};
-}
-
 /** @brief Сопоставить резкость по одной оси на соседних кадрах.
  * @param a Первое окно. @param b Второе окно. @param h Смещение на один пиксель.
  * @return Отношение меньшего градиента к большему, ноль для пустых окон. */

@@ -18,6 +18,7 @@ inline cv::Mat five_patch(int i)
 /** @brief Окна предыдущей экспозиции. */
 struct FiveHistory {
     cv::Mat left[5]; ///< 64×36 на матрице до уменьшения.
+    cv::Mat check[5][2]; ///< Контрольные фрагменты 24×20 вне центральных 64×36.
     cv::Rect spot; ///< Засветка той же экспозиции.
     MaskedPhaseState fine; ///< Кэш окна Ханна.
 };

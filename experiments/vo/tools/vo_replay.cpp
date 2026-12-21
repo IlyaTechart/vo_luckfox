@@ -455,7 +455,7 @@ int main(int argc, char **argv)
 #ifdef VO_FIVE
     const char *stage=getenv("VO_FIVE_STAGE");
     if (stage) {
-        if (strcmp(stage,"10") && (strlen(stage)!=1 || *stage<'0' || *stage>'9')) return 9;
+        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>13) return 9;
         five_stage=atoi(stage);
     }
     const char *path=getenv("VO_CROPS");

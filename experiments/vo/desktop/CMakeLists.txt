@@ -206,3 +206,8 @@ add_executable(five_test ../research/five_test.cpp)
 target_include_directories(five_test PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(five_test ${OpenCV_LIBS})
 add_test(NAME five_fit COMMAND five_test)
+
+add_executable(five_check_test ../research/check_test.cpp ${SRC}/vo_klt/lens.cpp)
+target_include_directories(five_check_test PRIVATE ${SRC}/vo ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(five_check_test ${OpenCV_LIBS})
+add_test(NAME five_check COMMAND five_check_test)

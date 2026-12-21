@@ -6,43 +6,7 @@
 #include "../vo/capture_id.h"
 #include <cstdlib>
 
-/** @brief Спроецировать горизонтальный сдвиг в исходный кадр.
- * @param back Обратный поворот текущего кадра. @param p Исходный горизонтальный луч.
- * @param delta Сдвиг в долях высоты. @param pixel Центр окна на матрице.
- * @return Смещение окна в пикселях или NaN за горизонтом.
- */
-static cv::Point2d five_predict(const cv::Matx33d &back, cv::Point2d p,
-                                cv::Point2d delta, cv::Point2d pixel)
-{
-    const cv::Vec3d r=back*cv::Vec3d(p.x+delta.x,p.y+delta.y,1);
-    if (!(r[2]>1e-5)) return {NAN,NAN};
-    return cv::Point2d(klt_lens_pixel(phase_ortho_lens,{r[0]/r[2],r[1]/r[2]}))-pixel;
-}
-
-/** @brief Нормированное сходство текстуры в центре окна при дробном переносе.
- * @param left Опора 64×36. @param patch Новая область с полями.
- * @param d Смещение на матрице. @return Корреляция ясности рисунка или NaN для слабой текстуры.
- */
-static double five_photo(const cv::Mat &left, const cv::Mat &patch, cv::Point2d d)
-{
-    const cv::Rect roi(16,8,32,20);
-    cv::Mat current;
-    cv::getRectSubPix(patch,roi.size(),cv::Point2f(91.5+d.x,77.5+d.y),current,CV_32F);
-    double x=0,y=0,xx=0,yy=0,xy=0;
-    for (int j=0;j<roi.height;j++) {
-        const uchar *a=left.ptr<uchar>(roi.y+j)+roi.x;
-        const float *b=current.ptr<float>(j);
-        for (int i=0;i<roi.width;i++) {
-            const double l=a[i],r=b[i];
-            x+=l; y+=r; xx+=l*l; yy+=r*r; xy+=l*r;
-        }
-    }
-    const double n=roi.area();
-    xx-=x*x/n;
-    yy-=y*y/n;
-    if (std::min(xx,yy)<9*n) return NAN;
-    return (xy-x*y/n)/sqrt(xx*yy);
-}
+#include "five_check.inc"
 
 void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d b,
                  double focal, cv::Point2d coarse, bool center, MaskedPhaseResult &result)
@@ -86,7 +50,9 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
             }
         }
         if (!photo) continue;
-        const double change=five_photo(history.left[i],patch,fine)-five_photo(history.left[i],patch,d);
+        const cv::Mat sample=history.left[i](cv::Rect(16,8,32,20));
+        const cv::Point2d mid(91.5,77.5);
+        const double change=five_score(sample,patch,mid+fine)-five_score(sample,patch,mid+d);
         if (!std::isfinite(change)) continue;
         votes++;
         good+=change>.005;
@@ -96,7 +62,7 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     const bool reject=bad>=2 && bad*2>votes;
     const FiveFit fit=five_consensus(points,count,stage);
     // При нехватке согласованных окон сохраняем решение предыдущего этапа.
-    const bool use=fit.count>=((!center || stage>=9) ? 4 : 3) && cv::norm(fit.delta-coarse)<=4;
+    const bool use=fit.count>=((!center || stage==9 || stage==10) ? 4 : 3) && cv::norm(fit.delta-coarse)<=4;
     if (reject) result.delta=coarse;
     else if (use) result.delta=fit.delta;
     double weight=reject ? 0. : 1.;
@@ -107,11 +73,36 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
         weight=std::clamp(.5+.25*support+.25*evidence,0.,1.);
         result.delta=coarse+(result.delta-coarse)*weight;
     }
-    if (stage>=7 && stage!=9 && use && !reject) {
+    if ((stage==7 || stage==8 || stage==10) && use && !reject) {
         // Не тянем подтверждённый центр к грубой ФК при нехватке боковых точек.
         // Для режима 8 без центра нужна согласованность всех четырёх окон.
         weight=(fit.count/(center ? 5. : 4.))/(1+fit.scatter*fit.scatter);
         result.delta=accepted+(fit.delta-accepted)*weight;
+    }
+    if (stage>=11) {
+        FiveFit models[5];
+        models[0].delta=accepted;
+        int n=1;
+        if (stage==11) {
+            if (reject) models[n++].delta=coarse;
+            else if (use) models[n++]=fit;
+        } else if (stage==12) {
+            models[n++].delta=coarse;
+            for (int complexity=2;complexity<=4;complexity++) {
+                const auto option=five_consensus(points,count,complexity);
+                if (option.count>=3 && cv::norm(option.delta-coarse)<=4) models[n++]=option;
+            }
+        } else if (reject) {
+            models[0].delta=coarse;
+        } else {
+            const FiveFit turn=five_consensus(points,count,3);
+            if (turn.count>=3 && cv::norm(turn.delta-coarse)<=4) models[0]=turn;
+            if (use) models[n++]=fit;
+        }
+        const int best=five_validate(a,back,focal,history,spot,models,n);
+        result.delta=models[best].delta;
+        fprintf(stderr,"CHECK %d %d %d %.7f %.7f\n",trace_capture_id,n,best,
+                result.delta.x-accepted.x,result.delta.y-accepted.y);
     }
     fprintf(stderr,"FIVE %d %d %d %d %d %d %d %d %.8g %.8g %.6g %.5g\n",
             trace_capture_id,votes,good,bad,reject,count,fit.count,use&&!reject,

@@ -322,7 +322,14 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
         }
 #ifdef VO_FIVE
         if (!five_strip.empty()) {
-            for (int i=0;i<5;i++) five_patch(i)(PHASE_CENTER).copyTo(sides.left[i]);
+            for (int i=0;i<5;i++) {
+                const cv::Mat field=five_patch(i);
+                field(PHASE_CENTER).copyTo(sides.left[i]);
+                if (five_stage>=11) {
+                    field(cv::Rect(28,68,24,20)).copyTo(sides.check[i][0]);
+                    field(cv::Rect(132,68,24,20)).copyTo(sides.check[i][1]);
+                }
+            }
             sides.spot=spot;
         }
 #endif

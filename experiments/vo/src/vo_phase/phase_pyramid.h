@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "phase_masked.h"
+#include "ortho.h"
 
 inline constexpr int PHASE_RADIUS = 60; ///< Предельный прогноз в пикселях матрицы.
 inline const cv::Rect PHASE_PATCH(960-32-PHASE_RADIUS,540-18-PHASE_RADIUS,
@@ -29,3 +30,14 @@ bool phase_pyramid_enabled(cv::Size full);
  */
 bool phase_refine(PhasePyramid &state, const cv::Mat &patch, cv::Rect spot,
                   cv::Matx33d a, cv::Matx33d b, double focal, MaskedPhaseResult &result);
+
+/** @brief Перенести точку матрицы на горизонтальную плоскость в системе опоры.
+ * @param rot Матрица из камеры в горизонтальные оси. @param p Точка исходника.
+ * @return Луч в долях высоты. */
+inline cv::Point2d phase_horizontal_ray(cv::Matx33d rot, cv::Point2d p)
+{
+    const cv::Point2d u=klt_lens_ray(phase_ortho_lens,p);
+    const cv::Vec3d q=rot*cv::Vec3d(u.x,u.y,1);
+    if (!(q[2]>1e-5)) return {NAN,NAN};
+    return {q[0]/q[2],q[1]/q[2]};
+}
