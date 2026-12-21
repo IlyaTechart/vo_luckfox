@@ -2,6 +2,7 @@
  * @brief Оценка переноса по контрольным областям. Включается только в ПК-стенд с VO_FIVE.
  */
 #include "five.h"
+#include "five_fit.h"
 #include "../vo/capture_id.h"
 #include <cstdlib>
 
@@ -54,6 +55,11 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     b=level*b;
     const auto back=b.t();
     int votes=0,bad=0,good=0;
+    FivePoint points[5];
+    points[0]={phase_horizontal_ray(a,{960,540})*focal,result.delta};
+    int count=1;
+    const bool measure=stage>=2;
+    const bool photo=stage<=5;
     for (int i=1;i<5;i++) {
         const cv::Point2d pixel=cv::Point(960,540)+five_offset[i];
         const cv::Point2d p=phase_horizontal_ray(a,pixel);
@@ -63,6 +69,22 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
         if (!(cv::norm(d)<=60 && cv::norm(fine)<=60) ||
             !(area&history.spot).empty() || !(area&spot).empty()) continue;
         const cv::Mat patch=five_patch(i);
+        if (measure) {
+            const cv::Point jump(cvRound(d.x),cvRound(d.y));
+            const cv::Mat &l=history.left[i],r=patch(PHASE_CENTER+jump);
+            // Оцениваем остаток по исходным пикселям. Не суммируем поворот IMU дважды.
+            if (phase_sharpness_ratio(l,r,{1,0})>=.7 && phase_sharpness_ratio(l,r,{0,1})>=.7) {
+                MaskedPhaseResult match;
+                phase_correlate(l,r,1,1,history.fine,match,0,true);
+                const auto shift=cv::Point2d(jump)+match.delta;
+                if (match.response>=.25 && match.psr>=8 && cv::norm(shift-d)<=4) {
+                    const auto flow=(phase_horizontal_ray(b,pixel+shift)-p)*focal;
+                    if (std::isfinite(flow.x) && std::isfinite(flow.y))
+                        points[count++]={p*focal,flow};
+                }
+            }
+        }
+        if (!photo) continue;
         const double change=five_photo(history.left[i],patch,fine)-five_photo(history.left[i],patch,d);
         if (!std::isfinite(change)) continue;
         votes++;
@@ -71,6 +93,20 @@ void five_update(FiveHistory &history, cv::Rect spot, cv::Matx33d a, cv::Matx33d
     }
     // Отклоняем уточнение только когда большинство независимых окон уверенно против.
     const bool reject=bad>=2 && bad*2>votes;
+    const FiveFit fit=five_consensus(points,count,stage);
+    // При нехватке согласованных окон сохраняем решение предыдущего этапа.
+    const bool use=fit.count>=3 && cv::norm(fit.delta-coarse)<=4;
     if (reject) result.delta=coarse;
-    fprintf(stderr,"FIVE %d %d %d %d %d\n",trace_capture_id,votes,good,bad,reject);
+    else if (use) result.delta=fit.delta;
+    double weight=reject ? 0. : 1.;
+    if (stage>=5 && !reject) {
+        // Согласованность влияет только на уточнение. Нулевой вес возвращает первую ФК.
+        const double support=use ? (fit.count/5.)/(1+fit.scatter*fit.scatter) : 0.;
+        const double evidence=votes ? (good-bad)/double(votes) : 0.;
+        weight=std::clamp(.5+.25*support+.25*evidence,0.,1.);
+        result.delta=coarse+(result.delta-coarse)*weight;
+    }
+    fprintf(stderr,"FIVE %d %d %d %d %d %d %d %d %.8g %.8g %.6g %.5g\n",
+            trace_capture_id,votes,good,bad,reject,count,fit.count,use&&!reject,
+            fit.spin,fit.scale,fit.scatter,weight);
 }

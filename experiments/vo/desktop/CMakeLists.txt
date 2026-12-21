@@ -200,3 +200,9 @@ add_executable(ortho_motion_test ortho_motion_test.cpp
 target_include_directories(ortho_motion_test PRIVATE ${SRC}/vo ${SRC}/vo_phase ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(ortho_motion_test PRIVATE ${OpenCV_LIBS})
 add_test(NAME ortho_motion COMMAND ortho_motion_test)
+
+# Песочница оценки локальных сдвигов в горизонтальной плоскости.
+add_executable(five_test ../research/five_test.cpp)
+target_include_directories(five_test PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(five_test ${OpenCV_LIBS})
+add_test(NAME five_fit COMMAND five_test)
