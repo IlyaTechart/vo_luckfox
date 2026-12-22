@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <stdio.h>
 #include "range_service.h"
+#include "range_sensor.h"
 #include "jc02_protocol.h"
 #include "grf500.h"
 #include <stdlib.h>
@@ -147,10 +148,7 @@ static void receive(int control, int fd, int (*stopping)(void), void (*event)(vo
 void range_run(const char *device, int (*stopping)(void),
                void (*event)(void *, const RangeEvent *), RangeRawWriter raw, void *context)
 {
-    const char *sensor = getenv("VO_RANGE_SENSOR");
-    // В штатном запуске маркер применяется только к физическому UART3.
-    int grf = sensor ? !strcmp(sensor,"grf500") :
-              (!strcmp(device,"/dev/ttyS3") && access("/userdata/grf500.enable",F_OK) == 0);
+    const int grf = range_uses_grf500(device);
     while (!stopping()) {
         const char *status = "unavailable";
         int fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);

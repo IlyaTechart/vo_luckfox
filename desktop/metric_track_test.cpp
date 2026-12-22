@@ -321,9 +321,62 @@ static void test_phase_projection()
     }
 }
 
+/** @brief Проверить независимость нуля от частоты кадров, выбросов и высоты контроллера. */
+static void test_verified_ground()
+{
+    for (int variant=0; variant<=10; ++variant) {
+        MetricTrack track(100,false,true,MetricTrack::PHASE,MetricTrack::VERIFIED);
+        M01History h{};
+        rows.clear();
+        for (int i=0;i<=50;++i) {
+            const double t=10.+i*.04;
+            const unsigned epoch=variant==9 && i>=40 ? 2 : 1;
+            const double down=variant==4 ? .75 : 1.;
+            if (i%5==0 && !(variant==5 && i>5)) {
+                const int j=i/5;
+                int mm=j==1 || j==3 ? 400 : 300;
+                if (variant==1) mm=100;                  // Слишком близко.
+                if (variant==2) mm=3300;                 // На руках при запуске.
+                if (variant==3) mm=j%2 ? 500 : 200;      // Большой разброс.
+                if (variant==6) mm=j%3 ? 300 : -1;       // Разрывы серии.
+                if (variant==7) mm=94500;                // Ложная дальняя цель.
+                if (variant==10) mm=300;
+                const uint64_t session=variant==8 && i>=40 ? 2 : 1;
+                const uint64_t seq=variant==10 ? 1 : j+1;
+                h.samples[h.count++]={t,mm,session,seq};
+            }
+            track.update({i,TM_OK,t,double(i),0,3.3,epoch,true,false,t,down},h,save);
+        }
+        check(!rows.empty());
+        for (const auto &r:rows) {
+            if (r.frame<=20 || (variant!=0 && variant!=8 && variant!=9))
+                check(!r.laser_zero_valid && !std::isfinite(r.laser_zero_m));
+        }
+        if (variant==0 || variant==8 || variant==9) {
+            check(rows[30].laser_zero_valid && std::abs(rows[30].laser_zero_m-.3)<1e-8);
+            check(rows.back().laser_zero_valid==(variant==0));
+        }
+        if (variant==2) {
+            check(!strcmp(rows.back().reason,"laser_no_zero"));
+            check(std::abs(rows.back().h-3.3)<1e-8);
+        }
+    }
+    // После длительной слепой зоны нельзя назначить ноль даже по стабильной серии.
+    MetricTrack late(100,false,true,MetricTrack::PHASE,MetricTrack::VERIFIED);
+    M01History h{};
+    for (int i=0;i<=40;++i) {
+        const double t=10.+i*.2;
+        if (i>=27) h.samples[h.count++]={t,300,1,(uint64_t)i};
+        late.update({i,TM_OK,t,0,0,.1,1,true,false,t,1.},h,nullptr);
+    }
+    check(!late.result().laser_zero_valid && std::isnan(late.result().laser_zero_m));
+    rows.clear();
+}
+
 /** @brief Прогоняет управляемый поток экспозиций и ответов датчиков. @return 0 при успехе. */
 int main()
 {
+    test_verified_ground();
     test_phase_rate_noise();
     test_phase_projection();
     test_phase_heading();

@@ -51,7 +51,8 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     r.measured=true;
     r.reason="laser_confirmed";
     r.mode=TM_OK;
-    r.laser_vertical_m=2;
+    r.laser_zero_valid=true;
+    r.laser_zero_m=.3;
     OdometryPacket p{};
     const double start=now()-.14;
     for (int i=0;i<4;++i) {
@@ -59,7 +60,7 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         r.t=start+t;
         r.current_x=3+4*t;
         r.current_y=1+2*t;
-        r.h=2+.5*t;
+        r.h=r.laser_vertical_m=2.3+.5*t;
         check(odometry_step(s,r,p)==(i>=2),"velocity warmup");
     }
     check(fabs(p.velocity[0]-4)<1e-5 && fabs(p.velocity[1]+2)<1e-5 &&
@@ -67,7 +68,7 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     check(fabs(p.xyz[0]-1.24)<1e-5 && fabs(p.xyz[1]-3.48)<1e-5 &&
           fabs(p.xyz[2]+2.06)<1e-5 && fabs(p.q[0]-.70710678)<1e-5 &&
           fabs(p.q[3]-.70710678)<1e-5,"local FRD pose");
-    for (int i=0;i<8;++i) {
+    for (int i=0;i<12;++i) {
         auto bad=r;
         auto history=s;
         bad.t+=.04;
@@ -79,6 +80,10 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         if (i==5) bad.h=0;
         if (i==6) bad.t+=.25;
         if (i==7) ++bad.pose.epoch;
+        if (i==8) bad.laser_zero_valid=false;
+        if (i==9) bad.laser_zero_m=NAN;
+        if (i==10) { bad.laser_zero_m=94.534; bad.laser_vertical_m=97; }
+        if (i==11) bad.laser_vertical_m=.49;
         OdometryPacket unused{};
         check(!odometry_step(history,bad,unused) && history.count<=1,"invalid sample resets velocity");
     }
@@ -157,7 +162,7 @@ static void collect_step(const MetricResult &r)
  * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока. */
 static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
 {
-    MetricTrack track(100,false,true);
+    MetricTrack track(100,false,true,MetricTrack::PHASE,MetricTrack::VERIFIED);
     M01History laser{};
     MetricPose pose{};
     pose.valid=true;
@@ -166,16 +171,15 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     unsigned seen=0;
     uint64_t first=0,last=0;
     double max_age=0;
-    // Разгоняем историю до высоты 0,5 м до начала замера. При фокусе 100 px шаг 8 px даёт 1 м/с.
-    for (int i=-50;i<=60;++i) {
+    // После подъёма на 0,5 м масштаб 0,8 м при фокусе 100 px даёт 1 м/с за шаг 5 px.
+    for (int i=-60;i<=60;++i) {
         const double t=base+.04*i;
         if (i>0) {
             const double wait=t-now();
             if (wait>0) usleep((useconds_t)(wait*1e6));
         }
         if (i%5==0) {
-            // Стартовая пара неподвижна, иначе в ноль высоты попадёт часть подъёма.
-            const int mm=i>=55 ? -1 : 2000+20*std::clamp(i+45,0,25);
+            const int mm=i>=55 ? -1 : 300+20*std::clamp(i+35,0,25);
             const uint64_t seq=laser.count+1;
             laser.samples[laser.count++]={t,mm,1,seq};
             if (i>0) {
@@ -188,11 +192,12 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
             }
         }
         stream_ready=false;
-        track.update({i+50,TM_OK,t,0,-8.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
+        track.update({i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
         if (i<=0) continue;
         const bool expected=i%5==0 && i<=50;
         check(stream_ready==expected,"laser cadence and dropout");
         if (stream_ready) {
+            check(fabs(stream_packet.xyz[2]+.5)<1e-5,"relative Z, absolute scale");
             check(fabs(stream_packet.velocity[0]-1)<1e-5 && fabs(stream_packet.velocity[1])<1e-5 &&
                   fabs(stream_packet.velocity[2])<1e-5,"forward metric speed");
             check(fc_send_odometry(stream_packet),"IPC stream");

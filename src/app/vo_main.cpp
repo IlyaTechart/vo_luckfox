@@ -83,6 +83,7 @@
 #include "../external_nav/odometry.h"
 #include "m01.h"
 #include "../ipc/range_addr.h"
+#include "../rangefinder/range_sensor.h"
 #include "laser_spot.h"
 #include "../vo_phase/phase_profile.h"
 
@@ -748,8 +749,10 @@ int main(int argc, char **argv)
     }
     tracker_set_focal(focal);
     // Во всех трёх режимах одинаково учитываем высоту, гироскоп и краткие потери опоры.
+    const bool verify_ground = mav_odometry || range_uses_grf500("/dev/ttyS3");
     MetricTrack metric(focal, false, true, !strcmp(engine_name(),"klt") ? MetricTrack::KLT :
-                       !strcmp(engine_name(),"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE);
+                       !strcmp(engine_name(),"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE,
+                       verify_ground ? MetricTrack::VERIFIED : MetricTrack::LEGACY_JC02);
     const MetricResult &tk = metric.result();
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};
