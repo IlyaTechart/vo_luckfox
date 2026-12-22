@@ -37,6 +37,7 @@ set(VO_SOURCES
     src/record/record_io.c src/record/flight_codec.c src/record/record_writer.c
     src/record/record_buffer.c src/record/record_ipc.c
     src/app/vo_main.cpp
+    src/external_nav/odometry.cpp
     src/app/vo_session.cpp
     src/hw/camera.cpp
     src/hw/imx290_ae.c
@@ -156,6 +157,14 @@ foreach(service flight_controller rangefinder)
     target_compile_definitions(${service} PRIVATE VO_SENSOR_LOG)
     target_sources(${service} PRIVATE src/record/flight_codec.c)
 endforeach()
+
+# Изолированный тест передачи на самой плате. Порт создаётся через posix_openpt.
+add_executable(odometry_probe EXCLUDE_FROM_ALL desktop/mav_sync_test.cpp
+    src/flight_controller/fc_client.cpp src/flight_controller/fc_history.cpp src/external_nav/odometry.cpp
+    src/vo/metric_track.cpp src/hw/m01_scale.c)
+add_dependencies(odometry_probe flight_controller)
+target_include_directories(odometry_probe PRIVATE src/hw)
+target_link_libraries(odometry_probe pthread m)
 
 # Отдельный опыт с DMA и фильтром. Не входит в состав бортового vo.
 add_executable(phase_hw_probe EXCLUDE_FROM_ALL src/hw/phase_hw_probe.cpp)

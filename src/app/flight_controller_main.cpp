@@ -87,10 +87,21 @@ int main(int argc,char **argv)
     mav_set_log(log);
     mav_set_gps_log(gps);
     mav_on_sample(publish);
+    // Имитатор на PTY не должен подменять телеметрию и удалять файл работающего борта.
+    const bool live=!getenv("VO_NO_LIVE");
     double last_live=-1;
-    while (!stopped && mav_poll(100)==0) {
-        pollfd peer={FC_CHANNEL,POLLIN,0};
-        if (poll(&peer,1,0)>0) break; // Канал однонаправленный: читаемость означает закрытие или ошибку.
+    while (!stopped && mav_poll(100,FC_CHANNEL)==0) {
+        OdometryPacket latest{};
+        // При отставании UART отправляем только самую свежую позу. Ограничение
+        // числа чтений оставляет время на входящие ATTITUDE и TIMESYNC.
+        for (int i=0;i<32;++i) {
+            OdometryPacket packet{};
+            const ssize_t n=recv(FC_CHANNEL,&packet,sizeof(packet),MSG_DONTWAIT|MSG_TRUNC);
+            if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)) break;
+            if (n<=0) { stopped=1; break; }
+            if (n==sizeof(packet) && packet.version==ODOM_VERSION) latest=packet;
+        }
+        if (!stopped && latest.version) mav_send_odometry(latest);
         timespec ts;
         clock_gettime(CLOCK_MONOTONIC,&ts);
         double t=ts.tv_sec+ts.tv_nsec*1e-9;
@@ -98,11 +109,11 @@ int main(int argc,char **argv)
             FcTelemetry state;
             mav_get(&state);
             publish(state,t);
-            mav_write_live(MAV_LIVE_PATH,"vo");
+            if (live) mav_write_live(MAV_LIVE_PATH,"vo");
             last_live=t;
         }
     }
-    unlink(MAV_LIVE_PATH);
+    if (live) unlink(MAV_LIVE_PATH);
     mav_close();
     int failed=0;
     FILE *files[]={log,gps,imu};

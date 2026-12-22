@@ -79,7 +79,8 @@ target_link_libraries(imu_geometry_probe ${OpenCV_LIBS})
 
 add_executable(flight_controller ../src/record/record_client.c ../src/app/flight_controller_main.cpp ../src/hw/mavlink_rx.cpp)
 add_executable(mav_sync_test mav_sync_test.cpp ../src/flight_controller/fc_client.cpp
-    ../src/flight_controller/fc_history.cpp)
+    ../src/flight_controller/fc_history.cpp ../src/external_nav/odometry.cpp
+    ../src/vo/metric_track.cpp ../src/hw/m01_scale.c)
 add_dependencies(mav_sync_test flight_controller)
 target_include_directories(mav_sync_test PRIVATE ../src/hw)
 target_link_libraries(mav_sync_test pthread)

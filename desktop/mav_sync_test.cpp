@@ -1,8 +1,9 @@
 /** @file mav_sync_test.cpp
- * @brief Проверка TIMESYNC на ПК: фильтр и настоящий поток MAVLink через псевдо-UART.
+ * @brief Проверка TIMESYNC и ODOMETRY на ПК и Zero: фильтр и настоящий поток MAVLink через псевдо-UART.
  * Запуск: desktop/build/mav_sync_test. Плата не нужна.
  */
 #include "../src/flight_controller/fc_client.h"
+#include "../src/external_nav/odometry.h"
 #include <stdio.h>
 #include <string>
 #include <sys/file.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <vector>
+#include <algorithm>
 
 /** @brief Завершить проверку при нарушении условия. @param ok условие @param msg описание. */
 static void check(bool ok,const char *msg) { if (!ok) { fprintf(stderr,"FAIL %s\n",msg); exit(1); } }
@@ -29,6 +31,203 @@ static void send_packet(int fd,int id,int extra,const void *p,int n,int comp=1)
     f[n+10]=c; f[n+11]=c>>8;
     check(write(fd,f,n+12)==n+12,"UART write");
 }
+/** @brief Проверить координаты, поворот, отбраковку и байты на виртуальном UART.
+ * @param fd Главная сторона PTY. @param epoch Эпоха часов.
+ * @param bytes Остаток входящего потока MAVLink. */
+static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+{
+    OdometryState s{};
+    MetricResult r{};
+    MavState mav{};
+    mav.sync_valid=1;
+    mav.sync_epoch=epoch;
+    mav.att_alignment=2;
+    mav.att_used_boot_s=10;
+    check(!odometry_pose(mav,10.1,0,0).valid,"old attitude");
+    mav.sync_valid=0;
+    check(!odometry_pose(mav,10,0,0).valid,"no TIMESYNC");
+    mav.sync_valid=1;
+    r.pose=odometry_pose(mav,10,1.67079633,.1);
+    r.measured=true;
+    r.reason="laser_confirmed";
+    r.mode=TM_OK;
+    r.laser_vertical_m=2;
+    OdometryPacket p{};
+    const double start=now()-.14;
+    for (int i=0;i<4;++i) {
+        double t=i*.04;
+        r.t=start+t;
+        r.current_x=3+4*t;
+        r.current_y=1+2*t;
+        r.h=2+.5*t;
+        check(odometry_step(s,r,p)==(i>=2),"velocity warmup");
+    }
+    check(fabs(p.velocity[0]-4)<1e-5 && fabs(p.velocity[1]+2)<1e-5 &&
+          fabs(p.velocity[2]+.5)<1e-5,"FRD velocity after 90 deg right turn");
+    check(fabs(p.xyz[0]-1.24)<1e-5 && fabs(p.xyz[1]-3.48)<1e-5 &&
+          fabs(p.xyz[2]+2.06)<1e-5 && fabs(p.q[0]-.70710678)<1e-5 &&
+          fabs(p.q[3]-.70710678)<1e-5,"local FRD pose");
+    for (int i=0;i<8;++i) {
+        auto bad=r;
+        auto history=s;
+        bad.t+=.04;
+        if (i==0) bad.mode=TM_LOST;
+        if (i==1) bad.mode=TM_PRED;
+        if (i==2) bad.reason="laser_unavailable";
+        if (i==3) bad.measured=false;
+        if (i==4) bad.pose.valid=false;
+        if (i==5) bad.h=0;
+        if (i==6) bad.t+=.25;
+        if (i==7) ++bad.pose.epoch;
+        OdometryPacket unused{};
+        check(!odometry_step(history,bad,unused) && history.count<=1,"invalid sample resets velocity");
+    }
+    // Проверяем знаки по отдельности. Положительный поворот на 30° вокруг X или Y.
+    for (int axis=0;axis<2;++axis) {
+        mav.roll=axis==0 ? .52359878f : 0;
+        mav.pitch=axis==1 ? .52359878f : 0;
+        auto tilted=r;
+        tilted.pose=odometry_pose(mav,10,0,0);
+        tilted.t+=.04;
+        auto history=s;
+        OdometryPacket turn{};
+        check(odometry_step(history,tilted,turn) && fabs(turn.q[0]-.96592583)<1e-5 &&
+              fabs(turn.q[1+axis]-.25881905)<1e-5,"roll and pitch FRD signs");
+    }
+    // Ошибки доставляем отдельно, чтобы их проверил сам процесс-владелец UART.
+    for (int i=0;i<5;++i) {
+        auto bad=p;
+        if (i==0) bad.us-=300000;
+        if (i==1) bad.us+=1000000;
+        if (i==2) ++bad.epoch;
+        if (i==3) bad.q[1]=1;
+        if (i==4) bad.velocity[0]=NAN;
+        check(fc_send_odometry(bad),"IPC reject test");
+        usleep(10000);
+    }
+    check(fc_send_odometry(p),"IPC odometry");
+    usleep(15000);
+    check(fc_send_odometry(p),"IPC duplicate");
+    unsigned seen=0;
+    const double deadline=now()+.18;
+    while (now()<deadline) {
+        uint8_t data[512];
+        int n=read(fd,data,sizeof(data));
+        if (n>0) bytes.insert(bytes.end(),data,data+n);
+        while (bytes.size()>=12) {
+            check(bytes[0]==253,"MAVLink 2 header");
+            const size_t len=bytes[1]+12;
+            if (bytes.size()<len) break;
+            if (bytes[7]==75 && bytes[8]==1) {
+                check(len==244 && bytes[5]==1 && bytes[6]==197 && !bytes[9],"ODOMETRY header");
+                uint16_t c=65535;
+                for (size_t i=1;i<len-2;++i) c=crc(c,bytes[i]);
+                c=crc(c,91);
+                check(bytes[len-2]==(c&255) && bytes[len-1]==(c>>8),"ODOMETRY CRC");
+                const uint8_t *b=bytes.data()+10;
+                check(!memcmp(b,&p.us,8) && !memcmp(b+8,p.xyz,12) && !memcmp(b+20,p.q,16) &&
+                      !memcmp(b+36,p.velocity,12) && b[228]==20 && b[229]==12 && b[230]==p.reset &&
+                      b[231]==2,"ODOMETRY payload");
+                if (getenv("VO_DUMP_ODOMETRY")) {
+                    printf("ODOM_HEX ");
+                    for (size_t i=0;i<len;++i) printf("%02x",bytes[i]);
+                    puts("");
+                }
+                ++seen;
+            }
+            bytes.erase(bytes.begin(),bytes.begin()+len);
+        }
+        usleep(1000);
+    }
+    check(seen==1,"only one valid ODOMETRY");
+    puts("PASS: MetricResult -> ODM1 -> flight_controller -> MAVLink 331 on PTY");
+}
+static OdometryState stream_history{}; ///< История скорости тестового трека.
+static OdometryPacket stream_packet{}; ///< Последняя поза в выдаче одного лазерного ответа.
+static bool stream_ready; ///< Последняя поза пригодна.
+
+/** @brief Передать на выход тот же отложенный результат, что получает бортовой VO.
+ * @param r Решение с меткой экспозиции. */
+static void collect_step(const MetricResult &r)
+{
+    stream_ready=odometry_step(stream_history,r,stream_packet);
+}
+
+/** @brief Проверить выдачу при камере 25 Гц, дальномере 5 Гц и пропадании отражения.
+ * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока. */
+static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+{
+    MetricTrack track(100,false,true);
+    M01History laser{};
+    MetricPose pose{};
+    pose.valid=true;
+    pose.epoch=epoch;
+    const double base=now();
+    unsigned seen=0;
+    uint64_t first=0,last=0;
+    double max_age=0;
+    // Разгоняем историю до высоты 0,5 м до начала замера. При фокусе 100 px шаг 8 px даёт 1 м/с.
+    for (int i=-50;i<=60;++i) {
+        const double t=base+.04*i;
+        if (i>0) {
+            const double wait=t-now();
+            if (wait>0) usleep((useconds_t)(wait*1e6));
+        }
+        if (i%5==0) {
+            // Стартовая пара неподвижна, иначе в ноль высоты попадёт часть подъёма.
+            const int mm=i>=55 ? -1 : 2000+20*std::clamp(i+45,0,25);
+            const uint64_t seq=laser.count+1;
+            laser.samples[laser.count++]={t,mm,1,seq};
+            if (i>0) {
+                uint8_t hb[9]={}; hb[4]=2; hb[5]=3;
+                send_packet(fd,0,50,hb,9);
+                uint8_t att[28]={};
+                uint32_t stamp=(uint32_t)((now()+10)*1000);
+                memcpy(att,&stamp,4);
+                send_packet(fd,30,39,att,28);
+            }
+        }
+        stream_ready=false;
+        track.update({i+50,TM_OK,t,0,-8.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
+        if (i<=0) continue;
+        const bool expected=i%5==0 && i<=50;
+        check(stream_ready==expected,"laser cadence and dropout");
+        if (stream_ready) {
+            check(fabs(stream_packet.velocity[0]-1)<1e-5 && fabs(stream_packet.velocity[1])<1e-5 &&
+                  fabs(stream_packet.velocity[2])<1e-5,"forward metric speed");
+            check(fc_send_odometry(stream_packet),"IPC stream");
+        }
+        const double deadline=now()+(expected?.10:.001);
+        const unsigned before=seen;
+        do {
+            uint8_t data[512];
+            int n=read(fd,data,sizeof(data));
+            if (n>0) bytes.insert(bytes.end(),data,data+n);
+            while (bytes.size()>=12) {
+                check(bytes[0]==253,"stream header");
+                size_t len=bytes[1]+12;
+                if (bytes.size()<len) break;
+                if (bytes[7]==75 && bytes[8]==1) {
+                    check(len==244 && bytes[4]==seen+1,"ODOMETRY stream sequence");
+                    uint64_t us;
+                    memcpy(&us,bytes.data()+10,8);
+                    check(us==stream_packet.us && (!last || us-last==200000),"exposure time");
+                    if (!seen) first=us;
+                    last=us;
+                    max_age=fmax(max_age,now()*1000-us*.001);
+                    ++seen;
+                }
+                bytes.erase(bytes.begin(),bytes.begin()+len);
+            }
+            if (!expected || seen!=before) break;
+            usleep(500);
+        } while (now()<deadline);
+        check(seen==before+expected,"one packet per good range reading");
+    }
+    check(seen==10 && last-first==1800000,"5 Hz stream");
+    printf("PASS: %u ODOMETRY at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",seen,max_age);
+}
+
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
 int main()
 {
@@ -51,6 +250,7 @@ int main()
     check(mkdtemp(directory)!=nullptr,"record directory");
     std::string uart=std::string(directory)+"/uart";
     check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
+    setenv("VO_NO_LIVE","1",1);
     setenv("VO_RECORD_IMU","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
@@ -118,6 +318,8 @@ int main()
     check(competing>=0 && flock(competing,LOCK_EX|LOCK_NB)<0,"single UART owner");
     close(competing);
 
+    check_odometry(fd,state.sync_epoch,bytes);
+    check_stream(fd,state.sync_epoch,bytes);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;

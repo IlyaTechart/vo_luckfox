@@ -80,6 +80,7 @@
 #include <sys/prctl.h>
 
 #include "../flight_controller/fc_client.h"
+#include "../external_nav/odometry.h"
 #include "m01.h"
 #include "../ipc/range_addr.h"
 #include "laser_spot.h"
@@ -120,6 +121,10 @@ static float imx290_hfov = 83.0f; ///< Номинальный горизонта
 static float        cam_hfov = 90.0f;   ///< угол обзора объектива по ширине кадра, градусы (ключ -cam-hfov) — для метров
 static float        track_h0 = 0.3f;    ///< высота камеры над землёй на стоянке, м (ключ -track-h0): + к высоте контроллера
 static FILE        *track_csv = NULL;   ///< трекер в метрах (track.csv в папке полёта)
+static bool mav_odometry=false; ///< Только при явном включении через -mav-odometry 1.
+static OdometryState odom_state{}; ///< История скорости для MAVLink.
+static OdometryPacket odom_packet{}; ///< Последний результат текущей выдачи MetricTrack.
+static bool odom_ready=false; ///< Новое достоверное измерение в этой итерации.
 
 static double now_sec(void);            // время, с (определена ниже)
 
@@ -128,6 +133,7 @@ static double now_sec(void);            // время, с (определена 
  */
 static void write_metric(const MetricResult &r)
 {
+    if (mav_odometry) odom_ready=odometry_step(odom_state,r,odom_packet);
     static const char *modes[] = {"OK","PRED","LOST"};
     if (track_csv)
         LOG_ROW(track_csv,Track,
@@ -661,6 +667,13 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
         else if (k == "rec-points") rec_points = atoi(v);
         else if (k == "mav")       mav_dev = v;
         else if (k == "mav-baud")  mav_baud = atoi(v);
+        else if (k == "mav-odometry") {
+            if (strcmp(v,"0") && strcmp(v,"1")) {
+                fprintf(stderr,"vo: -mav-odometry expects 0 or 1\n");
+                return -1;
+            }
+            mav_odometry=!strcmp(v,"1");
+        }
         else if (k == "mav-tilt")  mav_tilt = atoi(v);
         else if (k == "mav-yaw")   mav_yaw = atoi(v);
         else if (k == "mav-yaw-sign") mav_yaw_sign = atoi(v) < 0 ? -1 : 1;
@@ -700,6 +713,11 @@ int main(int argc, char **argv)
     // BusyBox pidof/killall и регистратор используют имя штатной точки входа.
     if (prctl(PR_SET_NAME, "vo") < 0) { perror("prctl"); return 1; }
     if (apply_args(args, stream, use_cpu, small, ir_cut) < 0) return 1;
+    if (mav_odometry && (mav_dev.empty() || !phase_ortho || strcmp(engine_name(),"phase") ||
+        mav_roll_sign!=1 || mav_pitch_sign!=1 || mav_yaw_sign!=1 || mav_baud<115200)) {
+        fprintf(stderr,"vo: ODOMETRY requires ortho-phase, FRD signs +1 and MAVLink >=115200\n");
+        return 1;
+    }
     signal(SIGINT, on_signal);      // Ctrl+C
     signal(SIGTERM, on_signal);     // kill / killall
     signal(SIGPIPE, on_signal);     // ПК закрыл соединение — выходим, а не падаем
@@ -1034,11 +1052,17 @@ int main(int argc, char **argv)
 #ifdef VO_PHASE_TRACE
         const double metric_begin = phase_clock();
 #endif
+        odom_ready=false;
+        const MetricPose pose=mav_odometry && imu.valid ?
+            odometry_pose(frame_mav,t_frame,state->psi,rotation) : MetricPose{};
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
-                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,{},rotation,
+                       state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,pose,rotation,
                        use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi,
                        adaptive_phase ? phase_noise_weight(heading.rate_energy,fc_height) : NAN},
                       laser,write_metric);
+        // Лазер иногда закрывает сразу несколько шагов. Не создаём очередь старых поз.
+        if (odom_ready && pose.valid && state->mode==TM_OK && !state->no_height && !state->initialized)
+            fc_send_odometry(odom_packet);
 #ifdef VO_PHASE_TRACE
         phase_profile().metric = phase_clock()-metric_begin;
         phase_report(frame);
