@@ -501,7 +501,8 @@ def index():
 # 5 раз в секунду; сервер держит ОДНО ssh-соединение, которое читает этот файл, пока страница спрашивает.
 # ---------------------------------------------------------------------------------------------------------
 MAV_LIVE_SH = """while :; do sample=$(cat /tmp/m01_live 2>/dev/null); read up rest < /proc/uptime;
-    printf '%s|%s|%s|%s\\n' "$(cat /tmp/mav_live.txt 2>/dev/null)" "$sample" "$up" "$(tr '\\n' ';' 2>/dev/null </tmp/m01_trace)";
+    model=JC02-1; if [ -f /userdata/grf500.enable ]; then model=GRF-500; fi;
+    printf '%s|%s|%s|%s|%s\\n' "$(cat /tmp/mav_live.txt 2>/dev/null)" "$sample" "$up" "$(tr '\\n' ';' 2>/dev/null </tmp/m01_trace)" "$model";
     sleep 0.2; done"""
 
 
@@ -528,6 +529,7 @@ class MavLive:
         self.data = {}          ##< последняя разобранная строка (ключ → значение)
         self.last_board_reply = 0.0  ##< последний ответ ssh, даже при молчащих датчиках
         self.trace = []
+        self.range_model = ""  ##< Выбранный на плате драйвер UART3.
         self.m01 = (0, None)    ##< срок свежести на ПК и последняя дальность в мм
         self.seq_t = 0          ##< когда последний раз сменился seq (писатель жив), time.time()
         self.asked = 0          ##< когда страница спрашивала последний раз (через 15 с без вопросов — стоп)
@@ -558,12 +560,14 @@ class MavLive:
             mav, sep, tail = line.rstrip("\n").partition("|")
             sample, _, rest = tail.partition("|")
             uptime, _, trace = rest.partition("|")
+            trace, _, model = trace.partition("|")
             d = dict(p.split("=", 1) for p in mav.split() if "=" in p)
             with self.lock:
                 if proc is not self.proc:
                     break
                 self.last_board_reply = time.monotonic() if sep else 0.0
                 self.trace = list(filter(None, trace.split(";")))
+                self.range_model = model
                 self.m01 = m01_snapshot(sample, uptime) if sep else (0, None)
                 if d.get("seq") != self.data.get("seq"):
                     self.seq_t = time.time()
@@ -578,6 +582,7 @@ class MavLive:
         self.proc = None
         self.data = {}
         self.trace = []
+        self.range_model = ""  ##< Выбранный на плате драйвер UART3.
         self.m01 = (0, None)
         self.last_board_reply = 0.0
 
@@ -590,12 +595,13 @@ class MavLive:
         with self.lock:
             d = dict(self.data)
             trace = self.trace
+            model = self.range_model
             deadline, mm = self.m01
             reachable = time.monotonic() - self.last_board_reply < 2.0 and self.last_board_reply > 0
         out = {"ok": bool(d), "host": self.host, "source": d.get("who", ""),
                "stale": bool(d) and time.time() - self.seq_t > 2.0}
         linked = time.monotonic() < deadline
-        out["m01"] = {"reachable": reachable, "linked": linked, "trace": trace if reachable else [], "mm": mm if linked and mm != -1 else None}
+        out["m01"] = {"model": model if reachable else "", "reachable": reachable, "linked": linked, "trace": trace if reachable else [], "mm": mm if linked and mm != -1 else None}
         for k, v in d.items():
             if k != "who":
                 try:
@@ -637,7 +643,8 @@ def api_m01_reset():
         return jsonify(ok=False, msg="Плата не видна")
     if cfg_str("mav", "") == "/dev/ttyS3":
         return jsonify(ok=False, msg="UART3 назначен полётному контроллеру")
-    cmd = ("if ! pidof rangefinder >/dev/null && ! pidof vo >/dev/null; then "
+    cmd = ("if [ -f /userdata/grf500.enable ]; then exit 3; fi; "
+           "if ! pidof rangefinder >/dev/null && ! pidof vo >/dev/null; then "
            "/userdata/m01_test </dev/null >/dev/null 2>&1 & fi; "
            "for i in 1 2 3 4 5; do /userdata/rangefinder --reset; rc=$?; "
            '[ "$rc" = 2 ] || exit "$rc"; sleep 0.2; done; exit 2')
@@ -647,6 +654,8 @@ def api_m01_reset():
         return jsonify(ok=False, msg="Не удалось получить ответ платы")
     if r.returncode == 0:
         return jsonify(ok=True, msg="Дальномер подтвердил RESET")
+    if r.returncode == 3:
+        return jsonify(ok=False, msg="Для GRF-500 команда RESET от JC02-1 отключена")
     if r.returncode == 2:
         return jsonify(ok=False, msg="Служба дальномера не готова к RESET")
     return jsonify(ok=False, msg="Нет подтверждения RESET от дальномера")
@@ -669,7 +678,7 @@ def api_m01_listen():
     except (subprocess.TimeoutExpired, OSError):
         return jsonify(ok=False, msg="плата не ответила")
     messages = {"vo": "Дальномер обслуживает отдельный процесс для vo", "again": "Проверка уже запущена",
-                "started": "Проверка JC02-1 запущена на 2 минуты"}
+                "started": "Проверка дальномера запущена на 2 минуты"}
     key = r.stdout.strip()
     return jsonify(ok=key in messages, msg=messages.get(key, "Проверьте связь и залейте свежую сборку на плату"))
 

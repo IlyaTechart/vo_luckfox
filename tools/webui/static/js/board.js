@@ -98,10 +98,13 @@ async function pollMav() {
   if (!$("#tab-board").classList.contains("active")) return;
   const d = await fetch("/api/mav/live").then(r => r.json()).catch(() => ({ok: false, msg: "сервер недоступен"}));
   const laser = d.m01;
+  $("#m01-model").textContent = laser?.model || "";
+  $("#m01-reset").hidden = laser?.model === "GRF-500";
   $("#m01-state").textContent = "· " + (d.msg || (!laser?.reachable ? "нет ответа платы" : laser.linked ? "есть связь" : "нет связи"));
   $("#m01-distance").textContent = laser?.mm != null ? (laser.mm / 1000).toFixed(3) + " м"
     : laser?.linked ? "нет измерения" : "—";
   const labels = {reset: "команда RESET", reset_ack: "RESET подтверждён", continuous9600: "непрерывное измерение · 9600 бод", continuous: "непрерывное измерение", ack: "опрос подтверждён",
+    grf500: "модель GRF-500", grf_stream: "управление потоком GRF-500", wrong_model: "другая модель дальномера",
     no_value: "ответ без дальности", footer: "ошибка конца пакета", checksum: "ошибка контрольной суммы",
     unit: "неизвестная единица дальности", other: "служебный ответ"};
   $("#m01-trace").textContent = (laser?.trace || []).map(row => {
