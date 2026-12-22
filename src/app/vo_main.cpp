@@ -749,10 +749,13 @@ int main(int argc, char **argv)
     }
     tracker_set_focal(focal);
     // Во всех трёх режимах одинаково учитываем высоту, гироскоп и краткие потери опоры.
-    const bool verify_ground = mav_odometry || range_uses_grf500("/dev/ttyS3");
+    const auto height_mode = range_uses_grf500("/dev/ttyS3") ? MetricTrack::GRF_ABSOLUTE :
+                             mav_odometry ? MetricTrack::VERIFIED : MetricTrack::LEGACY_JC02;
+    if (height_mode == MetricTrack::GRF_ABSOLUTE)
+        fprintf(stderr,"vo: GRF-500 absolute scale, no ground zero, ODOMETRY Z from FC relative altitude\n");
     MetricTrack metric(focal, false, true, !strcmp(engine_name(),"klt") ? MetricTrack::KLT :
                        !strcmp(engine_name(),"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE,
-                       verify_ground ? MetricTrack::VERIFIED : MetricTrack::LEGACY_JC02);
+                       height_mode);
     const MetricResult &tk = metric.result();
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};

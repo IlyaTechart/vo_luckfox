@@ -87,6 +87,39 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         OdometryPacket unused{};
         check(!odometry_step(history,bad,unused) && history.count<=1,"invalid sample resets velocity");
     }
+    // Рельеф меняет H, но при неизменной высоте контроллера Z и Vz должны остаться постоянными.
+    {
+        MavState fc=mav;
+        fc.t_pos=9.99;
+        fc.pos_alignment=1;
+        fc.pos_used_boot_s=9.95;
+        fc.alt_rel=-.75;
+        auto grf=r;
+        grf.laser_zero_valid=false;
+        grf.laser_zero_m=NAN;
+        grf.grf_confirmed=true;
+        grf.laser_session=7;
+        OdometryState history{};
+        OdometryPacket packet{};
+        for (int i=0;i<4;++i) {
+            grf.t=10+i*.04;
+            fc.att_used_boot_s=grf.t;
+            grf.pose=odometry_pose(fc,grf.t,0,0);
+            grf.h=grf.laser_vertical_m=1.7+i*.03;
+            check(odometry_step(history,grf,packet)==(i>=2),"GRF no zero");
+        }
+        check(fabs(packet.xyz[2]-.75)<1e-5 && fabs(packet.velocity[2])<1e-5,"GRF terrain");
+        for (int i=0;i<3;++i) {
+            auto bad=fc;
+            if (i==0) bad.pos_used_boot_s=9.8;
+            if (i==1) bad.pos_alignment=3;
+            if (i==2) bad.alt_rel=NAN;
+            grf.t=10.16;
+            grf.pose=odometry_pose(bad,grf.t,0,0);
+            check(grf.pose.valid && !odometry_step(history,grf,packet) && !history.count,
+                  "GRF needs fresh relative altitude");
+        }
+    }
     // Проверяем знаки по отдельности. Положительный поворот на 30° вокруг X или Y.
     for (int axis=0;axis<2;++axis) {
         mav.roll=axis==0 ? .52359878f : 0;
@@ -159,13 +192,16 @@ static void collect_step(const MetricResult &r)
 }
 
 /** @brief Проверить выдачу при камере 25 Гц, дальномере 5 Гц и пропадании отражения.
- * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока. */
-static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+ * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока.
+ * @param grf Проверить GRF-500 без стартового нуля вместо JC02. */
+static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool grf)
 {
-    MetricTrack track(100,false,true,MetricTrack::PHASE,MetricTrack::VERIFIED);
+    MetricTrack track(100,false,true,MetricTrack::PHASE,grf ? MetricTrack::GRF_ABSOLUTE : MetricTrack::VERIFIED);
+    stream_history={};
     M01History laser{};
     MetricPose pose{};
     pose.valid=true;
+    pose.fc_down_m=grf ? -.5 : NAN;
     pose.epoch=epoch;
     const double base=now();
     unsigned seen=0;
@@ -179,7 +215,7 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
             if (wait>0) usleep((useconds_t)(wait*1e6));
         }
         if (i%5==0) {
-            const int mm=i>=55 ? -1 : 300+20*std::clamp(i+35,0,25);
+            const int mm=i>=55 ? -1 : grf ? (i< -20 ? -1 : 800) : 300+20*std::clamp(i+35,0,25);
             const uint64_t seq=laser.count+1;
             laser.samples[laser.count++]={t,mm,1,seq};
             if (i>0) {
@@ -212,8 +248,14 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
                 check(bytes[0]==253,"stream header");
                 size_t len=bytes[1]+12;
                 if (bytes.size()<len) break;
+                // При двух сериях стенд должен поддерживать часы, как реальный контроллер.
+                if (bytes[7]==111 && len>=28) {
+                    int64_t reply[2]={(int64_t)((now()+10)*1e9),0};
+                    memcpy(&reply[1],bytes.data()+18,8);
+                    send_packet(fd,111,34,reply,16);
+                }
                 if (bytes[7]==75 && bytes[8]==1) {
-                    check(len==244 && bytes[4]==seen+1,"ODOMETRY stream sequence");
+                    check(len==244 && bytes[4]==seen+(grf ? 11 : 1),"ODOMETRY stream sequence");
                     uint64_t us;
                     memcpy(&us,bytes.data()+10,8);
                     check(us==stream_packet.us && (!last || us-last==200000),"exposure time");
@@ -230,7 +272,8 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         check(seen==before+expected,"one packet per good range reading");
     }
     check(seen==10 && last-first==1800000,"5 Hz stream");
-    printf("PASS: %u ODOMETRY at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",seen,max_age);
+    printf("PASS: %s, %u ODOMETRY at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",
+           grf ? "GRF-500" : "JC02",seen,max_age);
 }
 
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
@@ -324,7 +367,8 @@ int main()
     close(competing);
 
     check_odometry(fd,state.sync_epoch,bytes);
-    check_stream(fd,state.sync_epoch,bytes);
+    check_stream(fd,state.sync_epoch,bytes,false);
+    check_stream(fd,state.sync_epoch,bytes,true);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;

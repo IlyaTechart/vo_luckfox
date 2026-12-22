@@ -15,6 +15,7 @@ LABELS = {
     "reset": "Команда RESET", "reset_ack": "RESET подтверждён",
     "ack": "Команда подтверждена",
     "no_value": "Ответ без дальности",
+    "warmup": "Прогрев GRF-500, эхо исключено из расчёта",
     "opened": "UART открыт", "closed": "UART закрыт", "busy": "UART занят",
     "unavailable": "UART недоступен", "timeout": "Тайм-аут ответа",
     "checksum": "Ошибка контрольной суммы", "footer": "Ошибка конца пакета",
@@ -92,6 +93,8 @@ def report(directory):
             print(f"Время в секундах {basis} (по часам платы).", file=out)
             if events:
                 print(f"Ответы с расстоянием — {counts['ok']}, без дальности — {counts['no_value']}.", file=out)
+                if counts['warmup']:
+                    print(f"Ответы во время прогрева GRF-500 — {counts['warmup']}.", file=out)
                 print("\nХРОНОЛОГИЯ\nВремя, с     Направление         Событие", file=out)
             else:
                 print("Разобранных событий нет.", file=out)

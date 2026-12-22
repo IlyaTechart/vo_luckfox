@@ -14,6 +14,7 @@ struct MetricPose {
     unsigned epoch=0; ///< Эпоха синхронизации.
     float angles[3]={}; ///< Углы Эйлера вокруг X,Y,Z в радианах, корпус FLU.
     bool valid=false; ///< Есть синхронная поза.
+    double fc_down_m=NAN; ///< Относительная высота контроллера со знаком вниз на экспозиции, м.
 };
 
 /** @brief Вход одного кадра. fc_m уже привязана к экспозиции и включает высоту установки. */
@@ -36,7 +37,8 @@ struct MetricResult {
     double h = NAN, laser_m = NAN, fc_m = NAN; ///< Масштаб шага и оба кандидата в метрах.
     double laser_vertical_m = NAN; ///< Вертикальная проекция лазера за интервал, м.
     double laser_zero_m = NAN; ///< Стартовая вертикальная дальность в метрах для текущего запуска VO.
-    bool laser_zero_valid = false; ///< Только проверенная серия разрешает внешнюю одометрию.
+    bool laser_zero_valid = false; ///< Подтверждение нуля JC02 для передачи.
+    bool grf_confirmed = false; ///< Согласованный шаг GRF-500 без вычитания нуля.
     double recent_laser_m = NAN, frame_fc_m = NAN; ///< Доступные высоты на экспозиции.
     const char *src = "missing", *reason = "initial";
     uint64_t laser_session = 0, laser_seq = 0;
@@ -51,7 +53,7 @@ struct MetricResult {
 class MetricTrack {
 public:
     enum Fit { PHASE, KLT, ZNCC }; ///< Оценка положения на прямой по выбранному измерителю.
-    enum HeightMode { LEGACY_JC02, VERIFIED }; ///< Старые записи JC02 или проверка стартовой площадки.
+    enum HeightMode { LEGACY_JC02, VERIFIED, GRF_ABSOLUTE }; ///< JC02 без выдачи, JC02 с нулём или GRF-500.
     static constexpr int zero_min_mm = 200, zero_max_mm = 500; ///< Допуск установки на земле, мм.
     /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера.
      * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения.
@@ -95,6 +97,7 @@ private:
     const bool predict_loss;
     const bool predict_phase; ///< Продлевать координаты и путь ФК при короткой паузе.
     const HeightMode height_mode; ///< Правило высоты неизменно до конца записи.
+    bool grf_active = false; ///< В текущем сеансе принята серия согласованных дальностей.
     struct Ground {
         double t = NAN, m = NAN; ///< Время подтверждения и медиана вертикальной дальности, м.
         uint64_t session = 0; ///< Сеанс датчика, в котором выполнено подтверждение.

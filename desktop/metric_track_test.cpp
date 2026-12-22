@@ -373,9 +373,34 @@ static void test_verified_ground()
     rows.clear();
 }
 
+/** @brief Проверить поздний захват дальности, обрыв, смену сеанса и скачок на старте GRF-500. */
+static void test_grf_absolute()
+{
+    MetricTrack track(100,false,true,MetricTrack::PHASE,MetricTrack::GRF_ABSOLUTE);
+    M01History h{};
+    rows.clear();
+    // Нет площадки в первые 11 секунд. Две случайные дальности не разрешают шаг.
+    const int values[]={-1,2300,600,1700,1700,1700,1700,-1,1800,1800,1800,1800,1800,1800};
+    for (int i=0;i<14;++i) {
+        const double t=i==0 ? 1. : 12.+i*.2;
+        const uint64_t session=i>=11 ? 32 : 31;
+        h.samples[h.count++]={t,values[i],session,(uint64_t)i+1};
+        track.update({i,TM_OK,t,double(i),0,3.5,4,true,false,t,1.},h,save);
+        const auto &r=track.result();
+        check(!r.laser_zero_valid && std::isnan(r.laser_zero_m));
+        const bool ready=i==5 || i==6 || i==10 || i==13;
+        check(r.grf_confirmed==ready && r.measured==ready);
+        if (ready) check(std::abs(r.h-values[i]*.001)<1e-8);
+        if (i<5) check(r.dist==0);
+    }
+    check(std::abs(track.result().dist-.070)<1e-8);
+    rows.clear();
+}
+
 /** @brief Прогоняет управляемый поток экспозиций и ответов датчиков. @return 0 при успехе. */
 int main()
 {
+    test_grf_absolute();
     test_verified_ground();
     test_phase_rate_noise();
     test_phase_projection();

@@ -12,18 +12,25 @@ MetricPose odometry_pose(const MavState &mav,double t,double psi,double rotation
         !std::isfinite(psi+rotation+mav.roll+mav.pitch)) return {};
     // Положительная поправка шага в плоскости вправо/вперёд уменьшает курс FRD.
     // MetricPose хранит FLU, поэтому меняются знаки тангажа и курса.
-    return {(uint32_t)(boot*1000),mav.att_boot_ms,mav.sync_epoch,
-            {mav.roll,-mav.pitch,(float)(rotation-psi)},true};
+    MetricPose pose{(uint32_t)(boot*1000),mav.att_boot_ms,mav.sync_epoch,
+                    {mav.roll,-mav.pitch,(float)(rotation-psi)},true};
+    // Высота ФК имеет свой знак и начало отсчёта. Не добавляем высоту установки камеры.
+    const double age=boot-mav.pos_used_boot_s;
+    if (mav.t_pos>0 && (mav.pos_alignment==1 || mav.pos_alignment==2) &&
+        age>=0 && age<=.2 && std::isfinite(mav.alt_rel)) pose.fc_down_m=-mav.alt_rel;
+    return pose;
 }
 
 bool odometry_step(OdometryState &s,const MetricResult &r,OdometryPacket &out)
 {
     const auto &p=r.pose;
-    // Для Z нужен подъём над площадкой, для масштаба XY использована полная высота.
-    const double rise = r.laser_vertical_m-r.laser_zero_m;
+    // Для GRF рельеф влияет на масштаб XY. Вертикаль ФК нельзя считать независимой оценкой VO.
+    const double down_m = r.grf_confirmed ? p.fc_down_m : r.laser_zero_m-r.laser_vertical_m;
+    const bool vertical_ok = r.grf_confirmed ? r.laser_session!=0 :
+        r.laser_zero_valid && r.laser_zero_m >= MetricTrack::zero_min_mm*.001 &&
+        r.laser_zero_m <= MetricTrack::zero_max_mm*.001 && down_m<=-.2;
     // После переноса опоры, прогноза или отказа лазера разность координат не даёт скорость.
-    if (!r.laser_zero_valid || !(r.laser_zero_m >= MetricTrack::zero_min_mm*.001 &&
-        r.laser_zero_m <= MetricTrack::zero_max_mm*.001) || !(rise>=.2) ||
+    if (!vertical_ok || !std::isfinite(down_m) ||
         !r.measured || r.mode!=TM_OK || !p.valid || !(r.h>=.2) ||
         !std::isfinite(r.h+r.current_x+r.current_y+r.t+r.laser_vertical_m) ||
         !(r.t>0 && r.t<1e12) || !(r.laser_vertical_m>=.2) ||
@@ -46,7 +53,7 @@ bool odometry_step(OdometryState &s,const MetricResult &r,OdometryPacket &out)
         s.count=0;
     }
     // current_* уже учитывает стабилизацию прямых. У среднего для графика переменное запаздывание.
-    const OdometryState::Fix point{r.t,r.current_y,r.current_x,-rise};
+    const OdometryState::Fix point{r.t,r.current_y,r.current_x,down_m};
     if (s.count) {
         const double gap=r.t-s.fixes[s.count-1].t;
         if (gap<=0 || gap>.12) s.count=0;

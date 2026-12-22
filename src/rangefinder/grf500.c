@@ -130,6 +130,7 @@ void grf500_run(int fd, int (*stopping)(void), void (*event)(void *, const Range
     size_t used = 0;
     int previous = -1;
     const uint64_t start = now_ns();
+    uint64_t ready_ns = 0; ///< Прогрев после подтверждения потока, заново при открытии UART.
     uint64_t last = 0, deadline = start+600000000;
     int repeated = 0;
     if (!command(&port, PRODUCT, -1)) return;
@@ -188,13 +189,16 @@ void grf500_run(int fd, int (*stopping)(void), void (*event)(void *, const Range
             } else if (state == START && b[3] == STREAM && len == 10 && get32(b+4) == MULTI) {
                 event(context,&(RangeEvent){"RX","grf_stream",last,-2,b,len});
                 state = RUN;
+                ready_ns = last + 2000000000ULL;
                 deadline = last + 2500000000ULL;
             } else if (state == RUN && b[3] == TARGETS && len == MAX_FRAME) {
                 // Клиент заменяет отсчёты с одинаковой меткой. При двух пакетах в одном
                 // read сохраняем и потерю отражения, и последующее восстановление.
                 const uint64_t ns = now_ns();
-                const int mm = grf500_select(&echo,b+4,ns);
-                event(context,&(RangeEvent){"RX",mm > 0 ? "ok" : "no_value",ns,mm,b,len});
+                // Первые эхо сохраняем для разбора, но они не должны смещать опору селектора.
+                const int mm = ns < ready_ns ? -1 : grf500_select(&echo,b+4,ns);
+                const char *result = ns < ready_ns ? "warmup" : mm > 0 ? "ok" : "no_value";
+                event(context,&(RangeEvent){"RX",result,ns,mm,b,len});
                 deadline = last + 2500000000ULL;
             } else continue;
             if (state != RUN) deadline = last + 600000000;

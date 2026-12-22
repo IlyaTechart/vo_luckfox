@@ -139,9 +139,29 @@ void MetricTrack::finish(Writer writer)
     last_ok_t = NAN;
     tilts.clear();
     ground = {};
+    grf_active = total.grf_confirmed = false;
     total.laser_zero_valid = false;
     total.laser_zero_m = NAN;
     height_bias = NAN;
+}
+
+/** @brief Проверить непрерывность потока GRF-500 до правой границы шага.
+ * @param vertical История проекций луча. @param end Индекс завершающего ответа.
+ * @param acquiring При первом захвате нужны три согласованных ответа, затем достаточно пары.
+ * @return Пригодность серии, без использования более поздних ответов.
+ */
+static bool grf_series(const M01History &vertical, size_t end, bool acquiring)
+{
+    const size_t pairs = acquiring ? 2 : 1;
+    if (end < pairs) return false;
+    for (size_t i=end-pairs+1; i<=end; ++i) {
+        const auto &a=vertical.samples[i-1], &b=vertical.samples[i];
+        if (!a.session || b.session!=a.session || b.seq!=a.seq+1 ||
+            !(b.t-a.t>=.06 && b.t-a.t<=.6) || a.mm<200 || b.mm<200) return false;
+    }
+    // Не принимаем за опору одиночный блик. Проверка скачков совпадает с расчётом масштаба.
+    return !acquiring || std::isfinite(m01_interval_scale(&vertical,vertical.samples[end-pairs].t,
+                                                         vertical.samples[end].t));
 }
 
 /** @brief Завершает шаги ровно один раз. Для интерполяции необходим ответ до начала шага.
@@ -176,11 +196,25 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         total.reason = s.skip;
         const auto *sample = right ? right : left;
         const bool first = s.frame.t == start_t;
-        if (!s.same_epoch || (sample && total.laser_session != sample->session)) height_bias = NAN;
+        if (!s.same_epoch || (sample && total.laser_session != sample->session)) {
+            height_bias = NAN;
+            grf_active = false;
+        }
         total.laser_session = sample ? sample->session : 0;
         total.laser_seq = sample ? sample->seq : 0;
         double measured_distance = NAN;
-        if (height_mode == VERIFIED) {
+        const bool grf = height_mode == GRF_ABSOLUTE;
+        if (grf) {
+            // Каждое решение относится к своей паре, даже если ответ закрыл сразу пять кадров.
+            grf_active = s.same_epoch && left && right && left->session == right->session &&
+                grf_series(vertical, right-laser.samples, !grf_active);
+            total.grf_confirmed = grf_active && std::isfinite(total.laser_vertical_m);
+            if (!grf_active) {
+                height_bias = NAN;
+                measured.clear();
+                last_ok_t = NAN;
+            }
+        } else if (height_mode == VERIFIED) {
             // Подтверждение не распространяем назад на шаги из очереди.
             total.laser_zero_valid = std::isfinite(ground.m) && s.begin >= ground.t &&
                 s.same_epoch && s.frame.fc_epoch == ground.epoch && total.laser_session == ground.session;
@@ -193,10 +227,14 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
                 // Дальномер заработал позже: сохраняем уже набранную по ФК высоту.
                 total.laser_zero_m = total.laser_vertical_m - s.fc_m;
         }
-        if (std::isfinite(total.laser_vertical_m) &&
-            (height_mode == VERIFIED || std::isfinite(total.laser_zero_m))) {
+        const bool use_laser = grf ? total.grf_confirmed : std::isfinite(total.laser_vertical_m) &&
+                               (height_mode == VERIFIED || std::isfinite(total.laser_zero_m));
+        if (grf && !grf_active) {
+            // До захвата масштаба не накапливаем путь по резервной высоте контроллера.
+            if (!s.skip) total.reason = "grf_wait";
+        } else if (use_laser) {
             // Масштаб изображения зависит от расстояния до поверхности даже при неизвестном нуле.
-            total.h = height_mode == VERIFIED ? total.laser_vertical_m :
+            total.h = height_mode != LEGACY_JC02 ? total.laser_vertical_m :
                       std::max(0.0, total.laser_vertical_m - total.laser_zero_m);
             total.src = "jc02";
             if (!s.skip) total.reason = height_mode == VERIFIED && !total.laser_zero_valid ?
@@ -217,8 +255,7 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         }
         // При отказе JC02 используем изменение высоты ФК от последнего совместного замера.
         if (predict_phase && !s.skip && s.frame.mode == TM_OK && std::isfinite(s.fc_m)) {
-            if (std::isfinite(total.laser_vertical_m) &&
-                (height_mode == VERIFIED || std::isfinite(total.laser_zero_m)))
+            if (use_laser)
                 height_bias = total.h-s.fc_m;
             else if (!closing && left && right && total.h > 0.1 && std::isfinite(height_bias)) {
                 total.h = std::max(0.1, s.fc_m+height_bias);
