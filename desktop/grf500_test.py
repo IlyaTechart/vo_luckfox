@@ -34,7 +34,7 @@ def expect(fd, msg):
 
 def targets(*values):
     """@brief Сформировать до пяти целей. @param values Миллиметры. @return Пакет 45."""
-    data=b''.join(struct.pack('<ii',mm,76) for mm in values)
+    data=b''.join(struct.pack('<ii',*(v if isinstance(v,tuple) else (v,76))) for v in values)
     return packet(45,data.ljust(40,b'\0')+struct.pack('<i',3750))
 
 
@@ -75,19 +75,31 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(master,packet(30))
             os.write(master,packet(30,old))
             expect(master,packet(30,mode,True))
-            data=targets(700,2700)
+            data=targets((700,56),(2700,78))
             bad=data[:-1]+bytes([data[-1]^1])
             os.write(master,data+packet(30,mode)+b'\xaa\xff\xff'+bad+data[:8])
             time.sleep(.02)
             os.write(master,data[8:])
             state(proc,1,math.nan)
             time.sleep(.04)
-            os.write(master,targets(2700))
+            os.write(master,targets((3200,81),(2700,78)))
             state(proc,2,2.7)
-            os.write(master,targets(-10,0,100,500001)+targets(200,500000,0))
-            state(proc,4,math.nan)
+            # Пара эхо из записи 021, которая давала ложный ноль 94,534 м.
+            os.write(master,targets((2800,80),(97100,32))+targets((2800,80),(88800,31)))
+            state(proc,4,2.8)
+            os.write(master,targets((97100,80))+targets((2800,-1))+targets((2800,30)))
+            state(proc,7,math.nan)
+            os.write(master,targets(-10,0,100,500001)+targets((100,80),(2800,55)))
+            state(proc,9,math.nan)
+            time.sleep(1.55)
+            os.write(master,targets(200,500000,0))
+            state(proc,10,math.nan)
+            time.sleep(1.55)
             os.write(master,targets(500000))
-            state(proc,5,500.)
+            state(proc,11,math.nan)
+            time.sleep(.04)
+            os.write(master,targets(500000))
+            state(proc,12,500.)
             # При тишине история теряет актуальность, служба восстанавливает режим и открывает порт.
             expect(master,packet(30,old,True))
             expect(master,packet(0))
@@ -101,4 +113,4 @@ with tempfile.TemporaryDirectory() as tmp:
     with path.open() as f:
         rows=list(csv.DictReader(f))
     assert {'wrong_model','timeout','checksum','no_value'} <= {r['result'] for r in rows}
-    assert [int(r['mm']) for r in rows if r['result']=='ok']==[2700,2700,500000,500000]
+    assert [int(r['mm']) for r in rows if r['result']=='ok']==[2700,2700,2800,2800,200,500000,500000]

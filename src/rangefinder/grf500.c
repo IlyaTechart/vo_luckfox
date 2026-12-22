@@ -88,24 +88,43 @@ static int command(GrfPort *s, int id, int value)
     return 1;
 }
 
-/** @brief Выбрать наиболее дальнее допустимое отражение в миллиметрах.
- * @param data Проверенные 44 байта ответа 45. @return Дальность или -1 при потере цели.
- */
-static int farthest(const uint8_t *data)
+int grf500_select(GrfEcho *history, const uint8_t *data, uint64_t ns)
 {
-    int mm = -1;
+    // Пороги проекта. В записи 021 слабые дальние эхо имели 21…35 дБ.
+    const int min_db = 36, margin_db = 6;
+    int peak = 0;
     for (int i = 0; i < 5; ++i) {
-        const uint32_t d = get32(data + 8*i);
-        // Пустые слоты равны нулю, отрицательные служебные коды больше предела как uint32.
-        if (d >= 200 && d <= 500000 && (int)d > mm) mm = (int)d;
+        const int32_t mm = (int32_t)get32(data + 8*i);
+        const int32_t db = (int32_t)get32(data + 8*i + 4);
+        // Сильный ответ в слепой зоне тоже не даёт выбрать слабый дальний блик.
+        if (mm > 0 && mm <= 500000 && db > peak) peak = db;
     }
-    return mm;
+    const uint64_t age = ns - history->ns;
+    const int recent = history->mm > 0 && ns >= history->ns && age <= 1500000000ULL;
+    int best = -1, best_db = 0, best_delta = 0;
+    for (int i = 0; i < 5; ++i) {
+        const int32_t mm = (int32_t)get32(data + 8*i);
+        const int32_t db = (int32_t)get32(data + 8*i + 4);
+        if (mm < 200 || mm > 500000 || db < min_db || db < peak-margin_db) continue;
+        const int delta = mm > history->mm ? mm-history->mm : history->mm-mm;
+        // Запас 0,5 м и изменение длины луча до 20 м/с. Выброс не сдвигает опору.
+        if (recent && delta > 500 + (int)(age/50000)) continue;
+        if (best > 0 && recent && delta != best_delta) {
+            if (delta > best_delta) continue;
+        } else if (db < best_db || (db == best_db && mm >= best)) continue;
+        best = mm;
+        best_db = db;
+        best_delta = delta;
+    }
+    if (best > 0) *history = (GrfEcho){ns,best};
+    return best;
 }
 
 void grf500_run(int fd, int (*stopping)(void), void (*event)(void *, const RangeEvent *),
                 RangeRawWriter raw, void *context)
 {
     GrfPort port = {fd,event,raw,context};
+    GrfEcho echo = {0};
     enum { IDENTIFY, READ_STREAM, START, RUN } state = IDENTIFY;
     uint8_t buf[256];
     size_t used = 0;
@@ -173,8 +192,9 @@ void grf500_run(int fd, int (*stopping)(void), void (*event)(void *, const Range
             } else if (state == RUN && b[3] == TARGETS && len == MAX_FRAME) {
                 // Клиент заменяет отсчёты с одинаковой меткой. При двух пакетах в одном
                 // read сохраняем и потерю отражения, и последующее восстановление.
-                const int mm = farthest(b+4);
-                event(context,&(RangeEvent){"RX",mm > 0 ? "ok" : "no_value",now_ns(),mm,b,len});
+                const uint64_t ns = now_ns();
+                const int mm = grf500_select(&echo,b+4,ns);
+                event(context,&(RangeEvent){"RX",mm > 0 ? "ok" : "no_value",ns,mm,b,len});
                 deadline = last + 2500000000ULL;
             } else continue;
             if (state != RUN) deadline = last + 600000000;
