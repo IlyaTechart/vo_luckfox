@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include "range_service.h"
 #include "jc02_protocol.h"
+#include "grf500.h"
+#include <stdlib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -29,9 +31,9 @@ static uint64_t mono_ns(void)
 }
 
 /** @brief Настраивает открытый tty в двоичный режим без аппаратного управления потоком.
- * @param[in] fd Дескриптор tty. @return 0 при успехе или -1 при ошибке.
+ * @param[in] fd Дескриптор tty. @param[in] speed Скорость выбранного датчика. @return 0 при успехе или -1 при ошибке.
  */
-static int configure(int fd)
+static int configure(int fd, speed_t speed)
 {
     struct termios tty;
     if (tcgetattr(fd, &tty) < 0) return -1;
@@ -40,7 +42,7 @@ static int configure(int fd)
     tty.c_cflag |= CLOCAL | CREAD;
     tty.c_cc[VMIN] = 1;
     tty.c_cc[VTIME] = 0;
-    if (cfsetispeed(&tty, B9600) || cfsetospeed(&tty, B9600)) return -1;
+    if (cfsetispeed(&tty, speed) || cfsetospeed(&tty, speed)) return -1;
     return tcsetattr(fd, TCSANOW, &tty);
 }
 
@@ -145,18 +147,26 @@ static void receive(int control, int fd, int (*stopping)(void), void (*event)(vo
 void range_run(const char *device, int (*stopping)(void),
                void (*event)(void *, const RangeEvent *), RangeRawWriter raw, void *context)
 {
+    const char *sensor = getenv("VO_RANGE_SENSOR");
+    // В штатном запуске маркер применяется только к физическому UART3.
+    int grf = sensor ? !strcmp(sensor,"grf500") :
+              (!strcmp(device,"/dev/ttyS3") && access("/userdata/grf500.enable",F_OK) == 0);
     while (!stopping()) {
         const char *status = "unavailable";
         int fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
                 status = "busy";
-            } else if (configure(fd) == 0 && tcflush(fd, TCIFLUSH) == 0) {
+            } else if (configure(fd,grf ? B115200 : B9600) == 0 && tcflush(fd, TCIFLUSH) == 0) {
                 event(context, &(RangeEvent){"STATUS","opened",mono_ns(),-2,NULL,0});
-                int control = range_reset_listen(device);
-                if (control < 0) perror("rangefinder: reset socket");
-                receive(control, fd, stopping, event, raw, context);
-                if (control >= 0) close(control);
+                if (grf) {
+                    grf500_run(fd,stopping,event,raw,context);
+                } else {
+                    int control = range_reset_listen(device);
+                    if (control < 0) perror("rangefinder: reset socket");
+                    receive(control, fd, stopping, event, raw, context);
+                    if (control >= 0) close(control);
+                }
                 event(context, &(RangeEvent){"STATUS","closed",mono_ns(),-2,NULL,0});
                 status = NULL;
             }

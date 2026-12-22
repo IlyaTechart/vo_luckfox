@@ -147,7 +147,7 @@ endforeach()
 target_include_directories(vo_replay PRIVATE src/vo_phase src/vo src/hw src/debug)
 target_link_libraries(vo_replay PRIVATE ${OpenCV_LIBS} pthread)
 
-add_executable(rangefinder src/record/record_client.c src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/ipc/range_packet.c)
+add_executable(rangefinder src/record/record_client.c src/app/rangefinder_main.c src/rangefinder/range_preview.c src/rangefinder/range_service.c src/rangefinder/range_reset.c src/rangefinder/jc02_protocol.c src/rangefinder/grf500.c src/ipc/range_packet.c)
 add_dependencies(vo rangefinder)
 add_dependencies(m01_test rangefinder)
 

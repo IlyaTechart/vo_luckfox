@@ -1,5 +1,5 @@
 /** @file rangefinder_main.c
- * @brief Автономный процесс JC02-1. Запуск: rangefinder UART SOCKET RANGE_CSV [--trace-uart].
+ * @brief Автономный процесс JC02-1 или GRF-500. Запуск: rangefinder UART SOCKET RANGE_CSV [--trace-uart].
  */
 #define _POSIX_C_SOURCE 200809L
 #include "../record/flight_codec.h"
