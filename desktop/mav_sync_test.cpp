@@ -232,6 +232,83 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     check(seen==1,"only one valid ODOMETRY");
     puts("PASS: MetricResult -> ODM1 -> flight_controller -> MAVLink 331 on PTY");
 }
+/** @brief Проверить относительные шаги без начального курса, знаки FRD и сбросы. */
+static void check_body()
+{
+    BodyDelta s{};
+    VisionDeltaPacket p{};
+    MavState m{};
+    m.sync_valid=m.att_alignment=1;
+    m.ekf_flags=1;
+    m.yaw=NAN; // В передатчике приращений глобальный курс не нужен.
+    MetricResult r{};
+    r.laser_session=1;
+    r.grf_confirmed=r.measured=true;
+    r.reason="laser_confirmed";
+    r.mode=TM_OK;
+    r.laser_vertical_m=r.h=r.end_height=1.5;
+    r.step_x=r.step_y=0;
+    r.t=10;
+    auto add=[&](double deg) {
+        r.t+=.04;
+        m.att_used_boot_s=m.t_ekf=r.t;
+        r.pose=body_pose(m,r.t,deg*M_PI/180.,.8f);
+        body_delta_add(s,r);
+    };
+    add(179);
+    check(!body_delta_take(s,p),"first exposure is origin");
+    r.step_y=-1;
+    add(180);
+    r.step_y=0;
+    r.end_height=1.6;
+    add(-179);
+    check(body_delta_take(s,p) && p.dt_us==80000 && fabs(p.angle[2]-2*M_PI/180.)<1e-5 &&
+          fabs(p.position[0]-cos(M_PI/180.))<1e-5 && fabs(p.position[1]+sin(M_PI/180.))<1e-5 &&
+          fabs(p.position[2]+.1)<1e-5,"turn across north, current FRD and climb");
+    check(!body_delta_take(s,p),"no double integration");
+    add(0);
+    check(!body_delta_take(s,p),"abrupt orientation reset");
+    for (int i=0;i<8;++i) {
+        auto bad=r;
+        bad.t+=.04;
+        if (i==0) bad.measured=false;
+        if (i==1) bad.mode=TM_PRED;
+        if (i==2) bad.step_x=NAN;
+        if (i==3) ++bad.pose.epoch;
+        if (i==4) ++bad.laser_session;
+        if (i==5) bad.reason="laser_rejected";
+        if (i==6) bad.t+=.3;
+        if (i==7) bad.pose.valid=false;
+        auto h=s;
+        body_delta_add(h,bad);
+        check(!body_delta_take(h,p),"no bridge across invalid interval");
+    }
+    m.roll=.1;
+    r.step_x=.2;
+    add(0);
+    check(body_delta_take(s,p) && fabs(p.angle[0]-.1)<1e-6 &&
+          fabs(p.position[1]-.2*cos(.1))<1e-6 && fabs(p.position[2]+.2*sin(.1))<1e-6,
+          "right step with roll");
+    // Один и тот же физический шаг при произвольном выборе осей локального трека.
+    m.roll=0;
+    m.pitch=.15;
+    for (double deg : {0.,90.,-110.}) {
+        s={};
+        add(deg);
+        const double a=deg*M_PI/180.;
+        r.step_x=.3*std::sin(a)+.1*std::cos(a);
+        r.step_y=.3*std::cos(a)-.1*std::sin(a);
+        add(deg);
+        check(body_delta_take(s,p) && fabs(p.position[0]-.3*cos(.15))<1e-6 &&
+              fabs(p.position[1]-.1)<1e-6 && fabs(p.position[2]-.3*sin(.15))<1e-6,
+              "same FRD delta for any local heading with pitch");
+    }
+    check(!body_pose(m,r.t+.1,0,1).valid,"reject stale attitude");
+    m.ekf_flags=1024;
+    check(!body_pose(m,r.t,0,1).valid,"reject uninitialized attitude");
+}
+
+static BodyDelta stream_delta{}; ///< Накопление шагов в тесте корпуса.
 static OdometryState stream_history{}; ///< История скорости тестового трека.
 static OdometryPacket stream_packet{}; ///< Последняя поза в выдаче одного лазерного ответа.
 static bool stream_ready; ///< Последняя поза пригодна.
@@ -240,16 +317,20 @@ static bool stream_ready; ///< Последняя поза пригодна.
  * @param r Решение с меткой экспозиции. */
 static void collect_step(const MetricResult &r)
 {
-    stream_ready=odometry_step(stream_history,r,stream_packet);
+    if (std::isfinite(r.pose.response)) body_delta_add(stream_delta,r);
+    else stream_ready=odometry_step(stream_history,r,stream_packet);
 }
 
 /** @brief Проверить выдачу при камере 25 Гц, дальномере 5 Гц и пропадании отражения.
  * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока.
- * @param grf Проверить GRF-500 без стартового нуля вместо JC02. */
-static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool grf)
+ * @param grf Проверить GRF-500 без стартового нуля вместо JC02.
+ * @param body Передавать приращения в корпусе вместо координат. */
+static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool grf,bool body=false)
 {
     MetricTrack track(100,false,true,MetricTrack::PHASE,grf ? MetricTrack::GRF_ABSOLUTE : MetricTrack::VERIFIED);
     stream_history={};
+    stream_delta={};
+    VisionDeltaPacket delta{};
     M01History laser{};
     OdometryHeading heading{};
     MavState fc{};
@@ -285,12 +366,27 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         }
         stream_ready=false;
         fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
-        const MetricPose pose=odometry_pose(heading,fc,t,0,0);
+        const MetricPose pose=body ? body_pose(fc,t,0,.85f) : odometry_pose(heading,fc,t,0,0);
         track.update({i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
+        if (body) stream_ready=body_delta_take(stream_delta,delta);
         if (i<=0) continue;
         const bool expected=i%5==0 && i<=50;
         check(stream_ready==expected,"laser cadence and dropout");
-        if (stream_ready) {
+        if (stream_ready && body) {
+            check(delta.dt_us==200000 && fabs(delta.position[0]-.2)<1e-5 &&
+                  fabs(delta.position[1])+fabs(delta.position[2])<1e-5 &&
+                  fabs(delta.confidence-85)<1e-4,"five optical steps, 1 m/s forward");
+            if (i==5) {
+                auto bad=delta;
+                bad.dt_us=0;
+                check(fc_send_delta(bad),"zero interval");
+                bad=delta;
+                bad.position[0]=NAN;
+                check(fc_send_delta(bad),"invalid delta");
+            }
+            check(fc_send_delta(delta),"IPC body delta");
+            if (i==5) check(fc_send_delta(delta),"duplicate delta");
+        } else if (stream_ready) {
             const int sign=grf ? 1 : -1;
             check(fabs(stream_packet.xyz[0])<1e-5 && stream_packet.xyz[1]*sign>0 &&
                   fabs(stream_packet.q[0]-.70710678)<1e-5 &&
@@ -316,7 +412,29 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
                     memcpy(&reply[1],bytes.data()+18,8);
                     send_packet(fd,111,34,reply,16);
                 }
+                if (bytes[7]==3 && bytes[8]==43) {
+                    check(body && len==56 && !bytes[9] && bytes[5]==1 && bytes[6]==197,
+                          "VISION_POSITION_DELTA header");
+                    const uint8_t *b=bytes.data()+10;
+                    check(!memcmp(b,&delta.us,8) && !memcmp(b+8,&delta.dt_us,8) &&
+                          !memcmp(b+16,delta.angle,12) && !memcmp(b+28,delta.position,12) &&
+                          !memcmp(b+40,&delta.confidence,4),"VISION_POSITION_DELTA payload");
+                    uint16_t c=65535;
+                    for (size_t j=1;j<len-2;++j) c=crc(c,bytes[j]);
+                    c=crc(c,106);
+                    check(!memcmp(b+44,&c,2),"delta CRC");
+                    if (getenv("VO_DUMP_ODOMETRY")) {
+                        printf("DELTA_HEX ");
+                        for (size_t j=0;j<len;++j) printf("%02x",bytes[j]);
+                        puts("");
+                    }
+                    if (!seen) first=delta.us;
+                    last=delta.us;
+                    max_age=fmax(max_age,now()*1000-last*.001);
+                    ++seen;
+                }
                 if (bytes[7]==75 && bytes[8]==1) {
+                    check(!body,"no simultaneous ODOMETRY");
                     check(len==244 && bytes[4]==seen+(grf ? 11 : 1),"ODOMETRY stream sequence");
                     uint64_t us;
                     memcpy(&us,bytes.data()+10,8);
@@ -334,14 +452,15 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         check(seen==before+expected,"one packet per good range reading");
     }
     check(seen==10 && last-first==1800000,"5 Hz stream");
-    printf("PASS: %s, %u ODOMETRY at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",
-           grf ? "GRF-500" : "JC02",seen,max_age);
+    printf("PASS: %s, %u %s at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",
+           grf ? "GRF-500" : "JC02",seen,body?"VISION_POSITION_DELTA":"ODOMETRY",max_age);
 }
 
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
 int main()
 {
     check_heading();
+    check_body();
     TimeSync s={}; double off=0,rtt=0;
     check(!time_sync_estimate(s,1,off,rtt),"initial invalid");
     for(int i=1;i<=3;++i) { s.pending=(int64_t)i*1000000000; check(time_sync_reply(s,s.pending,(int64_t)((i+10.005)*1e9),i+.01),"reply"); }
@@ -452,6 +571,7 @@ int main()
     check_odometry(fd,state.sync_epoch,bytes);
     check_stream(fd,state.sync_epoch,bytes,false);
     check_stream(fd,state.sync_epoch,bytes,true);
+    check_stream(fd,state.sync_epoch,bytes,true,true);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;

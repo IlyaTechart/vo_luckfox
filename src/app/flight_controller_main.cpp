@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
 #include <poll.h>
 #include <string>
@@ -100,6 +101,12 @@ int main(int argc,char **argv)
             if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)) break;
             if (n<=0) { stopped=1; break; }
             if (n==sizeof(packet) && packet.version==ODOM_VERSION) latest=packet;
+            // Позиция заменяет предыдущую, а каждый относительный шаг уникален.
+            if (n==sizeof(VisionDeltaPacket)) {
+                VisionDeltaPacket delta{};
+                memcpy(&delta,&packet,sizeof(delta));
+                if (delta.version==DELTA_VERSION) mav_send_delta(delta);
+            }
         }
         if (!stopped && latest.version) mav_send_odometry(latest);
         timespec ts;

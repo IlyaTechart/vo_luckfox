@@ -264,9 +264,14 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         }
         total.x = raw_x;
         total.y = raw_y;
+        total.step_x=total.step_y=total.end_height=NAN;
         if (!s.skip && std::isfinite(total.h)) {
             const double k = total.h / focal;
             const double dx = s.dx*k-s.offset_x, dy = s.dy*k-s.offset_y;
+            total.step_x=dx;
+            total.step_y=dy;
+            if (s.frame.pose.valid && std::isfinite(s.frame.pose.response))
+                total.end_height=m01_exposure_scale(&vertical,s.frame.t);
             total.x += dx;
             total.y += dy;
             measured_distance = std::hypot(dx,dy);

@@ -23,7 +23,9 @@ static std::atomic<bool> stopping; ///< Запрос завершения пот
 static pthread_mutex_t output_lock=PTHREAD_MUTEX_INITIALIZER; ///< Защита от переиспользования fd при перезапуске.
 static int output_fd=-1; ///< Живой конец пары до закрытия процессом наблюдения.
 
-bool fc_send_odometry(const OdometryPacket &packet)
+/** @brief Неблокирующая отправка одного решения в процесс UART.
+ * @param packet Данные решения. @return Записан весь пакет. */
+template<typename Packet> static bool send_solution(const Packet &packet)
 {
     if (pthread_mutex_trylock(&output_lock)) return false;
     const bool sent=output_fd>=0 && !stopping.load() &&
@@ -31,6 +33,9 @@ bool fc_send_odometry(const OdometryPacket &packet)
     pthread_mutex_unlock(&output_lock);
     return sent;
 }
+
+bool fc_send_odometry(const OdometryPacket &packet) { return send_solution(packet); }
+bool fc_send_delta(const VisionDeltaPacket &packet) { return send_solution(packet); }
 
 /** @brief Сменить дескриптор до начала приёма или перед закрытием.
  * @param fd Сокет или -1 для запрета передачи. */

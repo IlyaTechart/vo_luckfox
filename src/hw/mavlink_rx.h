@@ -69,6 +69,9 @@ int mav_poll(int timeout_ms,int wake_fd=-1);
 /** @brief Передать свежее измерение через уже открытый UART. Только поток mav_poll.
  * @param packet Измерение экспозиции и её эпоха. @return Принято к отправке. */
 bool mav_send_odometry(const OdometryPacket &packet);
+/** @brief Передать VISION_POSITION_DELTA через UART с теми же проверками времени.
+ * @param packet Измерение в осях корпуса. @return Принято к отправке. */
+bool mav_send_delta(const VisionDeltaPacket &packet);
 /** @brief Вызывает функцию для каждого обработанного сообщения в потоке приёма.
  * @param[in] callback Получает снимок и монотонную метку; NULL отключает публикации.
  */

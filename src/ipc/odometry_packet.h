@@ -1,5 +1,5 @@
 /** @file odometry_packet.h
- * @brief Обратное направление сокета FC03. Одна экспозиция на одно сообщение. */
+ * @brief Обратное направление сокета FC03. Поза на экспозиции или движение за интервал. */
 #pragma once
 #include <stdint.h>
 
@@ -17,3 +17,18 @@ struct OdometryPacket {
     uint8_t reserved[7]; ///< Нулевое дополнение.
 };
 static_assert(sizeof(OdometryPacket)==64,"ODM1");
+
+constexpr uint32_t DELTA_VERSION=0x31445056; ///< Сигнатура VPD1. Старый получатель отвергает пакет по размеру.
+constexpr uint64_t DELTA_MAX_US=300000; ///< Длина одного подтверждённого интервала, мкс.
+
+/** @brief Относительное движение в текущих осях корпуса, без координат старта. */
+struct VisionDeltaPacket {
+    uint64_t us; ///< Последняя экспозиция, CLOCK_MONOTONIC Zero, мкс.
+    uint32_t version, epoch; ///< Формат и поколение часов ФК.
+    uint64_t dt_us; ///< Действительное время между экспозициями, мкс.
+    float angle[3]; ///< Вектор поворота от предыдущего положения корпуса, рад.
+    float position[3]; ///< Приращение вперёд, вправо, вниз в конце интервала, м.
+    float confidence; ///< Минимальный отклик ФК за интервал в шкале 0…100.
+    uint32_t reserved; ///< Явное дополнение до границы 8 байт.
+};
+static_assert(sizeof(VisionDeltaPacket)==56,"VPD1");

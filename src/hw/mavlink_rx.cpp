@@ -76,6 +76,7 @@ static struct {
     uint8_t seq; ///< Независимая нумерация компонента VO.
     uint64_t last_us; ///< Защита от повтора экспозиции.
     unsigned sent, dropped; ///< Полностью отданы UART и отброшены до передачи.
+    unsigned message_id; ///< Тип последнего поставленного на передачу измерения.
     double max_age_ms; ///< Наибольший возраст при передаче в драйвер.
 } tx; ///< Состояние неблокирующей записи, один владелец.
 
@@ -397,6 +398,46 @@ bool mav_send_odometry(const OdometryPacket &p)
     crc=crc_acc(crc,91);
     memcpy(b+length,&crc,2);
     if (!send_frame(f,sizeof(f),true)) { ++tx.dropped; return false; }
+    tx.message_id=331;
+    ++tx.seq;
+    tx.last_us=p.us;
+    tx.max_age_ms=fmax(tx.max_age_ms,(us-p.us)*.001);
+    return true;
+}
+
+bool mav_send_delta(const VisionDeltaPacket &p)
+{
+    constexpr unsigned id=11011, length=44;
+    const double now=mono();
+    const uint64_t us=(uint64_t)(now*1e6);
+    update_sync(now);
+    bool finite=true;
+    for (int i=0;i<3;++i) finite=finite && isfinite(p.angle[i]) && isfinite(p.position[i]);
+    if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
+        !ms.sync_valid || p.epoch!=ms.sync_epoch || p.version!=DELTA_VERSION ||
+        p.us>us || us-p.us>ODOM_MAX_US || !p.dt_us || p.dt_us>DELTA_MAX_US ||
+        p.dt_us>p.us || p.us-p.dt_us<tx.last_us || !finite ||
+        !(p.confidence>0 && p.confidence<=100)) {
+        ++tx.dropped;
+        return false;
+    }
+    // ardupilotmega.xml, little-endian. Время и длительность относятся к экспозициям.
+    uint8_t f[10+length+2]={MAV_STX2,length,0,0,tx.seq,(uint8_t)ms.sysid,197,id&255,id>>8,0};
+    uint8_t *b=f+10;
+    memcpy(b,&p.us,8);
+    memcpy(b+8,&p.dt_us,8);
+    memcpy(b+16,p.angle,12);
+    memcpy(b+28,p.position,12);
+    memcpy(b+40,&p.confidence,4);
+    unsigned len=length;
+    while (len>1 && !b[len-1]) --len;
+    f[1]=len;
+    uint16_t crc=0xffff;
+    for (unsigned i=1;i<10+len;++i) crc=crc_acc(crc,f[i]);
+    crc=crc_acc(crc,106);
+    memcpy(b+len,&crc,2);
+    if (!send_frame(f,12+len,true)) { ++tx.dropped; return false; }
+    tx.message_id=id;
     ++tx.seq;
     tx.last_us=p.us;
     tx.max_age_ms=fmax(tx.max_age_ms,(us-p.us)*.001);
@@ -622,11 +663,11 @@ void mav_write_live(const char *path, const char *who)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "who=%s seq=%u odom_tx=%u odom_drop=%u odom_max_ms=%.1f age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
-               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f\n",
+               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u\n",
             who, ++seq, tx.sent, tx.dropped, tx.max_age_ms, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
             s.alt_rel, s.alt_msl, s.climb, s.groundspeed, s.fix, s.sats, s.n_msgs, s.n_crc_err, s.n_att,
             s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch,
-            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.);
+            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id);
     fclose(f);
     rename(tmp, path);      // атомарная подмена: веб читает всегда целую строку
 }

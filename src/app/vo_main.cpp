@@ -122,7 +122,8 @@ static float imx290_hfov = 83.0f; ///< Номинальный горизонта
 static float        cam_hfov = 90.0f;   ///< угол обзора объектива по ширине кадра, градусы (ключ -cam-hfov) — для метров
 static float        track_h0 = 0.3f;    ///< высота камеры над землёй на стоянке, м (ключ -track-h0): + к высоте контроллера
 static FILE        *track_csv = NULL;   ///< трекер в метрах (track.csv в папке полёта)
-static bool mav_odometry=false; ///< Только при явном включении через -mav-odometry 1.
+static int mav_odometry=0; ///< 0 — выключено, 1 — ODOMETRY, 2 — VISION_POSITION_DELTA.
+static BodyDelta body_delta{}; ///< Движение с последней закрытой выдачи в корпусе.
 static OdometryState odom_state{}; ///< История скорости для MAVLink.
 static OdometryPacket odom_packet{}; ///< Последний результат текущей выдачи MetricTrack.
 static bool odom_ready=false; ///< Новое достоверное измерение в этой итерации.
@@ -134,7 +135,8 @@ static double now_sec(void);            // время, с (определена 
  */
 static void write_metric(const MetricResult &r)
 {
-    if (mav_odometry) odom_ready=odometry_step(odom_state,r,odom_packet);
+    if (mav_odometry==1) odom_ready=odometry_step(odom_state,r,odom_packet);
+    if (mav_odometry==2) body_delta_add(body_delta,r);
     static const char *modes[] = {"OK","PRED","LOST"};
     if (track_csv)
         LOG_ROW(track_csv,Track,
@@ -669,11 +671,11 @@ static int apply_args(const std::vector<std::string> &args, int &stream, int &us
         else if (k == "mav")       mav_dev = v;
         else if (k == "mav-baud")  mav_baud = atoi(v);
         else if (k == "mav-odometry") {
-            if (strcmp(v,"0") && strcmp(v,"1")) {
-                fprintf(stderr,"vo: -mav-odometry expects 0 or 1\n");
+            if (strcmp(v,"0") && strcmp(v,"1") && strcmp(v,"2")) {
+                fprintf(stderr,"vo: -mav-odometry expects 0, 1 or 2\n");
                 return -1;
             }
-            mav_odometry=!strcmp(v,"1");
+            mav_odometry=atoi(v);
         }
         else if (k == "mav-tilt")  mav_tilt = atoi(v);
         else if (k == "mav-yaw")   mav_yaw = atoi(v);
@@ -714,9 +716,9 @@ int main(int argc, char **argv)
     // BusyBox pidof/killall и регистратор используют имя штатной точки входа.
     if (prctl(PR_SET_NAME, "vo") < 0) { perror("prctl"); return 1; }
     if (apply_args(args, stream, use_cpu, small, ir_cut) < 0) return 1;
-    if (mav_odometry && (mav_dev.empty() || !phase_ortho || strcmp(engine_name(),"phase") ||
+    if (mav_odometry && (mav_dev.empty() || !phase_ortho || !mav_yaw || !mav_tilt || strcmp(engine_name(),"phase") ||
         mav_roll_sign!=1 || mav_pitch_sign!=1 || mav_yaw_sign!=1 || mav_baud<115200)) {
-        fprintf(stderr,"vo: ODOMETRY requires ortho-phase, FRD signs +1 and MAVLink >=115200\n");
+        fprintf(stderr,"vo: -mav-odometry requires ortho-phase, mav-yaw, mav-tilt, FRD signs +1 and MAVLink >=115200\n");
         return 1;
     }
     signal(SIGINT, on_signal);      // Ctrl+C
@@ -752,7 +754,7 @@ int main(int argc, char **argv)
     const auto height_mode = range_uses_grf500("/dev/ttyS3") ? MetricTrack::GRF_ABSOLUTE :
                              mav_odometry ? MetricTrack::VERIFIED : MetricTrack::LEGACY_JC02;
     if (height_mode == MetricTrack::GRF_ABSOLUTE)
-        fprintf(stderr,"vo: GRF-500 absolute scale, no ground zero, ODOMETRY Z from FC relative altitude\n");
+        fprintf(stderr,"vo: GRF-500 absolute scale, no ground zero\n");
     MetricTrack metric(focal, false, true, !strcmp(engine_name(),"klt") ? MetricTrack::KLT :
                        !strcmp(engine_name(),"ccorr") ? MetricTrack::ZNCC : MetricTrack::PHASE,
                        height_mode);
@@ -762,7 +764,9 @@ int main(int argc, char **argv)
     OdometryHeading odom_heading{};
     if (mav_odometry) {
         setenv("VO_ODOMETRY_EKF","1",1);
-        fprintf(stderr,"vo: ODOMETRY waiting for EKF attitude and stable yaw\n");
+        if (mav_odometry==2)
+            fprintf(stderr,"vo: VISION_POSITION_DELTA 11011 body FRD, waiting for EKF attitude and laser\n");
+        else fprintf(stderr,"vo: ODOMETRY waiting for EKF attitude and stable yaw\n");
     } else unsetenv("VO_ODOMETRY_EKF");
     const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;
     const bool adaptive_phase = use_gyro && !strcmp(engine_name(), "phase");
@@ -1065,8 +1069,11 @@ int main(int argc, char **argv)
 #endif
         odom_ready=false;
         const bool was_aligned=std::isfinite(odom_heading.offset);
-        const MetricPose pose=mav_odometry && imu.valid ?
-            odometry_pose(odom_heading,frame_mav,t_frame,state->psi,rotation) : MetricPose{};
+        MetricPose pose{};
+        if (mav_odometry==1 && imu.valid)
+            pose=odometry_pose(odom_heading,frame_mav,t_frame,state->psi,rotation);
+        if (mav_odometry==2 && imu.valid)
+            pose=body_pose(frame_mav,t_frame,state->psi-rotation,state->phase.response);
         if (was_aligned!=std::isfinite(odom_heading.offset))
             fprintf(stderr,"vo: ODOMETRY frame %d epoch %u yaw %.2f deg offset %.2f deg\n",
                     frame,odom_heading.epoch,frame_mav.yaw*180/M_PI,odom_heading.offset*180/M_PI);
@@ -1078,6 +1085,13 @@ int main(int argc, char **argv)
         // Лазер иногда закрывает сразу несколько шагов. Не создаём очередь старых поз.
         if (odom_ready && pose.valid && state->mode==TM_OK && !state->no_height && !state->initialized)
             fc_send_odometry(odom_packet);
+        if (mav_odometry==2) {
+            VisionDeltaPacket delta{};
+            if (!pose.valid || state->mode!=TM_OK || state->no_height || state->initialized)
+                body_delta={};
+            else if (body_delta_take(body_delta,delta) && !fc_send_delta(delta))
+                body_delta={};
+        }
 #ifdef VO_PHASE_TRACE
         phase_profile().metric = phase_clock()-metric_begin;
         phase_report(frame);
