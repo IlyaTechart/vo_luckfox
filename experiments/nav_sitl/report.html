@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VO · Траектория и источники навигации</title>
+<style>
+:root{--ink:#172f48;--gray:#536c82;--blue:#006abd;--orange:#bf550c;--green:#007563;--line:#d9e4eb}
+*{box-sizing:border-box}body{margin:0;background:#eff4f8;color:var(--ink);font:15px/1.45 system-ui,Segoe UI,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1440px;margin:auto;padding:24px clamp(12px,3vw,42px) 80px}
+section,.cards{background:#fff;border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,36px);letter-spacing:-.04em}h2{font-size:19px}
+p,small,.muted{color:var(--gray)}p{margin:6px 0}small{font-size:12px;letter-spacing:.1em;font-weight:650}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}.cards b{display:block;font-size:26px}
+.row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.split{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:24px;align-items:start}
+button,input,select{font:inherit;accent-color:var(--green)}button,select{cursor:pointer;border-radius:8px;border:1px solid #b7cad7;padding:7px 12px;background:white;color:var(--ink)}button:hover,button:focus{background:#ecf6fb}
+button.primary{background:var(--green);color:white;border:none;min-width:100px}a{color:var(--blue)}
+canvas{display:block;width:100%;height:230px;cursor:crosshair}#xy{height:440px}video{width:100%;border-radius:10px;background:#101f30;aspect-ratio:16/9;display:block}
+#warning:not(:empty){background:#fff7e5;border:1px solid #ebd7ae;padding:12px;border-radius:10px;color:#774706;margin:10px 0}
+#seek{width:100%;margin:12px 0 2px}#player{position:sticky;top:5px;z-index:1;box-shadow:0 4px 14px #34526714}
+#state{border-radius:9px;background:#e4f5f2;color:#075a4f;padding:5px 10px;font-weight:600}
+.g{color:var(--blue)}.v{color:var(--orange)}.e{color:var(--green)}label{cursor:pointer;font-weight:600}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}table td,table th{padding:11px;border-bottom:1px solid var(--line)}table th{background:#f0f6fa;color:var(--gray);font-weight:600}td:first-child,th:first-child{text-align:left}td button{border:none;padding:0;color:var(--blue)}
+details{margin-top:12px}summary{font-weight:600;cursor:pointer}.small{font-size:13px;color:var(--gray)}
+#events{max-height:240px;overflow:auto}#events button{margin:6px 8px 0 0;text-align:left}
+@media(max-width:880px){.split{display:block}.cards{grid-template-columns:repeat(2,1fr)}section,.cards{padding:13px}#xy{height:335px}canvas{height:200px}.cards b{font-size:21px}#player{position:static}}
+</style>
+<main>
+<div class="row"><small>ЛАБОРАТОРИЯ VO &nbsp; / &nbsp; ПОВТОР НА ПК</small><div><a href="tracks.csv">Треки CSV</a> &nbsp; <a href="events.csv">События CSV</a> &nbsp; <a href="metrics.json">Метрики JSON ↗</a></div></div>
+<h1 id="title"></h1><p id="sub"></p><div id="warning"></div>
+<div class="cards">
+<div>Путь GPS<b class="g" id="path"></b></div><div>RMSE VO<b class="v" id="rvo"></b></div>
+<div>RMSE EKF3<b class="e" id="rekf"></b></div><div>Ошибка EKF3 на выходе из VO<b id="exit"></b></div></div>
+<section id="player">
+<div class="row"><div><button id="play" class="primary">Пуск</button> <select id="rate" aria-label="Скорость"><option value=".5">½×</option><option selected>1×</option><option>2×</option><option>5×</option><option>10×</option></select></div>
+<strong id="time"></strong><span id="state"></span><span id="errors"></span></div>
+<input type="range" id="seek" min="0" max="1" step=".01" aria-label="Время видео">
+<div class="row small" id="steps"></div></section>
+<section>
+<div class="row"><h2>Траектория сверху</h2><div>
+<label class="g"><input id="gps" type="checkbox" checked> GPS</label>
+<label class="v"><input id="vo" type="checkbox" checked> VO</label>
+<label class="e"><input id="ekf" type="checkbox" checked> EKF3</label>
+</div><button id="scope">До курсора</button></div>
+<div class="split"><div><canvas id="xy"></canvas><p class="small">Оси в метрах. Нажмите на трек, чтобы выбрать момент. Разрывы отмечают пропуски.</p></div>
+<div><video muted playsinline id="video" preload="metadata"></video>
+<p class="small" id="videoHint">Кадр синхронизирован по времени экспозиции.</p>
+<details><summary>Выбрать местное видео</summary><input type="file" id="file" accept="video/*"></details>
+<br><h2>Обмен с фильтром</h2><p id="counts"></p><p id="anchor" class="small"></p></div></div></section>
+<section><h2>Накопленный RMSE по пути GPS</h2><p>От начала окна оценки, в метрах. Полоса зелёного цвета показывает выбор SRC3.</p><canvas id="rmse"></canvas>
+<div class="row"><h2>Динамика во времени</h2><select id="kind"><option value="error">Расхождение, м</option><option value="speed">Скорость, м/с</option><option value="yaw">Курс, °</option></select></div><canvas id="signals"></canvas></section>
+<section><h2>Интервалы по фактическому выбору источника</h2>
+<p>Числа в метрах, скорость в м/с. Нажмите на время начала отрезка для перехода к нему.</p>
+<div class="scroll"><table><thead><tr>
+<th>Начало</th><th>Конец</th><th>Набор</th><th>Трек</th><th>RMSE</th><th>Вход</th><th>Выход</th><th>Рост</th><th>Выход / путь</th><th>Покрытие</th><th>Пауза, с</th><th>Скачок XY</th><th>Скачок V</th><th>VISO / XKFD</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="small">Для оценки VO используются принятые кадры, для EKF3 — валидная горизонтальная позиция по XKF4. Метрики по точкам GPS без повторного совмещения. Скачки при входе оценены на соседних записях XKF1 с вычетом движения по предыдущей скорости. Прочерк означает отсутствие данных. Исторический GPS может также входить в реконструкцию движения модели.</p>
+<details open><summary>События контроллера</summary>
+<p class="small">Бит 13 в XKF4.SS показывает using_gps. В ArduCopter 4.5.4 он может сохраняться до 4 с после последней успешной коррекции положения. Это не точная отметка прекращения измерений GPS.</p>
+<div id="events"></div></details>
+</section>
+</main>
+<script>
+'use strict';
+const D=__DATA__;
+const $=id=>document.getElementById(id),M=D.metrics, T=D.t, last=T.length-1;
+const fmt=(x,u='')=>Number.isFinite(x)?x.toLocaleString('ru',{maximumFractionDigits:2})+u:'—';
+function stamp(t){const q=Math.round(Math.abs(t)*10);return (t<0?'−':'')+Math.floor(q/600)+':'+String(Math.floor(q/10)%60).padStart(2,'0')+','+q%10}
+const set=(id,val)=>$(id).textContent=val;
+const matched=M.phases.filter(p=>p.confirmed);
+const nameOfFlight={'10':'10.12','04':'04.12','022':'03.12 №022','023':'03.12 №023','16':'16.12'};
+set('title','Полёт '+(nameOfFlight[M.key]??M.key)+' · '+D.scenario);
+set('sub',(M.mode==='sitl'?'ArduCopter 4.5.4 · '+(M.profile==='original'?'исходная конфигурация':'сценарий переключения'):'Контрольный повтор VO')+' · '+stamp(M.start)+' – '+stamp(M.end));
+set('warning',M.warnings.join(' '));
+set('path',fmt(M.vo.path_m,' м'));set('rvo',fmt(M.vo.rmse_m,' м'));set('rekf',fmt(M.ekf.rmse_m,' м'));
+set('exit',fmt(matched.at(-1)?.ekf.exit_m,' м'));
+set('counts','Приращений VO '+M.delta+'  ·  Передано в IPC '+M.sent+'  ·  VISO '+M.viso+'  ·  XKFD '+M.xkfd+'  ·  Переходов с подтверждением '+M.confirmed);
+set('anchor','Старт сравнения '+(M.anchor===null?'—':stamp(M.anchor))+'  ·  Поворот VO '+fmt(M.yaw_offset_deg,'°')+' по первой ориентации. Участок VO подтверждаем по SRC3, VISO, XKFD и сообщению EKF3 о применении одометрии.');
+const seek=$('seek'),video=$('video');
+let ix=0,playing=false,scope=false,now=T[0],wall=0;
+seek.min=M.start;seek.max=M.end;
+function button(parent,label,t){
+ const b=document.createElement('button');b.textContent=label;
+ b.onclick=()=>go(t); parent.append(b);
+}
+for(const p of M.phases){
+ for(const typ of (M.mode==='control'?['vo']:['vo','ekf'])){
+  const r=p[typ],row=$('rows').insertRow(),isVO=typ==='vo';
+  button(row.insertCell(),stamp(p.start),p.start);
+  const cells=[stamp(p.end),p.source+(p.confirmed?' ✓':''),isVO?'VO':'EKF3',fmt(r.rmse_m),fmt(r.entry_m),fmt(r.exit_m),
+   fmt(r.growth_m),fmt(r.exit_pct,' %'),fmt(r.coverage*100,' %'),fmt(r.max_pause_s),isVO?'—':fmt(p.jump_in?.position_m),
+   isVO?'—':fmt(p.jump_in?.velocity_ms),isVO?'—':p.viso+' / '+p.xkfd];
+  cells.forEach((v,i)=>{const cell=row.insertCell();cell.textContent=v;if(i===2)cell.className=isVO?'v':'e'});
+ }
+}
+for(const [t,k,v] of D.events){
+ if(t>=M.start && t<M.end)button($('events'),stamp(t)+' · '+k+' '+v,t);
+}
+for(const [a,b] of M.high){button($('steps'),'SF ↑ '+stamp(a),a);if(b<M.end)button($('steps'),'SF ↓ '+stamp(b),b)}
+if(!M.high.length)set('steps','Без команды переключения');
+const series=['gps','vo','ekf'],colors=['#006abd','#bf550c','#007563'];
+function nearest(arr,v){
+ let l=0,r=arr.length-1;
+ while(l<r){const m=(l+r)>>1;if(arr[m]<v)l=m+1;else r=m}
+ return l>0&&v-arr[l-1]<arr[l]-v?l-1:l;
+}
+const xy=series.map(k=>[D[k].map(x=>x[1]),D[k].map(x=>x[0])]);
+function data(id){
+ if(id==='xy')return xy;
+ const a=id==='rmse'?[null,D.rv,D.re]:({speed:[D.vg,D.vv,D.ve],yaw:[null,D.yv,D.ye],error:[null,D.ev,D.ee]})[$('kind').value];
+ return a.map(y=>[id==='rmse'?D.d:T,y]);
+}
+function range(vals,minspan=1){
+ let l=Infinity,h=-Infinity;
+ for(const a of vals)if(a)for(const v of a)if(Number.isFinite(v)){l=Math.min(l,v);h=Math.max(h,v)}
+ if(h<l)return [0,1];
+ const d=Math.max(h-l,minspan);return [(h+l)/2-.55*d,(h+l)/2+.55*d];
+}
+function draw(id){
+ const c=$(id),ctx=c.getContext('2d'),w=c.clientWidth,h=c.clientHeight,scale=window.devicePixelRatio||1;
+ const a=data(id).map((r,i)=>$(series[i]).checked?r:[null,null]);
+ const plot=id==='xy',x0=56,x1=w-18,y0=19,y1=h-31;
+ if(w<120)return;
+ if(c.width!==Math.round(w*scale)||c.height!==Math.round(h*scale)){c.width=Math.round(w*scale);c.height=Math.round(h*scale)}
+ ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,w,h);
+ let [l,r]=range(a.map(p=>p[0])),[b,t]=range(a.map(p=>p[1]).concat([[0]]));
+ if(plot){
+  const unit=Math.max((r-l)/(x1-x0),(t-b)/(y1-y0)),cx=(l+r)/2,cy=(b+t)/2;
+  l=cx-unit*(x1-x0)/2;r=2*cx-l;b=cy-unit*(y1-y0)/2;t=2*cy-b;
+ }else{l=id==='rmse'?0:T[0];r=Math.max(l+.01,id==='rmse'?D.d[last]:T[last]);b=0;t=Math.max(.2,t)}
+ const X=v=>x0+(x1-x0)*(v-l)/(r-l),Y=v=>y1-(y1-y0)*(v-b)/(t-b);
+ const axis=id==='rmse'?D.d:T;
+ if(!plot)for(const p of M.phases)if(p.source==='SRC3'){
+  const x=X(axis[nearest(T,p.start)]);ctx.fillStyle='#dff6ef';ctx.fillRect(x,y0,X(axis[nearest(T,p.end)])-x,y1-y0)
+ }
+ if(!plot)for(const [ti,k] of D.events)if(k==='RC11'&&ti>=M.start&&ti<M.end){
+  const x=X(axis[nearest(T,ti)]);ctx.fillStyle='#bf550c';ctx.fillRect(x-.75,y0,1.5,y1-y0)
+ }
+ ctx.font='11px system-ui';ctx.strokeStyle='#e3ebf1';ctx.fillStyle='#536c82';ctx.lineWidth=1;
+ const ticks=w<500?3:6;
+ for(let i=0;i<=ticks;i++){
+  const vx=l+(r-l)*i/ticks,x=X(vx);
+  ctx.beginPath();ctx.moveTo(x,y0);ctx.lineTo(x,y1);ctx.stroke();ctx.textAlign=i===ticks?'right':i===0?'left':'center';
+  ctx.fillText(id==='signals'?stamp(vx):fmt(vx),x,y1+17)
+ }
+ for(let i=0;i<=4;i++){
+  const vy=b+(t-b)*i/4,y=Y(vy);
+  ctx.beginPath();ctx.moveTo(x0,y);ctx.lineTo(x1,y);ctx.stroke();ctx.textAlign='right';ctx.fillText(fmt(vy),x0-6,y+4)
+ }
+ ctx.textAlign='left';ctx.fillText(plot?'Север ↑':id==='rmse'?'RMSE, м':$('kind').selectedOptions[0].text,x0,12);
+ ctx.textAlign='right';ctx.fillText(plot?'Восток →':id==='rmse'?'Путь GPS, м':'Время видео',x1,12);
+ if(!plot){
+  ctx.strokeStyle='#8193a1';ctx.beginPath();ctx.moveTo(X(axis[ix]),y0);ctx.lineTo(X(axis[ix]),y1);ctx.stroke()
+ }
+ a.forEach(([xs,ys],j)=>{
+  if(!ys)return;
+  ctx.beginPath();ctx.strokeStyle=colors[j];ctx.lineWidth=2.3;ctx.setLineDash(j===1?[7,4]:[]);
+  let first=true;
+  for(let k=0;k<=(scope&&plot?ix:last);k++){
+   if(xs[k]===null||ys[k]===null){first=true;continue}
+   if(first||T[k]-T[k-1]>.6||(id==='signals'&&$('kind').value==='yaw'&&Math.abs(ys[k]-ys[k-1])>180))ctx.moveTo(X(xs[k]),Y(ys[k]));
+   else ctx.lineTo(X(xs[k]),Y(ys[k]));first=false
+  }
+  ctx.stroke();ctx.setLineDash([]);
+  if(ys[ix]!==null&&xs[ix]!==null){
+   ctx.beginPath();ctx.arc(X(xs[ix]),Y(ys[ix]),5,0,Math.PI*2);ctx.fillStyle=colors[j];ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=1.5;ctx.stroke()
+  }
+ });
+ c.onclick=e=>{
+  let best=Infinity,index=0;
+  if(!plot)index=nearest(axis,l+(e.offsetX-x0)/(x1-x0)*(r-l));
+  else for(const [xs,ys] of a)if(xs)for(let i=0;i<T.length;i++){
+   if(xs[i]===null||ys[i]===null)continue;
+   const d=Math.hypot(e.offsetX-X(xs[i]),e.offsetY-Y(ys[i]));if(d<best){best=d;index=i}
+  }
+  go(T[index])
+ }
+}
+function update(){
+ const noGPS=Math.abs(T[ix]-now)>.3;
+ set('time',stamp(now)+' · '+(noGPS?'пауза GPS':fmt(D.d[ix],' м')));
+ const src=M.phases.find(p=>p.start<=now&&p.end>now)?.source??'—';
+ set('state',src+(noGPS||D.usingGPS[ix]===null?'':' · using_gps '+D.usingGPS[ix]));
+ set('errors',noGPS?'Нет общей точки':'Ошибка VO '+fmt(D.ev[ix],' м')+'  ·  EKF3 '+fmt(D.ee[ix],' м'));
+ ['xy','rmse','signals'].forEach(draw)
+}
+function go(t,auto=false){
+ now=Math.max(M.start,Math.min(t,M.end));seek.value=now;
+ const next=nearest(T,now);if(next!==ix||!auto){ix=next;update()}
+ if(video.readyState>=1&&(!auto||(!video.seeking&&Math.abs(video.currentTime-now)>.24)))video.currentTime=now;
+}
+function animate(ts){
+ if(!playing)return;
+ if(wall)go(now+(ts-wall)*parseFloat($('rate').value)/1000,true);
+ wall=ts;if(now>=M.end){$('play').click();return}requestAnimationFrame(animate)
+}
+$('play').onclick=()=>{playing=!playing;wall=0;set('play',playing?'Пауза':'Пуск');
+ if(playing){if(now>=M.end)go(M.start);requestAnimationFrame(animate)}};
+seek.oninput=()=>go(+seek.value);
+$('scope').onclick=()=>{scope=!scope;set('scope',scope?'Весь путь':'До курсора');update()};
+for(const k of series.concat(['kind']))$(k).onchange=update;
+video.onloadedmetadata=()=>{video.currentTime=now;set('videoHint','Синхронизация по времени видео')};
+video.onerror=()=>set('videoHint','Видео недоступно. Для замены укажите MP4 с теми же временными метками. Графики работают автономно.');
+$('file').onchange=()=>{if($('file').files[0])video.src=URL.createObjectURL($('file').files[0])};
+video.src=D.video;window.addEventListener('resize',update);go(M.start);
+</script></html>
