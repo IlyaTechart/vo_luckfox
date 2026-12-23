@@ -9,7 +9,7 @@
 | Разобраться с очередями записи и паузами eMMC | [Текущие потоки](recording_threads.md), [испытания двух буферов](research/recording_buffers_1214.md), [план двойной буферизации](recording_plan.md) |
 | Подключить плату, камеру и сеть | [Плата Luckfox и камера VEYE](board.md) |
 | Подготовить переключение EKF3 между GPS и VO с пульта | [План интеграции ExternalNav](external_nav_plan.md) |
-| Спроектировать проверку VO и EKF3 на пяти записях, без плат | [Архитектура стенда ArduCopter SITL](research/vo_sitl_architecture.md) |
+| Проверить VO и EKF3 на пяти записях без плат | [Запуск](../experiments/nav_sitl/README.md) · [Результаты](research/vo_sitl_results.md) · [Архитектура](research/vo_sitl_architecture.md) |
 | Проверить расстояние, пакеты UART и единицы измерения | [Дальномер JC02-1](rangefinderJC02.md), [LightWare GRF-500](rangefinderGRF500.md) |
 | Посмотреть видео с платы на ПК | [Видеопоток](stream_pipeline.md) |
 | Воспроизвести бортовой VO на ПК и проверить расхождение | [Правила покадрового повтора](flight_replay.md) |
