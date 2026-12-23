@@ -30,14 +30,14 @@ static void publish_live(double stamp, int mm)
 
 /** @brief Ограниченный журнал одного владельца UART, время от загрузки в секундах. */
 typedef struct {
-    char tx[128];       ///< Последняя переданная команда сохраняется при непрерывном RX.
-    char rx[12][128];   ///< Последние ответы в порядке приёма.
+    char tx[224];       ///< Последняя переданная команда сохраняется при непрерывном RX.
+    char rx[12][224];   ///< Последние ответы в порядке приёма.
     unsigned next;      ///< Индекс следующей записи RX.
 } M01Trace;
 
 /** @brief Публикует снимок журнала в tmpfs после передачи команды или разбора ответа.
  * @param[in,out] trace Журнал потока UART. @param[in] tx Признак передачи.
- * @param[in] bytes Байты пакета. @param[in] len Длина пакета (до 27 байт).
+ * @param[in] bytes Байты пакета. @param[in] len Длина пакета (до 50 байт).
  * @param[in] result Результат разбора. @param[in] mm Декодированная дальность или -1.
  */
 static void trace_packet(M01Trace *trace, int tx, const uint8_t *bytes, size_t len,
@@ -45,9 +45,10 @@ static void trace_packet(M01Trace *trace, int tx, const uint8_t *bytes, size_t l
 {
     char *line = tx ? trace->tx : trace->rx[trace->next];
     if (!tx) trace->next = (trace->next + 1) % 12;
-    int used = snprintf(line, 128, "%.3f %s %s %d", boot_time(), tx ? "TX" : "RX", result, mm);
-    for (size_t i = 0; i < len; ++i)
-        used += snprintf(line + used, 128 - used, " %02X", bytes[i]);
+    const size_t cap = sizeof(trace->tx);
+    int used = snprintf(line, cap, "%.3f %s %s %d", boot_time(), tx ? "TX" : "RX", result, mm);
+    for (size_t i = 0; i < len && used >= 0 && (size_t)used + 3 < cap; ++i)
+        used += snprintf(line + used, cap - used, " %02X", bytes[i]);
     FILE *out = fopen("/tmp/m01_trace.new", "w");
     if (!out) return;
     if (*trace->tx) fprintf(out, "%s\n", trace->tx);

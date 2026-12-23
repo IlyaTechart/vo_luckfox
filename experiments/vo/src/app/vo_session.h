@@ -34,5 +34,5 @@ private:
     std::string rec_dir;       ///< Единый каталог для обоих поставщиков.
     int lock_fd = -1;          ///< Удерживается до выхода всех писателей.
     bool range_started = false; ///< Этому сеансу принадлежит клиент RF.
-    bool fc_started = false;    ///< Этому сеансу принадлежит клиент FC02.
+    bool fc_started = false;    ///< Этому сеансу принадлежит клиент FC03.
 };

@@ -38,7 +38,7 @@ bool VoSession::acquire(const char *lock_path, const char *directory)
             }
         }
     }
-    // fd 3 занят FC02 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
+    // fd 3 занят FC03 после exec. Дескриптор блокировки сохраняет номер во всех трёх процессах.
     lock_fd = fcntl(fd, F_DUPFD_CLOEXEC, 4);
     close(fd);
     if (lock_fd < 0) { perror("duplicate session lock"); return false; }

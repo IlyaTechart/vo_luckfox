@@ -3,6 +3,14 @@
  */
 #pragma once
 #include "../ipc/fc_packet.h"
+#include "../ipc/odometry_packet.h"
+
+/** @brief Передать одно измерение владельцу UART без ожидания.
+ * @param packet Данные VO. @return true, если пакет помещён в сокет. */
+bool fc_send_odometry(const OdometryPacket &packet);
+/** @brief Передать неперекрывающийся интервал движения в корпусе.
+ * @param packet Приращения. @return Пакет помещён в сокет. */
+bool fc_send_delta(const VisionDeltaPacket &packet);
 
 /** @brief Снимок контроллера с признаками совмещения по времени кадра. */
 struct MavState : FcTelemetry {

@@ -21,10 +21,6 @@
 #endif
 #include "phase_masked.h"
 #include "../src/vo_phase/phase_pyramid.h"
-#ifdef VO_FIVE
-#include "../src/vo_phase/five.h"
-static FiveHeight five_history; ///< Завершённые результаты дальномера в ПК-повторе.
-#endif
 #include "phase_size.h"
 #include "phase_profile.h"
 #include "ortho.h"
@@ -238,11 +234,6 @@ static bool apply_setting(const std::string &key, const std::string &value,
 static void emit_csv(const MetricResult &r)
 {
     if (g_min_emit_id >= 0 && r.frame < g_min_emit_id) return;
-#ifdef VO_FIVE
-    if (five_stage>=14)
-        five_push(five_history,r.laser_session,r.t,
-                  !strcmp(r.src,"jc02") && !strcmp(r.reason,"laser_confirmed") ? r.h : NAN);
-#endif
     FrameOptical opt{};
     while (!g_opt_queue.empty() && g_opt_queue.front().first != r.frame) {
         g_opt_queue.pop_front();
@@ -457,23 +448,6 @@ int main(int argc, char **argv)
     }
 
     cv::Mat gray(1080, 1920, CV_8UC1), mid, small, patch;
-    bool packed_five=false;
-#ifdef VO_FIVE
-    double previous_time=NAN;
-    const char *stage=getenv("VO_FIVE_STAGE");
-    if (stage) {
-        if (strspn(stage,"0123456789")!=strlen(stage) || !*stage || strlen(stage)>2 || atoi(stage)>16) return 9;
-        five_stage=atoi(stage);
-    }
-    const char *path=getenv("VO_CROPS");
-    FILE *crops=path ? fopen(path,"rb") : nullptr;
-    if (path && (!crops || !usb_128 || listen_port>0)) return 9;
-    packed_five=crops!=nullptr;
-    if (five_stage && ((usb_128 && !packed_five) || listen_port>0 ||
-        strcmp(mode,"phase") || !phase_pyramid_enabled(gray.size()))) return 9;
-    if (packed_five || five_stage)
-        five_strip.create(5*PHASE_PATCH.height,PHASE_PATCH.width,CV_8UC1);
-#endif
 #ifndef BASE_KLT
     const cv::Size ortho_src_size = phase_source_size(gray.size(), tracker_params()->phase_width);
     const cv::Size regular_size = phase_copy_size(gray.size(), tracker_params()->phase_width);
@@ -548,21 +522,9 @@ int main(int argc, char **argv)
             return 6;
         }
 
-#ifdef VO_FIVE
-        if (five_stage>=14) {
-            five_expansion=five_forecast(five_history,t,t-previous_time);
-            previous_time=t;
-        }
-        if (packed_five) {
-            if (fread(five_strip.data,five_strip.total(),1,crops)!=1) return 9;
-            patch=five_patch(0);
-        } else if (!usb_128 && !five_strip.empty()) {
-            for (int i=0;i<5;i++) gray(PHASE_PATCH+five_offset[i]).copyTo(five_patch(i));
-        }
-#endif
         // Декодируем заранее. План от первого кадра исключает накопление времени ФК и сна.
         // Для VO и датчиков сохраняем исходную t, включая разрывы в записи.
-        if (pc_25fps || (usb_128 && !packed_five)) {
+        if (pc_25fps || usb_128) {
             if (!processed) first_ms = monotonic_ms();
             const double due_ms = first_ms + 40.0 * processed;
             double left_ms;
@@ -621,10 +583,10 @@ int main(int argc, char **argv)
                        gyro && ortho && valid ? roll*rad : NAN, pitch*rad, s.psi, noise},
                       history, emit_csv);
         prof.metric = phase_clock()-stamp;
-        if (pc_25fps || (usb_128 && !packed_five))
+        if (pc_25fps || usb_128)
             fprintf(stderr, "PACE %d %.6f %.6f\n", id, t0 - first_ms, monotonic_ms() - first_ms);
 #ifndef BASE_KLT
-        if (usb_128 && !packed_five) {
+        if (usb_128) {
             // Время всех попыток ФК на экспозиции, включая орто и повторные опоры.
             if (!processed)
                 fprintf(stderr,"PHASE input=%dx%d grid=%dx%d\n",small.cols,small.rows,
@@ -638,9 +600,6 @@ int main(int argc, char **argv)
         processed++;
     }
 
-#ifdef VO_FIVE
-    if (crops && (fgetc(crops)!=EOF || ferror(crops) || fclose(crops))) return 9;
-#endif
     if (gyro) fclose(gyro);
     metric.finish(emit_csv);
 

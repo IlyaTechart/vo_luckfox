@@ -14,6 +14,9 @@ struct MetricPose {
     unsigned epoch=0; ///< Эпоха синхронизации.
     float angles[3]={}; ///< Углы Эйлера вокруг X,Y,Z в радианах, корпус FLU.
     bool valid=false; ///< Есть синхронная поза.
+    double fc_down_m=NAN; ///< Относительная высота контроллера со знаком вниз на экспозиции, м.
+    double heading_offset=NAN; ///< Привязка осей VO к северу для ODOMETRY на этой экспозиции, рад.
+    float response=NAN; ///< Отклик принятой пары орто-ФК для VISION_POSITION_DELTA.
 };
 
 /** @brief Вход одного кадра. fc_m уже привязана к экспозиции и включает высоту установки. */
@@ -35,7 +38,9 @@ struct MetricResult {
     double t = 0, x = 0, y = 0, dist = 0;
     double h = NAN, laser_m = NAN, fc_m = NAN; ///< Масштаб шага и оба кандидата в метрах.
     double laser_vertical_m = NAN; ///< Вертикальная проекция лазера за интервал, м.
-    double laser_zero_m = NAN; ///< Вычитаемая вертикальная дальность в метрах для текущего запуска VO.
+    double laser_zero_m = NAN; ///< Стартовая вертикальная дальность в метрах для текущего запуска VO.
+    bool laser_zero_valid = false; ///< Подтверждение нуля JC02 для передачи.
+    bool grf_confirmed = false; ///< Согласованный шаг GRF-500 без вычитания нуля.
     double recent_laser_m = NAN, frame_fc_m = NAN; ///< Доступные высоты на экспозиции.
     const char *src = "missing", *reason = "initial";
     uint64_t laser_session = 0, laser_seq = 0;
@@ -44,18 +49,24 @@ struct MetricResult {
     double integral_x=0, integral_y=0; ///< Координаты до оценки положения на прямой, м.
     double current_x=0, current_y=0; ///< Координаты до дополнительного сглаживания, м.
     double mean_age_s=0; ///< Вклад скользящего среднего в запаздывание координат, с.
+    double step_x=NAN, step_y=NAN; ///< Измеренный шаг вправо и вперёд до накопления и сглаживания, м.
+    double end_height=NAN; ///< Вертикальная дальность в момент экспозиции, м.
 };
 
 /** @brief Состояние одного маршрута. Единственный владелец — покадровый поток. */
 class MetricTrack {
 public:
     enum Fit { PHASE, KLT, ZNCC }; ///< Оценка положения на прямой по выбранному измерителю.
+    enum HeightMode { LEGACY_JC02, VERIFIED, GRF_ABSOLUTE }; ///< JC02 без выдачи, JC02 с нулём или GRF-500.
+    static constexpr int zero_min_mm = 200, zero_max_mm = 500; ///< Допуск установки на земле, мм.
     /** @param[in] focal_px Фокусное расстояние в пикселях кадра трекера.
      * @param[in] predict_zncc Продлевать метрический трек ZNCC при потере изображения.
      * @param[in] phase Продлевать путь ФК по скорости до короткого разрыва.
-     * @param[in] method Профиль сглаживания координат. */
-    MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false, Fit method = PHASE)
-        : focal(focal_px), predict_loss(predict_zncc), predict_phase(phase), fit(method) {}
+     * @param[in] method Профиль сглаживания координат.
+     * @param[in] height Режим расчёта масштаба и стартовой отметки. */
+    MetricTrack(double focal_px, bool predict_zncc = false, bool phase = false, Fit method = PHASE,
+                HeightMode height = LEGACY_JC02)
+        : focal(focal_px), predict_loss(predict_zncc), predict_phase(phase), height_mode(height), fit(method) {}
     using Writer = void (*)(const MetricResult &);
     /** @brief Добавляет кадр, завершает готовые шаги в порядке экспозиции.
      * @param[in] frame Новый кадр. @param[in] laser История на момент экспозиции.
@@ -89,6 +100,14 @@ private:
     const double focal;
     const bool predict_loss;
     const bool predict_phase; ///< Продлевать координаты и путь ФК при короткой паузе.
+    const HeightMode height_mode; ///< Правило высоты неизменно до конца записи.
+    bool grf_active = false; ///< В текущем сеансе принята серия согласованных дальностей.
+    struct Ground {
+        double t = NAN, m = NAN; ///< Время подтверждения и медиана вертикальной дальности, м.
+        uint64_t session = 0; ///< Сеанс датчика, в котором выполнено подтверждение.
+        unsigned epoch = 0; ///< Эпоха привязки углов при подтверждении.
+    } ground; ///< Ноль для Z хранится отдельно от измерителя высоты для H/f.
+    void check_ground(const M01History &laser, const M01History &vertical, const MetricFrame &frame);
     double last_ok_t = NAN; ///< Время последнего измеренного шага ФК, с.
     double start_t = NAN; ///< Время первой экспозиции текущего маршрута.
     MetricFrame previous{};

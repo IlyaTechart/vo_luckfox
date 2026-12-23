@@ -1,5 +1,5 @@
 /** @file range_service.h
- * @brief Однопоточный приём JC02-1 с повторным открытием UART.
+ * @brief Однопоточный приём JC02-1 или GRF-500 с повторным открытием UART.
  */
 #pragma once
 #include <stdint.h>

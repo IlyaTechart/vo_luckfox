@@ -30,6 +30,18 @@ static double filtered_mm(const M01History *h, size_t i)
     return current.mm + weight * (previous.mm - current.mm);
 }
 
+double m01_exposure_scale(const M01History *h, double t)
+{
+    for (size_t i=1; i<h->count; ++i) {
+        const M01Reading a=h->samples[i-1], b=h->samples[i];
+        if (a.t < t && t <= b.t && compatible(a,b)) {
+            const double u=(t-a.t)/(b.t-a.t);
+            return .001*((1.-u)*filtered_mm(h,i-1)+u*filtered_mm(h,i));
+        }
+    }
+    return NAN;
+}
+
 double m01_recent_scale(const M01History *h, double t)
 {
     if (h->count < 2) return NAN;

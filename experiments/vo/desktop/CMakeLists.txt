@@ -79,13 +79,14 @@ target_link_libraries(imu_geometry_probe ${OpenCV_LIBS})
 
 add_executable(flight_controller ../src/record/record_client.c ../src/app/flight_controller_main.cpp ../src/hw/mavlink_rx.cpp)
 add_executable(mav_sync_test mav_sync_test.cpp ../src/flight_controller/fc_client.cpp
-    ../src/flight_controller/fc_history.cpp)
+    ../src/flight_controller/fc_history.cpp ../src/external_nav/odometry.cpp
+    ../src/vo/metric_track.cpp ../src/hw/m01_scale.c)
 add_dependencies(mav_sync_test flight_controller)
 target_include_directories(mav_sync_test PRIVATE ../src/hw)
 target_link_libraries(mav_sync_test pthread)
 add_test(NAME mav_sync COMMAND mav_sync_test)
 
-add_executable(rangefinder ../src/record/record_client.c ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/range_reset.c ../src/rangefinder/jc02_protocol.c ../src/ipc/range_packet.c)
+add_executable(rangefinder ../src/record/record_client.c ../src/app/rangefinder_main.c ../src/rangefinder/range_preview.c ../src/rangefinder/range_service.c ../src/rangefinder/range_reset.c ../src/rangefinder/jc02_protocol.c ../src/rangefinder/grf500.c ../src/ipc/range_packet.c)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME desktop_camera_timing COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/board_timing_test.py $<TARGET_FILE:vo_desktop>)
@@ -97,6 +98,7 @@ target_link_libraries(range_client_probe PRIVATE pthread m)
 add_dependencies(range_client_probe rangefinder)
 if(Python3_Interpreter_FOUND)
     add_test(NAME range_client_restart COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/range_client_test.py $<TARGET_FILE:range_client_probe>)
+    add_test(NAME grf500_ipc COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/grf500_test.py $<TARGET_FILE:range_client_probe>)
 endif()
 
 add_executable(metric_track_test metric_track_test.cpp ../src/vo/metric_track.cpp ../src/hw/m01_scale.c)
@@ -193,29 +195,10 @@ foreach(t vo_replay_klt vo_replay_ccorr)
 endforeach()
 add_dependencies(vo_replay vo_replay_klt vo_replay_ccorr)
 target_sources(vo_replay PRIVATE ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
-target_compile_definitions(vo_replay PRIVATE VO_MULTI_REPLAY VO_FIVE)
+target_compile_definitions(vo_replay PRIVATE VO_MULTI_REPLAY)
 
 add_executable(ortho_motion_test ortho_motion_test.cpp
     ${SRC}/vo_klt/ortho_lk.cpp ${SRC}/vo_ccorr/ortho_zncc.cpp)
 target_include_directories(ortho_motion_test PRIVATE ${SRC}/vo ${SRC}/vo_phase ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(ortho_motion_test PRIVATE ${OpenCV_LIBS})
 add_test(NAME ortho_motion COMMAND ortho_motion_test)
-
-# Песочница оценки локальных сдвигов в горизонтальной плоскости.
-add_executable(five_test ../research/five_test.cpp)
-target_include_directories(five_test PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(five_test ${OpenCV_LIBS})
-add_test(NAME five_fit COMMAND five_test)
-
-add_executable(five_check_test ../research/check_test.cpp ${SRC}/vo_klt/lens.cpp)
-target_include_directories(five_check_test PRIVATE ${SRC}/vo ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(five_check_test ${OpenCV_LIBS})
-add_test(NAME five_check COMMAND five_check_test)
-
-add_executable(five_height_test ../research/height_test.cpp)
-add_test(NAME five_height COMMAND five_height_test)
-
-add_executable(peak_probe ../research/peak_probe.cpp ${SRC}/vo_phase/ortho.cpp ${SRC}/vo_klt/lens.cpp)
-target_compile_definitions(peak_probe PRIVATE VO_PHASE_ORTHO VO_PEAK_PROBE)
-target_include_directories(peak_probe PRIVATE ${SRC}/vo_phase ${SRC}/vo ${SRC}/hw ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(peak_probe PRIVATE ${OpenCV_LIBS})

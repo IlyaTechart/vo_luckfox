@@ -13,9 +13,6 @@ struct ImuSample;
 
 /** @brief Результат одной пары кадров. */
 struct MaskedPhaseResult {
-#ifdef VO_PEAK_PROBE
-    double fine_weight=1; ///< Вес локального измерения в отдельной сборке для ПК.
-#endif
     cv::Point2d delta = {0,0};  ///< Сдвиг текстуры в пикселях исходного кадра.
     double min_response = std::numeric_limits<double>::quiet_NaN(); ///< Порог отклика на этой паре, NaN без измерения.
     double response = 0;        ///< Высота нормированного корреляционного пика.

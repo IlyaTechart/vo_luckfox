@@ -38,10 +38,6 @@ void tracker_set_focal(double f) { focal = f; }
 
 static MaskedPhaseState phase_state; ///< Предыдущая малая копия; полного дополнительного кадра нет.
 #ifdef VO_PHASE_PYRAMID
-#ifdef VO_FIVE
-#include "five.h"
-static FiveHistory sides; ///< Исследовательский повтор на ПК, одна камера.
-#endif
 static PhasePyramid pyramid; ///< Только соседняя пара, в кольцо старых опор не входит.
 #endif
 
@@ -102,9 +98,6 @@ static void discard_reference(void)
 {
 #ifdef VO_PHASE_PYRAMID
     pyramid.previous.release();
-#ifdef VO_FIVE
-    sides.left[0].release();
-#endif
 #endif
     tilt_filter = TiltFilter{};
     st.vx=st.vy=st.vth=0;
@@ -310,29 +303,8 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
     // Уточняем после выбора опоры, до обновления скорости и координат.
     if (phase_pyramid_enabled(full) && patch.size()==PHASE_PATCH.size() && patch.type()==CV_8UC1) {
         const auto begin=cv::getTickCount();
-        if (valid_imu && result.accepted && !recovered && span==1) {
-#ifdef VO_FIVE
-            const cv::Point2d coarse=result.delta;
-            const bool center=phase_refine(pyramid,patch,spot,previous_r,phase_state.previous_r,focal,result);
-            if (!five_strip.empty() && !sides.left[0].empty())
-                five_update(sides,spot,previous_r,phase_state.previous_r,focal,coarse,center,result);
-#else
+        if (valid_imu && result.accepted && !recovered && span==1)
             phase_refine(pyramid,patch,spot,previous_r,phase_state.previous_r,focal,result);
-#endif
-        }
-#ifdef VO_FIVE
-        if (!five_strip.empty()) {
-            for (int i=0;i<5;i++) {
-                const cv::Mat field=five_patch(i);
-                field(PHASE_CENTER).copyTo(sides.left[i]);
-                if (five_stage>=11) {
-                    field(cv::Rect(28,68,24,20)).copyTo(sides.check[i][0]);
-                    field(cv::Rect(132,68,24,20)).copyTo(sides.check[i][1]);
-                }
-            }
-            sides.spot=spot;
-        }
-#endif
         patch(PHASE_CENTER).copyTo(pyramid.previous);
         pyramid.spot=spot;
         const double extra=(cv::getTickCount()-begin)*1000/cv::getTickFrequency();
@@ -341,9 +313,6 @@ static void update_phase(const cv::Mat &gray, cv::Size full, double t, const Imu
     } else {
         // Пакеты без центра нельзя связывать с более старым окном.
         pyramid.previous.release();
-#ifdef VO_FIVE
-        sides.left[0].release();
-#endif
     }
 #else
     (void)patch;

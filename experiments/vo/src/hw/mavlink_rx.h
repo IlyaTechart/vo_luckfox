@@ -5,6 +5,7 @@
  * Вызывающий поток читает порт и разбирает пакеты (проверка контрольной суммы CRC-16/X.25 с «солью» CRC_EXTRA типа
  * сообщения). Берутся сообщения:
  *  - ATTITUDE (30)            — крен, тангаж, курс, рад;
+ *  - EKF_STATUS_REPORT (193)  — готовность оценки ориентации для привязки VO;
  *  - GLOBAL_POSITION_INT (33) — широта/долгота, высота над морем и над точкой взлёта, курс, скорость;
  *  - VFR_HUD (74)             — высота, воздушная и путевая скорость, вертикальная скорость;
  *  - GPS_RAW_INT (24)         — «сырой» GPS: тип решения (fix), спутники;
@@ -20,6 +21,7 @@
 #include <stdint.h>
 
 #include "../ipc/fc_packet.h"
+#include "../ipc/odometry_packet.h"
 
 /**
  * @brief Открыть порт и подготовить его к вызовам mav_poll.
@@ -59,9 +61,17 @@ void mav_signs_from_cfg(const char *cfg_path);
 void mav_get(FcTelemetry *out);
 
 /** @brief Обрабатывает доступные байты и обслуживает таймеры MAVLink в вызывающем потоке.
- * @param[in] timeout_ms Максимальное ожидание UART, мс. @return 0 при работе, -1 при потере порта.
+ * @param[in] timeout_ms Максимальное ожидание UART, мс.
+ * @param[in] wake_fd Сокет входящих решений VO или -1. @return 0 при работе, -1 при потере порта.
  */
-int mav_poll(int timeout_ms);
+int mav_poll(int timeout_ms,int wake_fd=-1);
+
+/** @brief Передать свежее измерение через уже открытый UART. Только поток mav_poll.
+ * @param packet Измерение экспозиции и её эпоха. @return Принято к отправке. */
+bool mav_send_odometry(const OdometryPacket &packet);
+/** @brief Передать VISION_POSITION_DELTA через UART с теми же проверками времени.
+ * @param packet Измерение в осях корпуса. @return Принято к отправке. */
+bool mav_send_delta(const VisionDeltaPacket &packet);
 /** @brief Вызывает функцию для каждого обработанного сообщения в потоке приёма.
  * @param[in] callback Получает снимок и монотонную метку; NULL отключает публикации.
  */

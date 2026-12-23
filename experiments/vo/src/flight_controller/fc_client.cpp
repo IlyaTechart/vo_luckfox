@@ -1,5 +1,5 @@
 /** @file fc_client.cpp
- * @brief Получение FC02 через закрытую пару Unix-сокетов и привязка измерений к кадрам камеры.
+ * @brief Получение FC03 через закрытую пару Unix-сокетов и привязка измерений к кадрам камеры.
  */
 #include "../record/record_ipc.h"
 #include "fc_history.h"
@@ -20,6 +20,31 @@
 static pthread_t worker; ///< Единственный поток чтения сокета и контроля процесса.
 static bool started; ///< Меняет только вызывающий поток fc_start/fc_stop.
 static std::atomic<bool> stopping; ///< Запрос завершения потока IPC.
+static pthread_mutex_t output_lock=PTHREAD_MUTEX_INITIALIZER; ///< Защита от переиспользования fd при перезапуске.
+static int output_fd=-1; ///< Живой конец пары до закрытия процессом наблюдения.
+
+/** @brief Неблокирующая отправка одного решения в процесс UART.
+ * @param packet Данные решения. @return Записан весь пакет. */
+template<typename Packet> static bool send_solution(const Packet &packet)
+{
+    if (pthread_mutex_trylock(&output_lock)) return false;
+    const bool sent=output_fd>=0 && !stopping.load() &&
+        send(output_fd,&packet,sizeof(packet),MSG_DONTWAIT|MSG_NOSIGNAL)==sizeof(packet);
+    pthread_mutex_unlock(&output_lock);
+    return sent;
+}
+
+bool fc_send_odometry(const OdometryPacket &packet) { return send_solution(packet); }
+bool fc_send_delta(const VisionDeltaPacket &packet) { return send_solution(packet); }
+
+/** @brief Сменить дескриптор до начала приёма или перед закрытием.
+ * @param fd Сокет или -1 для запрета передачи. */
+static void select_output(int fd)
+{
+    pthread_mutex_lock(&output_lock);
+    output_fd=fd;
+    pthread_mutex_unlock(&output_lock);
+}
 static int lease; ///< Дескриптор сеанса, принадлежит вызывающему до fc_stop.
 static std::string executable, uart, speed, roll, pitch, directory;
 
@@ -84,7 +109,11 @@ static void *supervise(void *unused)
         if (!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair)) {
             pid_t child=launch(pair[1],epoch);
             close(pair[1]);
-            if (child>0) receive(pair[0],epoch);
+            if (child>0) {
+                select_output(pair[0]);
+                receive(pair[0],epoch);
+                select_output(-1);
+            }
             fc_history_reset();
             close(pair[0]); // EOF позволяет поставщику закончить запись даже при гибели vo.
             if (child>0) {

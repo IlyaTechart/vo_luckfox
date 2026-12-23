@@ -309,17 +309,6 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
         y=(y%spectrum.rows+spectrum.rows)%spectrum.rows;
         return spectrum.at<float>(y,x);
     };
-#ifdef VO_PEAK_PROBE
-    if (fine) {
-        // При дробном сдвиге часть отклика переходит к соседям даже без шума.
-        double energy=0;
-        for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) {
-            const double v=value(where.x+i,where.y+j);
-            energy+=v*v;
-        }
-        result.fine_weight=sqrt(energy);
-    }
-#endif
     for (int axis=0;axis<2;axis++) {
         double left=axis ? value(where.x,where.y-1) : value(where.x-1,where.y);
         double right=axis ? value(where.x,where.y+1) : value(where.x+1,where.y);
@@ -351,6 +340,17 @@ static void phase_correlate(const cv::Mat &previous, const cv::Mat &current,
 }
 
 #ifdef VO_PHASE_ORTHO
+/** @brief Перенести точку матрицы на горизонтальную плоскость в системе опоры.
+ * @param rot Матрица из камеры в горизонтальные оси. @param p Точка исходника.
+ * @return Луч в долях высоты. */
+static cv::Point2d phase_horizontal_ray(cv::Matx33d rot, cv::Point2d p)
+{
+    const cv::Point2d u=klt_lens_ray(phase_ortho_lens,p);
+    const cv::Vec3d q=rot*cv::Vec3d(u.x,u.y,1);
+    if (!(q[2]>1e-5)) return {NAN,NAN};
+    return {q[0]/q[2],q[1]/q[2]};
+}
+
 /** @brief Сопоставить резкость по одной оси на соседних кадрах.
  * @param a Первое окно. @param b Второе окно. @param h Смещение на один пиксель.
  * @return Отношение меньшего градиента к большему, ноль для пустых окон. */
@@ -361,10 +361,6 @@ static double phase_sharpness_ratio(const cv::Mat &a,const cv::Mat &b,cv::Point 
     const double y=cv::norm(b(r),b(r+h),cv::NORM_L2);
     return std::min(x,y)/std::max(1e-6,std::max(x,y));
 }
-
-#ifdef VO_FIVE
-#include "five.inc"
-#endif
 
 bool phase_refine(PhasePyramid &state, const cv::Mat &patch, cv::Rect spot,
                   cv::Matx33d a, cv::Matx33d b, double focal, MaskedPhaseResult &result)

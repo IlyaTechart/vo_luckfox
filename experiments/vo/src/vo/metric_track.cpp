@@ -52,6 +52,37 @@ M01History MetricTrack::project(const M01History &laser, const MetricFrame &fram
     return vertical;
 }
 
+/** @brief Подтвердить площадку только на старте по независимым пакетам дальномера.
+ * @param laser История дальностей вдоль луча. @param vertical Те же ответы с учётом наклона.
+ * @param frame Экспозиция, на которой уже доступна вся серия.
+ */
+void MetricTrack::check_ground(const M01History &laser, const M01History &vertical, const MetricFrame &frame)
+{
+    constexpr size_t count = 5;
+    if (ground.epoch != frame.fc_epoch || !vertical.count ||
+        vertical.samples[vertical.count-1].session != ground.session) ground = {};
+    // Измерение в воздухе или после позднего перезапуска не может заменить площадку.
+    if (std::isfinite(ground.m) || frame.t-start_t > 5 || vertical.count < count) return;
+    const size_t first = vertical.count-count;
+    const auto *v = vertical.samples+first;
+    const auto &last = v[count-1];
+    if (!last.session || !(v[0].t >= start_t && last.t <= frame.t &&
+        frame.t-last.t <= .2 && last.t-v[0].t >= .35)) return;
+    int mm[count];
+    for (size_t i=0; i<count; ++i) {
+        const int raw = laser.samples[first+i].mm;
+        // Не принимаем дальнюю стену за землю при большом наклоне.
+        if (v[i].session != last.session || v[i].mm < zero_min_mm || v[i].mm > zero_max_mm ||
+            raw < zero_min_mm || v[i].mm < .95*raw) return;
+        if (i && (v[i].seq != v[i-1].seq+1 || !(v[i].t-v[i-1].t >= .06 &&
+                                               v[i].t-v[i-1].t <= .6))) return;
+        mm[i] = v[i].mm;
+    }
+    std::sort(mm,mm+count);
+    if (mm[count-1]-mm[0] <= 100)
+        ground = {frame.t, mm[count/2]*.001, last.session, frame.fc_epoch};
+}
+
 void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writer writer)
 {
     if (have_previous && !(frame.t > previous.t)) {
@@ -93,6 +124,7 @@ void MetricTrack::update(const MetricFrame &frame, const M01History &laser, Writ
     pending.push_back({frame,have_previous ? previous.t : frame.t,dx,dy,fc,m01_recent_scale(&laser,frame.t),skip,
                        offset_x,offset_y,have_previous && previous.fc_epoch == frame.fc_epoch});
     const auto vertical = project(laser, frame);
+    if (height_mode == VERIFIED) check_ground(laser,vertical,frame);
     previous = frame;
     have_previous = true;
     resolve(laser,vertical,frame.t,false,writer);
@@ -106,8 +138,30 @@ void MetricTrack::finish(Writer writer)
     measured.clear();
     last_ok_t = NAN;
     tilts.clear();
+    ground = {};
+    grf_active = total.grf_confirmed = false;
+    total.laser_zero_valid = false;
     total.laser_zero_m = NAN;
     height_bias = NAN;
+}
+
+/** @brief Проверить непрерывность потока GRF-500 до правой границы шага.
+ * @param vertical История проекций луча. @param end Индекс завершающего ответа.
+ * @param acquiring При первом захвате нужны три согласованных ответа, затем достаточно пары.
+ * @return Пригодность серии, без использования более поздних ответов.
+ */
+static bool grf_series(const M01History &vertical, size_t end, bool acquiring)
+{
+    const size_t pairs = acquiring ? 2 : 1;
+    if (end < pairs) return false;
+    for (size_t i=end-pairs+1; i<=end; ++i) {
+        const auto &a=vertical.samples[i-1], &b=vertical.samples[i];
+        if (!a.session || b.session!=a.session || b.seq!=a.seq+1 ||
+            !(b.t-a.t>=.06 && b.t-a.t<=.6) || a.mm<200 || b.mm<200) return false;
+    }
+    // Не принимаем за опору одиночный блик. Проверка скачков совпадает с расчётом масштаба.
+    return !acquiring || std::isfinite(m01_interval_scale(&vertical,vertical.samples[end-pairs].t,
+                                                         vertical.samples[end].t));
 }
 
 /** @brief Завершает шаги ровно один раз. Для интерполяции необходим ответ до начала шага.
@@ -142,23 +196,50 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         total.reason = s.skip;
         const auto *sample = right ? right : left;
         const bool first = s.frame.t == start_t;
-        if (!s.same_epoch || (sample && total.laser_session != sample->session)) height_bias = NAN;
+        if (!s.same_epoch || (sample && total.laser_session != sample->session)) {
+            height_bias = NAN;
+            grf_active = false;
+        }
         total.laser_session = sample ? sample->session : 0;
         total.laser_seq = sample ? sample->seq : 0;
         double measured_distance = NAN;
-        // Ноль фиксируется один раз, даже если трекер ещё ищет опору.
-        if (std::isfinite(total.laser_vertical_m) && !std::isfinite(total.laser_zero_m)) {
+        const bool grf = height_mode == GRF_ABSOLUTE;
+        if (grf) {
+            // Каждое решение относится к своей паре, даже если ответ закрыл сразу пять кадров.
+            grf_active = s.same_epoch && left && right && left->session == right->session &&
+                grf_series(vertical, right-laser.samples, !grf_active);
+            total.grf_confirmed = grf_active && std::isfinite(total.laser_vertical_m);
+            if (!grf_active) {
+                height_bias = NAN;
+                measured.clear();
+                last_ok_t = NAN;
+            }
+        } else if (height_mode == VERIFIED) {
+            // Подтверждение не распространяем назад на шаги из очереди.
+            total.laser_zero_valid = std::isfinite(ground.m) && s.begin >= ground.t &&
+                s.same_epoch && s.frame.fc_epoch == ground.epoch && total.laser_session == ground.session;
+            total.laser_zero_m = total.laser_zero_valid ? ground.m : NAN;
+        } else if (std::isfinite(total.laser_vertical_m) && !std::isfinite(total.laser_zero_m)) {
+            // Совместимость с прежними записями JC02 без выдачи ODOMETRY.
             if (s.frame.t - start_t <= M01_MAX_GAP_S)
                 total.laser_zero_m = total.laser_vertical_m;
             else if (std::isfinite(s.fc_m))
                 // Дальномер заработал позже: сохраняем уже набранную по ФК высоту.
                 total.laser_zero_m = total.laser_vertical_m - s.fc_m;
         }
-        if (std::isfinite(total.laser_vertical_m) && std::isfinite(total.laser_zero_m)) {
-            total.h = std::max(0.0, total.laser_vertical_m - total.laser_zero_m);
+        const bool use_laser = grf ? total.grf_confirmed : std::isfinite(total.laser_vertical_m) &&
+                               (height_mode == VERIFIED || std::isfinite(total.laser_zero_m));
+        if (grf && !grf_active) {
+            // До захвата масштаба не накапливаем путь по резервной высоте контроллера.
+            if (!s.skip) total.reason = "grf_wait";
+        } else if (use_laser) {
+            // Масштаб изображения зависит от расстояния до поверхности даже при неизвестном нуле.
+            total.h = height_mode != LEGACY_JC02 ? total.laser_vertical_m :
+                      std::max(0.0, total.laser_vertical_m - total.laser_zero_m);
             total.src = "jc02";
-            if (!s.skip) total.reason = "laser_confirmed";
-        } else if (first && sample && sample->mm > 0 &&
+            if (!s.skip) total.reason = height_mode == VERIFIED && !total.laser_zero_valid ?
+                                       "laser_no_zero" : "laser_confirmed";
+        } else if (height_mode == LEGACY_JC02 && first && sample && sample->mm > 0 &&
                    sample->t <= start_t && start_t - sample->t <= M01_MAX_GAP_S) {
             // Стартовая отметка. Постоянное смещение фиксируем только по подтверждённой паре.
             total.h = 0;
@@ -174,7 +255,7 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         }
         // При отказе JC02 используем изменение высоты ФК от последнего совместного замера.
         if (predict_phase && !s.skip && s.frame.mode == TM_OK && std::isfinite(s.fc_m)) {
-            if (std::isfinite(total.laser_vertical_m) && std::isfinite(total.laser_zero_m))
+            if (use_laser)
                 height_bias = total.h-s.fc_m;
             else if (!closing && left && right && total.h > 0.1 && std::isfinite(height_bias)) {
                 total.h = std::max(0.1, s.fc_m+height_bias);
@@ -183,9 +264,14 @@ void MetricTrack::resolve(const M01History &laser, const M01History &vertical, d
         }
         total.x = raw_x;
         total.y = raw_y;
+        total.step_x=total.step_y=total.end_height=NAN;
         if (!s.skip && std::isfinite(total.h)) {
             const double k = total.h / focal;
             const double dx = s.dx*k-s.offset_x, dy = s.dy*k-s.offset_y;
+            total.step_x=dx;
+            total.step_y=dy;
+            if (s.frame.pose.valid && std::isfinite(s.frame.pose.response))
+                total.end_height=m01_exposure_scale(&vertical,s.frame.t);
             total.x += dx;
             total.y += dy;
             measured_distance = std::hypot(dx,dy);

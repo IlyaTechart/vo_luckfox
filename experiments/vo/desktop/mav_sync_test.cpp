@@ -1,8 +1,9 @@
 /** @file mav_sync_test.cpp
- * @brief Проверка TIMESYNC на ПК: фильтр и настоящий поток MAVLink через псевдо-UART.
+ * @brief Проверка TIMESYNC и ODOMETRY на ПК и Zero: фильтр и настоящий поток MAVLink через псевдо-UART.
  * Запуск: desktop/build/mav_sync_test. Плата не нужна.
  */
 #include "../src/flight_controller/fc_client.h"
+#include "../src/external_nav/odometry.h"
 #include <stdio.h>
 #include <string>
 #include <sys/file.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <vector>
+#include <algorithm>
 
 /** @brief Завершить проверку при нарушении условия. @param ok условие @param msg описание. */
 static void check(bool ok,const char *msg) { if (!ok) { fprintf(stderr,"FAIL %s\n",msg); exit(1); } }
@@ -29,9 +31,436 @@ static void send_packet(int fd,int id,int extra,const void *p,int n,int comp=1)
     f[n+10]=c; f[n+11]=c>>8;
     check(write(fd,f,n+12)==n+12,"UART write");
 }
+/** @brief Проверить старт после DCM, привязку осей и сохранение угла при смене источника XY. */
+static void check_heading()
+{
+    constexpr double rad=M_PI/180.;
+    MavState m{};
+    m.att_alignment=2;
+    m.sync_valid=1;
+    m.sync_epoch=7;
+    OdometryHeading h{};
+    // Данные неподвижного стенда могут сначала показывать готовность без готового курса.
+    for (int i=0;i<=150;++i) {
+        const double t=10+i*.04;
+        m.att_used_boot_s=t;
+        m.t_ekf=t;
+        m.ekf_flags=i<65 ? 1024 : 167;
+        m.yaw=i<100 ? 0 : 90*rad;
+        const auto pose=odometry_pose(h,m,t,15*rad,5*rad);
+        check(pose.valid==(i==150),"wait for stable EKF after yaw alignment");
+    }
+    check(fabs(h.offset/rad-80)<1.e-4,"offset includes gyro correction");
+    m.ekf_flags=831;
+    m.yaw=125*rad;
+    m.att_used_boot_s=16.04;
+    auto pose=odometry_pose(h,m,16.04,45*rad,5*rad);
+    check(pose.valid && fabs(-pose.angles[2]/rad-120)<1.e-4,"fixed alignment despite yaw difference");
+    m.t_ekf=11;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"stale EKF");
+    m.t_ekf=16;
+    m.ekf_flags=1025;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"uninitialized EKF despite attitude flag");
+    m.ekf_flags=0;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"no EKF attitude");
+    m.ekf_flags=167;
+    check(odometry_pose(h,m,16.04,0,0).valid && fabs(h.offset/rad-80)<1.e-4,"keep offset after gap");
+    ++m.sync_epoch;
+    check(!odometry_pose(h,m,16.04,0,0).valid && !std::isfinite(h.offset),"new FC epoch");
+    for (int i=0;i<=50;++i) {
+        const double t=17+i*.04;
+        m.t_ekf=m.att_used_boot_s=t;
+        m.yaw=(i%2 ? 179.5 : -179.5)*rad;
+        pose=odometry_pose(h,m,t,0,0);
+    }
+    check(pose.valid && fabs(h.offset/rad+179.5)<1.e-4,"stable across +/-180 degrees");
+}
+
+/** @brief Проверить координаты, поворот, отбраковку и байты на виртуальном UART.
+ * @param fd Главная сторона PTY. @param epoch Эпоха часов.
+ * @param bytes Остаток входящего потока MAVLink. */
+static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+{
+    OdometryState s{};
+    MetricResult r{};
+    MavState mav{};
+    OdometryHeading heading{};
+    mav.ekf_flags=167;
+    mav.sync_valid=1;
+    mav.sync_epoch=epoch;
+    mav.att_alignment=2;
+    mav.att_used_boot_s=10;
+    for (int i=0;i<=50;++i) {
+        mav.t_ekf=mav.att_used_boot_s=8+.04*i;
+        r.pose=odometry_pose(heading,mav,mav.t_ekf,0,0);
+    }
+    check(r.pose.valid,"ready at north");
+    check(!odometry_pose(heading,mav,10.1,0,0).valid,"old attitude");
+    mav.sync_valid=0;
+    check(!odometry_pose(heading,mav,10,0,0).valid,"no TIMESYNC");
+    mav.sync_valid=1;
+    r.pose=odometry_pose(heading,mav,10,1.67079633,.1);
+    r.measured=true;
+    r.reason="laser_confirmed";
+    r.mode=TM_OK;
+    r.laser_zero_valid=true;
+    r.laser_zero_m=.3;
+    OdometryPacket p{};
+    const double start=now()-.14;
+    for (int i=0;i<4;++i) {
+        double t=i*.04;
+        r.t=start+t;
+        r.current_x=3+4*t;
+        r.current_y=1+2*t;
+        r.h=r.laser_vertical_m=2.3+.5*t;
+        check(odometry_step(s,r,p)==(i>=2),"velocity warmup");
+    }
+    check(fabs(p.velocity[0]-4)<1e-5 && fabs(p.velocity[1]+2)<1e-5 &&
+          fabs(p.velocity[2]+.5)<1e-5,"FRD velocity after 90 deg right turn");
+    check(fabs(p.xyz[0]-1.24)<1e-5 && fabs(p.xyz[1]-3.48)<1e-5 &&
+          fabs(p.xyz[2]+2.06)<1e-5 && fabs(p.q[0]-.70710678)<1e-5 &&
+          fabs(p.q[3]-.70710678)<1e-5,"local FRD pose");
+    for (int i=0;i<12;++i) {
+        auto bad=r;
+        auto history=s;
+        bad.t+=.04;
+        if (i==0) bad.mode=TM_LOST;
+        if (i==1) bad.mode=TM_PRED;
+        if (i==2) bad.reason="laser_unavailable";
+        if (i==3) bad.measured=false;
+        if (i==4) bad.pose.valid=false;
+        if (i==5) bad.h=0;
+        if (i==6) bad.t+=.25;
+        if (i==7) ++bad.pose.epoch;
+        if (i==8) bad.laser_zero_valid=false;
+        if (i==9) bad.laser_zero_m=NAN;
+        if (i==10) { bad.laser_zero_m=94.534; bad.laser_vertical_m=97; }
+        if (i==11) bad.laser_vertical_m=.49;
+        OdometryPacket unused{};
+        check(!odometry_step(history,bad,unused) && history.count<=1,"invalid sample resets velocity");
+    }
+    // Рельеф меняет H, но при неизменной высоте контроллера Z и Vz должны остаться постоянными.
+    {
+        MavState fc=mav;
+        fc.t_pos=9.99;
+        fc.pos_alignment=1;
+        fc.pos_used_boot_s=9.95;
+        fc.alt_rel=-.75;
+        auto grf=r;
+        grf.laser_zero_valid=false;
+        grf.laser_zero_m=NAN;
+        grf.grf_confirmed=true;
+        grf.laser_session=7;
+        OdometryState history{};
+        OdometryPacket packet{};
+        for (int i=0;i<4;++i) {
+            grf.t=10+i*.04;
+            fc.att_used_boot_s=grf.t;
+            grf.pose=odometry_pose(heading,fc,grf.t,0,0);
+            grf.h=grf.laser_vertical_m=1.7+i*.03;
+            check(odometry_step(history,grf,packet)==(i>=2),"GRF no zero");
+        }
+        check(fabs(packet.xyz[2]-.75)<1e-5 && fabs(packet.velocity[2])<1e-5,"GRF terrain");
+        for (int i=0;i<3;++i) {
+            auto bad=fc;
+            if (i==0) bad.pos_used_boot_s=9.8;
+            if (i==1) bad.pos_alignment=3;
+            if (i==2) bad.alt_rel=NAN;
+            grf.t=10.16;
+            grf.pose=odometry_pose(heading,bad,grf.t,0,0);
+            check(grf.pose.valid && !odometry_step(history,grf,packet) && !history.count,
+                  "GRF needs fresh relative altitude");
+        }
+    }
+    // Проверяем знаки по отдельности. Положительный поворот на 30° вокруг X или Y.
+    for (int axis=0;axis<2;++axis) {
+        mav.roll=axis==0 ? .52359878f : 0;
+        mav.pitch=axis==1 ? .52359878f : 0;
+        auto tilted=r;
+        tilted.pose=odometry_pose(heading,mav,10,0,0);
+        tilted.t+=.04;
+        auto history=s;
+        OdometryPacket turn{};
+        check(odometry_step(history,tilted,turn) && fabs(turn.q[0]-.96592583)<1e-5 &&
+              fabs(turn.q[1+axis]-.25881905)<1e-5,"roll and pitch FRD signs");
+    }
+    // Ошибки доставляем отдельно, чтобы их проверил сам процесс-владелец UART.
+    for (int i=0;i<5;++i) {
+        auto bad=p;
+        if (i==0) bad.us-=300000;
+        if (i==1) bad.us+=1000000;
+        if (i==2) ++bad.epoch;
+        if (i==3) bad.q[1]=1;
+        if (i==4) bad.velocity[0]=NAN;
+        check(fc_send_odometry(bad),"IPC reject test");
+        usleep(10000);
+    }
+    check(fc_send_odometry(p),"IPC odometry");
+    usleep(15000);
+    check(fc_send_odometry(p),"IPC duplicate");
+    unsigned seen=0;
+    const double deadline=now()+.18;
+    while (now()<deadline) {
+        uint8_t data[512];
+        int n=read(fd,data,sizeof(data));
+        if (n>0) bytes.insert(bytes.end(),data,data+n);
+        while (bytes.size()>=12) {
+            check(bytes[0]==253,"MAVLink 2 header");
+            const size_t len=bytes[1]+12;
+            if (bytes.size()<len) break;
+            if (bytes[7]==75 && bytes[8]==1) {
+                check(len==244 && bytes[5]==1 && bytes[6]==197 && !bytes[9],"ODOMETRY header");
+                uint16_t c=65535;
+                for (size_t i=1;i<len-2;++i) c=crc(c,bytes[i]);
+                c=crc(c,91);
+                check(bytes[len-2]==(c&255) && bytes[len-1]==(c>>8),"ODOMETRY CRC");
+                const uint8_t *b=bytes.data()+10;
+                check(!memcmp(b,&p.us,8) && !memcmp(b+8,p.xyz,12) && !memcmp(b+20,p.q,16) &&
+                      !memcmp(b+36,p.velocity,12) && b[228]==20 && b[229]==12 && b[230]==p.reset &&
+                      b[231]==2,"ODOMETRY payload");
+                if (getenv("VO_DUMP_ODOMETRY")) {
+                    printf("ODOM_HEX ");
+                    for (size_t i=0;i<len;++i) printf("%02x",bytes[i]);
+                    puts("");
+                }
+                ++seen;
+            }
+            bytes.erase(bytes.begin(),bytes.begin()+len);
+        }
+        usleep(1000);
+    }
+    check(seen==1,"only one valid ODOMETRY");
+    puts("PASS: MetricResult -> ODM1 -> flight_controller -> MAVLink 331 on PTY");
+}
+/** @brief Проверить относительные шаги без начального курса, знаки FRD и сбросы. */
+static void check_body()
+{
+    BodyDelta s{};
+    VisionDeltaPacket p{};
+    MavState m{};
+    m.sync_valid=m.att_alignment=1;
+    m.ekf_flags=1;
+    m.yaw=NAN; // В передатчике приращений глобальный курс не нужен.
+    MetricResult r{};
+    r.laser_session=1;
+    r.grf_confirmed=r.measured=true;
+    r.reason="laser_confirmed";
+    r.mode=TM_OK;
+    r.laser_vertical_m=r.h=r.end_height=1.5;
+    r.step_x=r.step_y=0;
+    r.t=10;
+    auto add=[&](double deg) {
+        r.t+=.04;
+        m.att_used_boot_s=m.t_ekf=r.t;
+        r.pose=body_pose(m,r.t,deg*M_PI/180.,.8f);
+        body_delta_add(s,r);
+    };
+    add(179);
+    check(!body_delta_take(s,p),"first exposure is origin");
+    r.step_y=-1;
+    add(180);
+    r.step_y=0;
+    r.end_height=1.6;
+    add(-179);
+    check(body_delta_take(s,p) && p.dt_us==80000 && fabs(p.angle[2]-2*M_PI/180.)<1e-5 &&
+          fabs(p.position[0]-cos(M_PI/180.))<1e-5 && fabs(p.position[1]+sin(M_PI/180.))<1e-5 &&
+          fabs(p.position[2]+.1)<1e-5,"turn across north, current FRD and climb");
+    check(!body_delta_take(s,p),"no double integration");
+    add(0);
+    check(!body_delta_take(s,p),"abrupt orientation reset");
+    for (int i=0;i<8;++i) {
+        auto bad=r;
+        bad.t+=.04;
+        if (i==0) bad.measured=false;
+        if (i==1) bad.mode=TM_PRED;
+        if (i==2) bad.step_x=NAN;
+        if (i==3) ++bad.pose.epoch;
+        if (i==4) ++bad.laser_session;
+        if (i==5) bad.reason="laser_rejected";
+        if (i==6) bad.t+=.3;
+        if (i==7) bad.pose.valid=false;
+        auto h=s;
+        body_delta_add(h,bad);
+        check(!body_delta_take(h,p),"no bridge across invalid interval");
+    }
+    m.roll=.1;
+    r.step_x=.2;
+    add(0);
+    check(body_delta_take(s,p) && fabs(p.angle[0]-.1)<1e-6 &&
+          fabs(p.position[1]-.2*cos(.1))<1e-6 && fabs(p.position[2]+.2*sin(.1))<1e-6,
+          "right step with roll");
+    // Один и тот же физический шаг при произвольном выборе осей локального трека.
+    m.roll=0;
+    m.pitch=.15;
+    for (double deg : {0.,90.,-110.}) {
+        s={};
+        add(deg);
+        const double a=deg*M_PI/180.;
+        r.step_x=.3*std::sin(a)+.1*std::cos(a);
+        r.step_y=.3*std::cos(a)-.1*std::sin(a);
+        add(deg);
+        check(body_delta_take(s,p) && fabs(p.position[0]-.3*cos(.15))<1e-6 &&
+              fabs(p.position[1]-.1)<1e-6 && fabs(p.position[2]-.3*sin(.15))<1e-6,
+              "same FRD delta for any local heading with pitch");
+    }
+    check(!body_pose(m,r.t+.1,0,1).valid,"reject stale attitude");
+    m.ekf_flags=1024;
+    check(!body_pose(m,r.t,0,1).valid,"reject uninitialized attitude");
+}
+
+static BodyDelta stream_delta{}; ///< Накопление шагов в тесте корпуса.
+static OdometryState stream_history{}; ///< История скорости тестового трека.
+static OdometryPacket stream_packet{}; ///< Последняя поза в выдаче одного лазерного ответа.
+static bool stream_ready; ///< Последняя поза пригодна.
+
+/** @brief Передать на выход тот же отложенный результат, что получает бортовой VO.
+ * @param r Решение с меткой экспозиции. */
+static void collect_step(const MetricResult &r)
+{
+    if (std::isfinite(r.pose.response)) body_delta_add(stream_delta,r);
+    else stream_ready=odometry_step(stream_history,r,stream_packet);
+}
+
+/** @brief Проверить выдачу при камере 25 Гц, дальномере 5 Гц и пропадании отражения.
+ * @param fd Имитатор UART. @param epoch Эпоха контроллера. @param bytes Остаток потока.
+ * @param grf Проверить GRF-500 без стартового нуля вместо JC02.
+ * @param body Передавать приращения в корпусе вместо координат. */
+static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool grf,bool body=false)
+{
+    MetricTrack track(100,false,true,MetricTrack::PHASE,grf ? MetricTrack::GRF_ABSOLUTE : MetricTrack::VERIFIED);
+    stream_history={};
+    stream_delta={};
+    VisionDeltaPacket delta{};
+    M01History laser{};
+    OdometryHeading heading{};
+    MavState fc{};
+    fc.ekf_flags=167;
+    fc.sync_valid=1;
+    fc.sync_epoch=epoch;
+    fc.att_alignment=fc.pos_alignment=2;
+    fc.yaw=grf ? M_PI/2 : -M_PI/2;
+    fc.alt_rel=.5;
+    const double base=now();
+    unsigned seen=0;
+    uint64_t first=0,last=0;
+    double max_age=0;
+    // После подъёма на 0,5 м масштаб 0,8 м при фокусе 100 px даёт 1 м/с за шаг 5 px.
+    for (int i=-60;i<=60;++i) {
+        const double t=base+.04*i;
+        if (i>0) {
+            const double wait=t-now();
+            if (wait>0) usleep((useconds_t)(wait*1e6));
+        }
+        if (i%5==0) {
+            const int mm=i>=55 ? -1 : grf ? (i< -20 ? -1 : 800) : 300+20*std::clamp(i+35,0,25);
+            const uint64_t seq=laser.count+1;
+            laser.samples[laser.count++]={t,mm,1,seq};
+            if (i>0) {
+                uint8_t hb[9]={}; hb[4]=2; hb[5]=3;
+                send_packet(fd,0,50,hb,9);
+                uint8_t att[28]={};
+                uint32_t stamp=(uint32_t)((now()+10)*1000);
+                memcpy(att,&stamp,4);
+                send_packet(fd,30,39,att,28);
+            }
+        }
+        stream_ready=false;
+        fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
+        const MetricPose pose=body ? body_pose(fc,t,0,.85f) : odometry_pose(heading,fc,t,0,0);
+        track.update({i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
+        if (body) stream_ready=body_delta_take(stream_delta,delta);
+        if (i<=0) continue;
+        const bool expected=i%5==0 && i<=50;
+        check(stream_ready==expected,"laser cadence and dropout");
+        if (stream_ready && body) {
+            check(delta.dt_us==200000 && fabs(delta.position[0]-.2)<1e-5 &&
+                  fabs(delta.position[1])+fabs(delta.position[2])<1e-5 &&
+                  fabs(delta.confidence-85)<1e-4,"five optical steps, 1 m/s forward");
+            if (i==5) {
+                auto bad=delta;
+                bad.dt_us=0;
+                check(fc_send_delta(bad),"zero interval");
+                bad=delta;
+                bad.position[0]=NAN;
+                check(fc_send_delta(bad),"invalid delta");
+            }
+            check(fc_send_delta(delta),"IPC body delta");
+            if (i==5) check(fc_send_delta(delta),"duplicate delta");
+        } else if (stream_ready) {
+            const int sign=grf ? 1 : -1;
+            check(fabs(stream_packet.xyz[0])<1e-5 && stream_packet.xyz[1]*sign>0 &&
+                  fabs(stream_packet.q[0]-.70710678)<1e-5 &&
+                  fabs(stream_packet.q[3]*sign-.70710678)<1e-5,"east/west position and quaternion");
+            check(fabs(stream_packet.xyz[2]+.5)<1e-5,"relative Z, absolute scale");
+            check(fabs(stream_packet.velocity[0]-1)<1e-5 && fabs(stream_packet.velocity[1])<1e-5 &&
+                  fabs(stream_packet.velocity[2])<1e-5,"forward metric speed");
+            check(fc_send_odometry(stream_packet),"IPC stream");
+        }
+        const double deadline=now()+(expected?.10:.001);
+        const unsigned before=seen;
+        do {
+            uint8_t data[512];
+            int n=read(fd,data,sizeof(data));
+            if (n>0) bytes.insert(bytes.end(),data,data+n);
+            while (bytes.size()>=12) {
+                check(bytes[0]==253,"stream header");
+                size_t len=bytes[1]+12;
+                if (bytes.size()<len) break;
+                // При двух сериях стенд должен поддерживать часы, как реальный контроллер.
+                if (bytes[7]==111 && len>=28) {
+                    int64_t reply[2]={(int64_t)((now()+10)*1e9),0};
+                    memcpy(&reply[1],bytes.data()+18,8);
+                    send_packet(fd,111,34,reply,16);
+                }
+                if (bytes[7]==3 && bytes[8]==43) {
+                    check(body && len==56 && !bytes[9] && bytes[5]==1 && bytes[6]==197,
+                          "VISION_POSITION_DELTA header");
+                    const uint8_t *b=bytes.data()+10;
+                    check(!memcmp(b,&delta.us,8) && !memcmp(b+8,&delta.dt_us,8) &&
+                          !memcmp(b+16,delta.angle,12) && !memcmp(b+28,delta.position,12) &&
+                          !memcmp(b+40,&delta.confidence,4),"VISION_POSITION_DELTA payload");
+                    uint16_t c=65535;
+                    for (size_t j=1;j<len-2;++j) c=crc(c,bytes[j]);
+                    c=crc(c,106);
+                    check(!memcmp(b+44,&c,2),"delta CRC");
+                    if (getenv("VO_DUMP_ODOMETRY")) {
+                        printf("DELTA_HEX ");
+                        for (size_t j=0;j<len;++j) printf("%02x",bytes[j]);
+                        puts("");
+                    }
+                    if (!seen) first=delta.us;
+                    last=delta.us;
+                    max_age=fmax(max_age,now()*1000-last*.001);
+                    ++seen;
+                }
+                if (bytes[7]==75 && bytes[8]==1) {
+                    check(!body,"no simultaneous ODOMETRY");
+                    check(len==244 && bytes[4]==seen+(grf ? 11 : 1),"ODOMETRY stream sequence");
+                    uint64_t us;
+                    memcpy(&us,bytes.data()+10,8);
+                    check(us==stream_packet.us && (!last || us-last==200000),"exposure time");
+                    if (!seen) first=us;
+                    last=us;
+                    max_age=fmax(max_age,now()*1000-us*.001);
+                    ++seen;
+                }
+                bytes.erase(bytes.begin(),bytes.begin()+len);
+            }
+            if (!expected || seen!=before) break;
+            usleep(500);
+        } while (now()<deadline);
+        check(seen==before+expected,"one packet per good range reading");
+    }
+    check(seen==10 && last-first==1800000,"5 Hz stream");
+    printf("PASS: %s, %u %s at 5 Hz, max PTY age %.2f ms, no output on laser loss\n",
+           grf ? "GRF-500" : "JC02",seen,body?"VISION_POSITION_DELTA":"ODOMETRY",max_age);
+}
+
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
 int main()
 {
+    check_heading();
+    check_body();
     TimeSync s={}; double off=0,rtt=0;
     check(!time_sync_estimate(s,1,off,rtt),"initial invalid");
     for(int i=1;i<=3;++i) { s.pending=(int64_t)i*1000000000; check(time_sync_reply(s,s.pending,(int64_t)((i+10.005)*1e9),i+.01),"reply"); }
@@ -51,14 +480,25 @@ int main()
     check(mkdtemp(directory)!=nullptr,"record directory");
     std::string uart=std::string(directory)+"/uart";
     check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
+    setenv("VO_NO_LIVE","1",1);
     setenv("VO_RECORD_IMU","1",1);
+    setenv("VO_ODOMETRY_EKF","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
+    bool ekf_requested=false;
     while(now()-begin<6 && !state.sync_valid) {
         double t=now();
         if(t-last>.02) {
             uint8_t hb[9]={}; hb[4]=1; hb[5]=3; send_packet(fd,0,50,hb,9);
+            // На реальном порту статус может появиться только после запроса от Zero.
+            if (ekf_requested) {
+                uint8_t ekf[22]={};
+                ekf[20]=167;
+                send_packet(fd,193,71,ekf,21); // MAVLink 2 обрезает последние нули.
+                ekf[21]=4;
+                send_packet(fd,193,71,ekf,22,42);
+            }
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
             float bad = NAN;
@@ -86,6 +526,14 @@ int main()
         while(bytes.size()>=12) {
             if(bytes[0]!=253) { bytes.erase(bytes.begin()); continue; }
             size_t len=bytes[1]+12; if(bytes.size()<len) break;
+            if (bytes[7]==76 && len==45) {
+                float id,period;
+                uint16_t cmd;
+                memcpy(&id,bytes.data()+10,4);
+                memcpy(&period,bytes.data()+14,4);
+                memcpy(&cmd,bytes.data()+38,2);
+                if (cmd==511 && id==193 && period==500000) ekf_requested=true;
+            }
             if(bytes[7]==111) {
                 int64_t payload[2]={(int64_t)((now()+10)*1e9),0};
                 memcpy(&payload[1],bytes.data()+18,8);
@@ -97,6 +545,8 @@ int main()
         usleep(1000); fc_latest(&state);
     }
     check(state.sync_valid,"real UART sync");
+    check(ekf_requested,"request EKF_STATUS_REPORT at 2 Hz");
+    check(state.ekf_flags==167 && state.t_ekf>begin,"EKF status from selected component");
     check(!state.t_hud && isfinite(state.roll),"invalid HUD/ATT discarded");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
     check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll+.25)<1e-6,"source stamps");
@@ -118,6 +568,10 @@ int main()
     check(competing>=0 && flock(competing,LOCK_EX|LOCK_NB)<0,"single UART owner");
     close(competing);
 
+    check_odometry(fd,state.sync_epoch,bytes);
+    check_stream(fd,state.sync_epoch,bytes,false);
+    check_stream(fd,state.sync_epoch,bytes,true);
+    check_stream(fd,state.sync_epoch,bytes,true,true);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;
@@ -160,6 +614,6 @@ int main()
     fclose(log);
     unlink((std::string(directory)+"/imu.csv").c_str());
     unlink(gps_path.c_str()); unlink(log_path.c_str()); unlink(uart.c_str()); rmdir(directory);
-    puts("PASS: UART -> flight_controller -> FC02 -> frame; GPS, restart, exclusivity, log append");
+    puts("PASS: UART -> flight_controller -> FC03 -> frame; GPS, restart, exclusivity, log append");
     return 0;
 }

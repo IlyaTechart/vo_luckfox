@@ -20,6 +20,7 @@
 #include <math.h>
 #include <poll.h>
 #include <errno.h>
+#include <initializer_list>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include "mavlink_rx.h"
@@ -43,12 +44,15 @@
 #define ID_VFR_HUD      74
 #define ID_COMMAND_LONG 76
 #define ID_TIMESYNC 111 ///< обмен часами, CRC_EXTRA 34
+#define ID_EKF_STATUS 193 ///< EKF_STATUS_REPORT из ardupilotmega.xml.
 #define CMD_SET_MESSAGE_INTERVAL 511    ///< MAV_CMD_SET_MESSAGE_INTERVAL: param1 — тип, param2 — период, мкс
 
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
 static FILE *imu_f; ///< Отдельный журнал акселерометра и гироскопа.
 static double imu_request; ///< Последний запрос SCALED_IMU.
 static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
+static bool want_ekf; ///< Запрашивать статус только для выхода ODOMETRY.
+static double ekf_request; ///< Время последнего запроса статуса EKF на Zero.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -64,6 +68,17 @@ static unsigned char   tx_seq = 0;          ///< номер нашего пак�
 static TimeSync clock_sync = {}; ///< оценка часов контроллера
 static double t_timesync = 0; ///< последний запрос часов
 static double          t_req = 0;           ///< когда последний раз слали запросы
+static double last_heartbeat; ///< Время сообщения именно от выбранного автопилота.
+static struct {
+    uint8_t bytes[245]; ///< Оставшаяся часть одного MAVLink 2, без подписи.
+    size_t begin, end; ///< Смещения начала и конца остатка.
+    bool odometry; ///< Пакет учитывается в счётчиках одометрии.
+    uint8_t seq; ///< Независимая нумерация компонента VO.
+    uint64_t last_us; ///< Защита от повтора экспозиции.
+    unsigned sent, dropped; ///< Полностью отданы UART и отброшены до передачи.
+    unsigned message_id; ///< Тип последнего поставленного на передачу измерения.
+    double max_age_ms; ///< Наибольший возраст при передаче в драйвер.
+} tx; ///< Состояние неблокирующей записи, один владелец.
 
 /**
  * @brief Время по CLOCK_MONOTONIC, с (те же часы, что метки кадров камеры).
@@ -90,6 +105,7 @@ static int crc_extra(unsigned id)
     case ID_VFR_HUD:      return 20;
     case ID_COMMAND_LONG: return 152;
     case ID_TIMESYNC: return 34;
+    case ID_EKF_STATUS: return 71;
     default:              return -1;
     }
 }
@@ -111,6 +127,7 @@ template <typename T> static T get(const uint8_t *p, int off) { T v; memcpy(&v, 
 static void update_sync(double t)
 {
     ms.sync_valid = time_sync_estimate(clock_sync, t, ms.sync_offset, ms.sync_rtt);
+    if (ms.sync_epoch!=clock_sync.epoch) ms.t_ekf=0;
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
@@ -168,8 +185,13 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         int type = p[4], autopilot = p[5];
         // Контроллер — не наземная станция (тип 6) и не «нет автопилота» (8).
         if (!ms.sysid && type != 6 && autopilot != 8) { ms.sysid = sysid; ms.compid = compid; }
+        if (sysid==ms.sysid && compid==ms.compid) last_heartbeat=t;
         break;
     }
+    case ID_EKF_STATUS:
+        ms.ekf_flags=get<uint16_t>(p,20);
+        ms.t_ekf=t;
+        break;
     case ID_SCALED_IMU:
         if (!want_imu) return;
         ms.imu_ms = get<uint32_t>(p,0);
@@ -306,9 +328,123 @@ void mav_feed(const uint8_t *in, int n)
     }
 }
 
-/**
- * @brief Отправить контроллеру COMMAND_LONG «присылай сообщение id раз в period_us» (MAVLink v2).
- */
+/** @brief Дописать хвост без ожидания. Пока хвост занят, новый кадр не вклеивается внутрь.
+ * @return true при завершении записи. */
+static bool flush_tx()
+{
+    if (tx.begin==tx.end) return true;
+    const ssize_t n=write(fd,tx.bytes+tx.begin,tx.end-tx.begin);
+    if (n>0) tx.begin+=n;
+    else if (n<0 && errno!=EINTR && errno!=EAGAIN && errno!=EWOULDBLOCK) {
+        if (tx.odometry) ++tx.dropped;
+        tx.begin=tx.end=0;
+        return false;
+    }
+    if (tx.begin!=tx.end) return false;
+    if (tx.odometry) ++tx.sent;
+    return true;
+}
+
+/** @brief Передать один пакет. При переполнении сохраняем только уже начатую запись.
+ * @param data Байты пакета. @param size Размер. @param odom Это ODOMETRY.
+ * @return true, если запись началась. */
+static bool send_frame(const uint8_t *data,size_t size,bool odom=false)
+{
+    if (size>sizeof(tx.bytes) || !flush_tx()) return false;
+    const ssize_t n=write(fd,data,size);
+    if (n<=0) return false;
+    tx.odometry=odom;
+    tx.begin=0;
+    tx.end=size-(size_t)n;
+    if (tx.end) memcpy(tx.bytes,data+n,tx.end);
+    else if (odom) ++tx.sent;
+    return true;
+}
+
+bool mav_send_odometry(const OdometryPacket &p)
+{
+    const double now=mono();
+    const uint64_t us=(uint64_t)(now*1e6);
+    double norm=0;
+    for (float v:p.q) norm+=v*v;
+    bool finite=true;
+    for (int i=0;i<3;++i) finite=finite && isfinite(p.xyz[i]) && isfinite(p.velocity[i]);
+    update_sync(now);
+    if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
+        !ms.sync_valid || p.epoch!=ms.sync_epoch || p.version!=ODOM_VERSION ||
+        p.us<=tx.last_us || p.us>us || us-p.us>ODOM_MAX_US ||
+        !finite || !(fabs(norm-1)<.001)) {
+        ++tx.dropped;
+        return false;
+    }
+    // common.xml, ID 331. quality=0 (оценка качества неизвестна), последний нуль
+    // убирается по правилам MAVLink 2. Компонент 197 принадлежит VO, sysid берём у борта.
+    constexpr int length=232;
+    uint8_t f[10+length+2]={MAV_STX2,length,0,0,tx.seq,(uint8_t)ms.sysid,197,75,1,0};
+    uint8_t *b=f+10;
+    memcpy(b,&p.us,8);
+    memcpy(b+8,p.xyz,12);
+    memcpy(b+20,p.q,16);
+    memcpy(b+36,p.velocity,12);
+    // Угловые скорости на экспозиции и ковариации не оценены. Не объявляем нулевую дисперсию.
+    const float unknown=NAN;
+    for (int offset:{48,52,56,60,144}) memcpy(b+offset,&unknown,4);
+    b[228]=20; // MAV_FRAME_LOCAL_FRD
+    b[229]=12; // MAV_FRAME_BODY_FRD
+    b[230]=p.reset;
+    b[231]=2;  // MAV_ESTIMATOR_TYPE_VISION
+    uint16_t crc=0xffff;
+    for (int i=1;i<10+length;++i) crc=crc_acc(crc,f[i]);
+    crc=crc_acc(crc,91);
+    memcpy(b+length,&crc,2);
+    if (!send_frame(f,sizeof(f),true)) { ++tx.dropped; return false; }
+    tx.message_id=331;
+    ++tx.seq;
+    tx.last_us=p.us;
+    tx.max_age_ms=fmax(tx.max_age_ms,(us-p.us)*.001);
+    return true;
+}
+
+bool mav_send_delta(const VisionDeltaPacket &p)
+{
+    constexpr unsigned id=11011, length=44;
+    const double now=mono();
+    const uint64_t us=(uint64_t)(now*1e6);
+    update_sync(now);
+    bool finite=true;
+    for (int i=0;i<3;++i) finite=finite && isfinite(p.angle[i]) && isfinite(p.position[i]);
+    if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
+        !ms.sync_valid || p.epoch!=ms.sync_epoch || p.version!=DELTA_VERSION ||
+        p.us>us || us-p.us>ODOM_MAX_US || !p.dt_us || p.dt_us>DELTA_MAX_US ||
+        p.dt_us>p.us || p.us-p.dt_us<tx.last_us || !finite ||
+        !(p.confidence>0 && p.confidence<=100)) {
+        ++tx.dropped;
+        return false;
+    }
+    // ardupilotmega.xml, little-endian. Время и длительность относятся к экспозициям.
+    uint8_t f[10+length+2]={MAV_STX2,length,0,0,tx.seq,(uint8_t)ms.sysid,197,id&255,id>>8,0};
+    uint8_t *b=f+10;
+    memcpy(b,&p.us,8);
+    memcpy(b+8,&p.dt_us,8);
+    memcpy(b+16,p.angle,12);
+    memcpy(b+28,p.position,12);
+    memcpy(b+40,&p.confidence,4);
+    unsigned len=length;
+    while (len>1 && !b[len-1]) --len;
+    f[1]=len;
+    uint16_t crc=0xffff;
+    for (unsigned i=1;i<10+len;++i) crc=crc_acc(crc,f[i]);
+    crc=crc_acc(crc,106);
+    memcpy(b+len,&crc,2);
+    if (!send_frame(f,12+len,true)) { ++tx.dropped; return false; }
+    tx.message_id=id;
+    ++tx.seq;
+    tx.last_us=p.us;
+    tx.max_age_ms=fmax(tx.max_age_ms,(us-p.us)*.001);
+    return true;
+}
+
+/** @brief Запросить период сообщения. @param target Система. @param id Номер. @param period_us Период, мкс. */
 static void request_interval(int target, unsigned id, float period_us)
 {
     uint8_t p[33] = { 0 };
@@ -326,7 +462,7 @@ static void request_interval(int target, unsigned id, float period_us)
     crc = crc_acc(crc, 152);
     f[43] = crc & 0xFF;
     f[44] = crc >> 8;
-    if (write(fd, f, sizeof(f)) < 0) { /* порт только на приём (не подключён TX) — не страшно */ }
+    send_frame(f,sizeof(f));
 }
 
 /** @brief Запросить часы выбранного автопилота, независимо от потока ATTITUDE. @param s адресат. */
@@ -341,16 +477,19 @@ static void request_timesync(const FcTelemetry &s)
     crc=crc_acc(crc,34); f[28]=crc&255; f[29]=crc>>8;
     clock_sync.pending=stamp;
     // Неполная запись не считается отправленным запросом.
-    if (write(fd,f,sizeof(f)) != (ssize_t)sizeof(f)) {
+    if (!send_frame(f,sizeof(f))) {
         clock_sync.pending=0;
     }
 }
 
-int mav_poll(int timeout_ms)
+int mav_poll(int timeout_ms,int wake_fd)
 {
-    pollfd port = {fd,POLLIN,0};
-    int ready = poll(&port,1,timeout_ms);
+    pollfd ports[]={{fd,POLLIN,0},{wake_fd,POLLIN,0}};
+    auto &port=ports[0];
+    if (tx.begin!=tx.end) port.events|=POLLOUT;
+    int ready = poll(ports,2,timeout_ms);
     if (ready < 0) return errno == EINTR ? 0 : -1;
+    if (port.revents & POLLOUT) flush_tx();
     if (port.revents & POLLIN) {
         uint8_t in[512];
         ssize_t n = read(fd,in,sizeof(in));
@@ -368,6 +507,11 @@ int mav_poll(int timeout_ms)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
+        if (want_ekf && s.sysid && t-ekf_request>REQ_EVERY &&
+            (!ekf_request || t-s.t_ekf>1.5)) {
+            request_interval(s.sysid,ID_EKF_STATUS,500000);
+            ekf_request=t;
+        }
         if (want_imu && s.sysid && t-imu_request>REQ_EVERY &&
             (!imu_request || t-s.t_imu>.2)) {
             request_interval(s.sysid,ID_SCALED_IMU,40000);
@@ -407,7 +551,11 @@ static speed_t baud_const(int baud)
 
 int mav_open(const char *dev, int baud,unsigned epoch)
 {
+    tx={};
+    last_heartbeat=0;
     want_imu=getenv("VO_RECORD_IMU")!=nullptr;
+    want_ekf=getenv("VO_ODOMETRY_EKF")!=nullptr;
+    ekf_request=0;
     imu_request=0;
     memset(&ms, 0, sizeof(ms));
     clock_sync=TimeSync{}; clock_sync.epoch=epoch; buf_n=0; t_req=t_timesync=log_sync=0;
@@ -514,11 +662,12 @@ void mav_write_live(const char *path, const char *who)
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "who=%s seq=%u age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
-               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u\n",
-            who, ++seq, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
+    fprintf(f, "who=%s seq=%u odom_tx=%u odom_drop=%u odom_max_ms=%.1f age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
+               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u\n",
+            who, ++seq, tx.sent, tx.dropped, tx.max_age_ms, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
             s.alt_rel, s.alt_msl, s.climb, s.groundspeed, s.fix, s.sats, s.n_msgs, s.n_crc_err, s.n_att,
-            s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch);
+            s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch,
+            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id);
     fclose(f);
     rename(tmp, path);      // атомарная подмена: веб читает всегда целую строку
 }
