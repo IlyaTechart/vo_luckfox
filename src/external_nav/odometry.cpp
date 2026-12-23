@@ -4,16 +4,46 @@
 #include <cstring>
 #include "../flight_controller/fc_client.h"
 
-MetricPose odometry_pose(const MavState &mav,double t,double psi,double rotation)
+MetricPose odometry_pose(OdometryHeading &heading,const MavState &mav,double t,double psi,double rotation)
 {
+    constexpr unsigned attitude=1, uninitialized=1024;
+    constexpr double turn=2*M_PI, tolerance=3*M_PI/180.;
     const double boot=t+mav.sync_offset;
+    // Смена GPS/VO не сбрасывает привязку. После перезапуска ФК старый север ненадёжен.
+    if (mav.sync_valid && heading.epoch!=mav.sync_epoch) {
+        heading=OdometryHeading{};
+        heading.epoch=mav.sync_epoch;
+    }
     if (!mav.sync_valid || (mav.att_alignment!=1 && mav.att_alignment!=2) ||
         !(boot>0 && boot<4294967.) || !(std::abs(boot-mav.att_used_boot_s)<=.08) ||
-        !std::isfinite(psi+rotation+mav.roll+mav.pitch)) return {};
+        !(mav.t_ekf>0 && t-mav.t_ekf>=-.2 && t-mav.t_ekf<=1.5) ||
+        (mav.ekf_flags & (attitude|uninitialized))!=attitude ||
+        !std::isfinite(psi+rotation+mav.roll+mav.pitch+mav.yaw)) {
+        heading.start=0;
+        return {};
+    }
+    const double local_yaw=psi-rotation;
+    if (!std::isfinite(heading.offset)) {
+        // При запуске EKF курс может временно стать нулём до привязки по компасу.
+        // Сравниваем по кратчайшей дуге, чтобы переход +179° → −179° не рвал окно.
+        const double delta=std::remainder(mav.yaw-local_yaw,turn);
+        if (!heading.start || t<=heading.last || t-heading.last>.12 ||
+            std::abs(std::remainder(mav.yaw-heading.first_yaw,turn))>tolerance ||
+            std::abs(std::remainder(delta-heading.first_delta,turn))>tolerance) {
+            heading.start=t;
+            heading.first_yaw=mav.yaw;
+            heading.first_delta=delta;
+        }
+        heading.last=t;
+        if (t-heading.start<2.) return {};
+        // В момент привязки итоговый угол точно совпадает с ATTITUDE этого кадра.
+        heading.offset=delta;
+    }
     // Положительная поправка шага в плоскости вправо/вперёд уменьшает курс FRD.
     // MetricPose хранит FLU, поэтому меняются знаки тангажа и курса.
     MetricPose pose{(uint32_t)(boot*1000),mav.att_boot_ms,mav.sync_epoch,
-                    {mav.roll,-mav.pitch,(float)(rotation-psi)},true};
+                    {mav.roll,-mav.pitch,(float)std::remainder(-local_yaw-heading.offset,turn)},true};
+    pose.heading_offset=heading.offset;
     // Высота ФК имеет свой знак и начало отсчёта. Не добавляем высоту установки камеры.
     const double age=boot-mav.pos_used_boot_s;
     if (mav.t_pos>0 && (mav.pos_alignment==1 || mav.pos_alignment==2) &&
@@ -35,7 +65,7 @@ bool odometry_step(OdometryState &s,const MetricResult &r,OdometryPacket &out)
         !std::isfinite(r.h+r.current_x+r.current_y+r.t+r.laser_vertical_m) ||
         !(r.t>0 && r.t<1e12) || !(r.laser_vertical_m>=.2) ||
         !r.reason || std::strcmp(r.reason,"laser_confirmed") ||
-        !std::isfinite(p.angles[0]+p.angles[1]+p.angles[2])) {
+        !std::isfinite(p.angles[0]+p.angles[1]+p.angles[2]+p.heading_offset)) {
         s.count=0;
         return false;
     }
@@ -53,7 +83,11 @@ bool odometry_step(OdometryState &s,const MetricResult &r,OdometryPacket &out)
         s.count=0;
     }
     // current_* уже учитывает стабилизацию прямых. У среднего для графика переменное запаздывание.
-    const OdometryState::Fix point{r.t,r.current_y,r.current_x,down_m};
+    // В треке X направлен вправо, Y вперёд. Поворачиваем до вычисления скорости,
+    // чтобы и координаты, и производная имели одни оси север/восток.
+    const double c=std::cos(p.heading_offset), sn=std::sin(p.heading_offset);
+    const OdometryState::Fix point{r.t,c*r.current_y-sn*r.current_x,
+                                  sn*r.current_y+c*r.current_x,down_m};
     if (s.count) {
         const double gap=r.t-s.fixes[s.count-1].t;
         if (gap<=0 || gap>.12) s.count=0;

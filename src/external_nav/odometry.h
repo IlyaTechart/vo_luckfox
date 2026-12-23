@@ -6,11 +6,20 @@
 
 struct MavState;
 
+/** @brief Привязка локальных осей VO к курсу автопилота на начало сеанса. */
+struct OdometryHeading {
+    unsigned epoch=0; ///< Эпоха синхронизации с контроллером.
+    double start=0, last=0; ///< Первая и последняя экспозиции устойчивого участка, с.
+    double first_yaw=0, first_delta=0; ///< Курс и разность углов в начале участка, рад.
+    double offset=NAN; ///< Постоянный поворот осей по часовой стрелке, рад. NAN до готовности.
+};
+
 /** @brief Связать угол трека с телеметрией той же экспозиции.
+ * @param[in,out] heading Привязка ориентации с начала сеанса.
  * @param mav Выборка на время кадра. @param t Экспозиция по часам Zero, с.
  * @param psi Текущий курс трекера, рад. @param rotation Поправка направления шага, рад.
  * @return Поза FLU или пустая поза при ненадёжной привязке. */
-MetricPose odometry_pose(const MavState &mav,double t,double psi,double rotation);
+MetricPose odometry_pose(OdometryHeading &heading,const MavState &mav,double t,double psi,double rotation);
 
 /** @brief Короткая история измеренных точек без предсказаний. */
 struct OdometryState {

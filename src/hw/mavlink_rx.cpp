@@ -44,12 +44,15 @@
 #define ID_VFR_HUD      74
 #define ID_COMMAND_LONG 76
 #define ID_TIMESYNC 111 ///< обмен часами, CRC_EXTRA 34
+#define ID_EKF_STATUS 193 ///< EKF_STATUS_REPORT из ardupilotmega.xml.
 #define CMD_SET_MESSAGE_INTERVAL 511    ///< MAV_CMD_SET_MESSAGE_INTERVAL: param1 — тип, param2 — период, мкс
 
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
 static FILE *imu_f; ///< Отдельный журнал акселерометра и гироскопа.
 static double imu_request; ///< Последний запрос SCALED_IMU.
 static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
+static bool want_ekf; ///< Запрашивать статус только для выхода ODOMETRY.
+static double ekf_request; ///< Время последнего запроса статуса EKF на Zero.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -101,6 +104,7 @@ static int crc_extra(unsigned id)
     case ID_VFR_HUD:      return 20;
     case ID_COMMAND_LONG: return 152;
     case ID_TIMESYNC: return 34;
+    case ID_EKF_STATUS: return 71;
     default:              return -1;
     }
 }
@@ -122,6 +126,7 @@ template <typename T> static T get(const uint8_t *p, int off) { T v; memcpy(&v, 
 static void update_sync(double t)
 {
     ms.sync_valid = time_sync_estimate(clock_sync, t, ms.sync_offset, ms.sync_rtt);
+    if (ms.sync_epoch!=clock_sync.epoch) ms.t_ekf=0;
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
@@ -182,6 +187,10 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if (sysid==ms.sysid && compid==ms.compid) last_heartbeat=t;
         break;
     }
+    case ID_EKF_STATUS:
+        ms.ekf_flags=get<uint16_t>(p,20);
+        ms.t_ekf=t;
+        break;
     case ID_SCALED_IMU:
         if (!want_imu) return;
         ms.imu_ms = get<uint32_t>(p,0);
@@ -457,6 +466,11 @@ int mav_poll(int timeout_ms,int wake_fd)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
+        if (want_ekf && s.sysid && t-ekf_request>REQ_EVERY &&
+            (!ekf_request || t-s.t_ekf>1.5)) {
+            request_interval(s.sysid,ID_EKF_STATUS,500000);
+            ekf_request=t;
+        }
         if (want_imu && s.sysid && t-imu_request>REQ_EVERY &&
             (!imu_request || t-s.t_imu>.2)) {
             request_interval(s.sysid,ID_SCALED_IMU,40000);
@@ -499,6 +513,8 @@ int mav_open(const char *dev, int baud,unsigned epoch)
     tx={};
     last_heartbeat=0;
     want_imu=getenv("VO_RECORD_IMU")!=nullptr;
+    want_ekf=getenv("VO_ODOMETRY_EKF")!=nullptr;
+    ekf_request=0;
     imu_request=0;
     memset(&ms, 0, sizeof(ms));
     clock_sync=TimeSync{}; clock_sync.epoch=epoch; buf_n=0; t_req=t_timesync=log_sync=0;
@@ -606,10 +622,11 @@ void mav_write_live(const char *path, const char *who)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "who=%s seq=%u odom_tx=%u odom_drop=%u odom_max_ms=%.1f age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
-               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u\n",
+               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f\n",
             who, ++seq, tx.sent, tx.dropped, tx.max_age_ms, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
             s.alt_rel, s.alt_msl, s.climb, s.groundspeed, s.fix, s.sats, s.n_msgs, s.n_crc_err, s.n_att,
-            s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch);
+            s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch,
+            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.);
     fclose(f);
     rename(tmp, path);      // атомарная подмена: веб читает всегда целую строку
 }

@@ -759,6 +759,11 @@ int main(int argc, char **argv)
     const MetricResult &tk = metric.result();
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};
+    OdometryHeading odom_heading{};
+    if (mav_odometry) {
+        setenv("VO_ODOMETRY_EKF","1",1);
+        fprintf(stderr,"vo: ODOMETRY waiting for EKF attitude and stable yaw\n");
+    } else unsetenv("VO_ODOMETRY_EKF");
     const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;
     const bool adaptive_phase = use_gyro && !strcmp(engine_name(), "phase");
     if (adaptive_phase)
@@ -1059,8 +1064,12 @@ int main(int argc, char **argv)
         const double metric_begin = phase_clock();
 #endif
         odom_ready=false;
+        const bool was_aligned=std::isfinite(odom_heading.offset);
         const MetricPose pose=mav_odometry && imu.valid ?
-            odometry_pose(frame_mav,t_frame,state->psi,rotation) : MetricPose{};
+            odometry_pose(odom_heading,frame_mav,t_frame,state->psi,rotation) : MetricPose{};
+        if (was_aligned!=std::isfinite(odom_heading.offset))
+            fprintf(stderr,"vo: ODOMETRY frame %d epoch %u yaw %.2f deg offset %.2f deg\n",
+                    frame,odom_heading.epoch,frame_mav.yaw*180/M_PI,odom_heading.offset*180/M_PI);
         metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
                        state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,pose,rotation,
                        use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi,

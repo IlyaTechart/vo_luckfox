@@ -31,6 +31,51 @@ static void send_packet(int fd,int id,int extra,const void *p,int n,int comp=1)
     f[n+10]=c; f[n+11]=c>>8;
     check(write(fd,f,n+12)==n+12,"UART write");
 }
+/** @brief Проверить старт после DCM, привязку осей и сохранение угла при смене источника XY. */
+static void check_heading()
+{
+    constexpr double rad=M_PI/180.;
+    MavState m{};
+    m.att_alignment=2;
+    m.sync_valid=1;
+    m.sync_epoch=7;
+    OdometryHeading h{};
+    // Данные неподвижного стенда могут сначала показывать готовность без готового курса.
+    for (int i=0;i<=150;++i) {
+        const double t=10+i*.04;
+        m.att_used_boot_s=t;
+        m.t_ekf=t;
+        m.ekf_flags=i<65 ? 1024 : 167;
+        m.yaw=i<100 ? 0 : 90*rad;
+        const auto pose=odometry_pose(h,m,t,15*rad,5*rad);
+        check(pose.valid==(i==150),"wait for stable EKF after yaw alignment");
+    }
+    check(fabs(h.offset/rad-80)<1.e-4,"offset includes gyro correction");
+    m.ekf_flags=831;
+    m.yaw=125*rad;
+    m.att_used_boot_s=16.04;
+    auto pose=odometry_pose(h,m,16.04,45*rad,5*rad);
+    check(pose.valid && fabs(-pose.angles[2]/rad-120)<1.e-4,"fixed alignment despite yaw difference");
+    m.t_ekf=11;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"stale EKF");
+    m.t_ekf=16;
+    m.ekf_flags=1025;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"uninitialized EKF despite attitude flag");
+    m.ekf_flags=0;
+    check(!odometry_pose(h,m,16.04,0,0).valid,"no EKF attitude");
+    m.ekf_flags=167;
+    check(odometry_pose(h,m,16.04,0,0).valid && fabs(h.offset/rad-80)<1.e-4,"keep offset after gap");
+    ++m.sync_epoch;
+    check(!odometry_pose(h,m,16.04,0,0).valid && !std::isfinite(h.offset),"new FC epoch");
+    for (int i=0;i<=50;++i) {
+        const double t=17+i*.04;
+        m.t_ekf=m.att_used_boot_s=t;
+        m.yaw=(i%2 ? 179.5 : -179.5)*rad;
+        pose=odometry_pose(h,m,t,0,0);
+    }
+    check(pose.valid && fabs(h.offset/rad+179.5)<1.e-4,"stable across +/-180 degrees");
+}
+
 /** @brief Проверить координаты, поворот, отбраковку и байты на виртуальном UART.
  * @param fd Главная сторона PTY. @param epoch Эпоха часов.
  * @param bytes Остаток входящего потока MAVLink. */
@@ -39,15 +84,22 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     OdometryState s{};
     MetricResult r{};
     MavState mav{};
+    OdometryHeading heading{};
+    mav.ekf_flags=167;
     mav.sync_valid=1;
     mav.sync_epoch=epoch;
     mav.att_alignment=2;
     mav.att_used_boot_s=10;
-    check(!odometry_pose(mav,10.1,0,0).valid,"old attitude");
+    for (int i=0;i<=50;++i) {
+        mav.t_ekf=mav.att_used_boot_s=8+.04*i;
+        r.pose=odometry_pose(heading,mav,mav.t_ekf,0,0);
+    }
+    check(r.pose.valid,"ready at north");
+    check(!odometry_pose(heading,mav,10.1,0,0).valid,"old attitude");
     mav.sync_valid=0;
-    check(!odometry_pose(mav,10,0,0).valid,"no TIMESYNC");
+    check(!odometry_pose(heading,mav,10,0,0).valid,"no TIMESYNC");
     mav.sync_valid=1;
-    r.pose=odometry_pose(mav,10,1.67079633,.1);
+    r.pose=odometry_pose(heading,mav,10,1.67079633,.1);
     r.measured=true;
     r.reason="laser_confirmed";
     r.mode=TM_OK;
@@ -104,7 +156,7 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         for (int i=0;i<4;++i) {
             grf.t=10+i*.04;
             fc.att_used_boot_s=grf.t;
-            grf.pose=odometry_pose(fc,grf.t,0,0);
+            grf.pose=odometry_pose(heading,fc,grf.t,0,0);
             grf.h=grf.laser_vertical_m=1.7+i*.03;
             check(odometry_step(history,grf,packet)==(i>=2),"GRF no zero");
         }
@@ -115,7 +167,7 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
             if (i==1) bad.pos_alignment=3;
             if (i==2) bad.alt_rel=NAN;
             grf.t=10.16;
-            grf.pose=odometry_pose(bad,grf.t,0,0);
+            grf.pose=odometry_pose(heading,bad,grf.t,0,0);
             check(grf.pose.valid && !odometry_step(history,grf,packet) && !history.count,
                   "GRF needs fresh relative altitude");
         }
@@ -125,7 +177,7 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         mav.roll=axis==0 ? .52359878f : 0;
         mav.pitch=axis==1 ? .52359878f : 0;
         auto tilted=r;
-        tilted.pose=odometry_pose(mav,10,0,0);
+        tilted.pose=odometry_pose(heading,mav,10,0,0);
         tilted.t+=.04;
         auto history=s;
         OdometryPacket turn{};
@@ -199,10 +251,14 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
     MetricTrack track(100,false,true,MetricTrack::PHASE,grf ? MetricTrack::GRF_ABSOLUTE : MetricTrack::VERIFIED);
     stream_history={};
     M01History laser{};
-    MetricPose pose{};
-    pose.valid=true;
-    pose.fc_down_m=grf ? -.5 : NAN;
-    pose.epoch=epoch;
+    OdometryHeading heading{};
+    MavState fc{};
+    fc.ekf_flags=167;
+    fc.sync_valid=1;
+    fc.sync_epoch=epoch;
+    fc.att_alignment=fc.pos_alignment=2;
+    fc.yaw=grf ? M_PI/2 : -M_PI/2;
+    fc.alt_rel=.5;
     const double base=now();
     unsigned seen=0;
     uint64_t first=0,last=0;
@@ -228,11 +284,17 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
             }
         }
         stream_ready=false;
+        fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
+        const MetricPose pose=odometry_pose(heading,fc,t,0,0);
         track.update({i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
         if (i<=0) continue;
         const bool expected=i%5==0 && i<=50;
         check(stream_ready==expected,"laser cadence and dropout");
         if (stream_ready) {
+            const int sign=grf ? 1 : -1;
+            check(fabs(stream_packet.xyz[0])<1e-5 && stream_packet.xyz[1]*sign>0 &&
+                  fabs(stream_packet.q[0]-.70710678)<1e-5 &&
+                  fabs(stream_packet.q[3]*sign-.70710678)<1e-5,"east/west position and quaternion");
             check(fabs(stream_packet.xyz[2]+.5)<1e-5,"relative Z, absolute scale");
             check(fabs(stream_packet.velocity[0]-1)<1e-5 && fabs(stream_packet.velocity[1])<1e-5 &&
                   fabs(stream_packet.velocity[2])<1e-5,"forward metric speed");
@@ -279,6 +341,7 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
 int main()
 {
+    check_heading();
     TimeSync s={}; double off=0,rtt=0;
     check(!time_sync_estimate(s,1,off,rtt),"initial invalid");
     for(int i=1;i<=3;++i) { s.pending=(int64_t)i*1000000000; check(time_sync_reply(s,s.pending,(int64_t)((i+10.005)*1e9),i+.01),"reply"); }
@@ -300,13 +363,23 @@ int main()
     check(symlink(ptsname(fd),uart.c_str())==0,"uart link");
     setenv("VO_NO_LIVE","1",1);
     setenv("VO_RECORD_IMU","1",1);
+    setenv("VO_ODOMETRY_EKF","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
+    bool ekf_requested=false;
     while(now()-begin<6 && !state.sync_valid) {
         double t=now();
         if(t-last>.02) {
             uint8_t hb[9]={}; hb[4]=1; hb[5]=3; send_packet(fd,0,50,hb,9);
+            // На реальном порту статус может появиться только после запроса от Zero.
+            if (ekf_requested) {
+                uint8_t ekf[22]={};
+                ekf[20]=167;
+                send_packet(fd,193,71,ekf,21); // MAVLink 2 обрезает последние нули.
+                ekf[21]=4;
+                send_packet(fd,193,71,ekf,22,42);
+            }
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
             float bad = NAN;
@@ -334,6 +407,14 @@ int main()
         while(bytes.size()>=12) {
             if(bytes[0]!=253) { bytes.erase(bytes.begin()); continue; }
             size_t len=bytes[1]+12; if(bytes.size()<len) break;
+            if (bytes[7]==76 && len==45) {
+                float id,period;
+                uint16_t cmd;
+                memcpy(&id,bytes.data()+10,4);
+                memcpy(&period,bytes.data()+14,4);
+                memcpy(&cmd,bytes.data()+38,2);
+                if (cmd==511 && id==193 && period==500000) ekf_requested=true;
+            }
             if(bytes[7]==111) {
                 int64_t payload[2]={(int64_t)((now()+10)*1e9),0};
                 memcpy(&payload[1],bytes.data()+18,8);
@@ -345,6 +426,8 @@ int main()
         usleep(1000); fc_latest(&state);
     }
     check(state.sync_valid,"real UART sync");
+    check(ekf_requested,"request EKF_STATUS_REPORT at 2 Hz");
+    check(state.ekf_flags==167 && state.t_ekf>begin,"EKF status from selected component");
     check(!state.t_hud && isfinite(state.roll),"invalid HUD/ATT discarded");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
     check(state.att_boot_ms && state.pos_boot_ms && fabs(state.roll+.25)<1e-6,"source stamps");
@@ -411,6 +494,6 @@ int main()
     fclose(log);
     unlink((std::string(directory)+"/imu.csv").c_str());
     unlink(gps_path.c_str()); unlink(log_path.c_str()); unlink(uart.c_str()); rmdir(directory);
-    puts("PASS: UART -> flight_controller -> FC02 -> frame; GPS, restart, exclusivity, log append");
+    puts("PASS: UART -> flight_controller -> FC03 -> frame; GPS, restart, exclusivity, log append");
     return 0;
 }
