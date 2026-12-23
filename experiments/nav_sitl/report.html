@@ -27,7 +27,7 @@ details{margin-top:12px}summary{font-weight:600;cursor:pointer}.small{font-size:
 </style>
 <main>
 <div class="row"><small>ЛАБОРАТОРИЯ VO &nbsp; / &nbsp; ПОВТОР НА ПК</small><div><a href="tracks.csv">Треки CSV</a> &nbsp; <a href="events.csv">События CSV</a> &nbsp; <a href="metrics.json">Метрики JSON ↗</a></div></div>
-<h1 id="title"></h1><p id="sub"></p><div id="warning"></div>
+<h1 id="title"></h1><p id="sub"></p><p class="small" id="model"></p><div id="warning"></div>
 <div class="cards">
 <div>Путь GPS<b class="g" id="path"></b></div><div>RMSE VO<b class="v" id="rvo"></b></div>
 <div>RMSE EKF3<b class="e" id="rekf"></b></div><div>Ошибка EKF3 на выходе из VO<b id="exit"></b></div></div>
@@ -71,9 +71,12 @@ const nameOfFlight={'10':'10.12','04':'04.12','022':'03.12 №022','023':'03.12 
 set('title','Полёт '+(nameOfFlight[M.key]??M.key)+' · '+D.scenario);
 set('sub',(M.mode==='sitl'?'ArduCopter 4.5.4 · '+(M.profile==='original'?'исходная конфигурация':'сценарий переключения'):'Контрольный повтор VO')+' · '+stamp(M.start)+' – '+stamp(M.end));
 set('warning',M.warnings.join(' '));
+set('model',({absolute:'Сырые дальности JC02 поданы как абсолютные по модели GRF-500. Масштаб не подтверждён.',
+ verified:'JC02 с проверкой стартового нуля.',legacy:'Архивная обработка JC02 без передачи.'})[M.range_mode]??'');
 set('path',fmt(M.vo.path_m,' м'));set('rvo',fmt(M.vo.rmse_m,' м'));set('rekf',fmt(M.ekf.rmse_m,' м'));
 set('exit',fmt(matched.at(-1)?.ekf.exit_m,' м'));
 set('counts','Приращений VO '+M.delta+'  ·  Передано в IPC '+M.sent+'  ·  VISO '+M.viso+'  ·  XKFD '+M.xkfd+'  ·  Переходов с подтверждением '+M.confirmed);
+if(M.delivery)$('counts').append(document.createElement('br'),'С прогревом · в очереди '+M.delivery.queued+' · отправлено '+M.delivery.wire+' · сверено с VISO '+M.delivery.matched+' · p95 от экспозиции до VISO '+fmt(M.delivery.p95_ms,' мс'));
 set('anchor','Старт сравнения '+(M.anchor===null?'—':stamp(M.anchor))+'  ·  Поворот VO '+fmt(M.yaw_offset_deg,'°')+' по первой ориентации. Участок VO подтверждаем по SRC3, VISO, XKFD и сообщению EKF3 о применении одометрии.');
 const seek=$('seek'),video=$('video');
 let ix=0,playing=false,scope=false,now=T[0],wall=0;

@@ -52,6 +52,8 @@ def _table(rows, width):
 
 def _fc(out):
     """@brief Привязать DataFlash к экспозициям по фактическим часам SITL."""
+    import delivery
+    packets = []
     from pymavlink import mavutil
     logs = sorted((out / 'logs').glob('*.BIN'))
     clocks = _table([(r['sim_us'], r['t']) for r in _csv(out / 'clock.csv')], 2)
@@ -78,6 +80,8 @@ def _fc(out):
                 events.append([t, 'MSG', p.Message])
             elif kind == 'VISO':
                 viso.append(t)
+                packets.append((t,delivery.signature(round(p.dt*1e6),[p.AngDX,p.AngDY,p.AngDZ],
+                                                     [p.PosDX,p.PosDY,p.PosDZ],p.conf)))
             elif kind == 'XKFD':
                 innovations.append(t)
             elif kind == 'XKF4':
@@ -101,6 +105,8 @@ def _fc(out):
                     events.append([t, 'RC11', f'{level} · {p.C11} мкс'])
                     rc = level
         m.close()
+    if (out/'vo_wire.bin').exists():
+        _write(out/'delivery.json',json.dumps(delivery.compare(out,packets),indent=2))
     a = _table(rows, 6)
     valid = _hold(_table(flags, 2), a[:, 0]) == 1
     return a, valid, _table(sources, 2), events, np.array(viso), np.array(innovations), _table(gps_flag,2)
@@ -350,6 +356,10 @@ def report(out: Path) -> dict:
     accepted = [p for p in selected if p['confirmed']]
     gps_changes,gps_cycles = _gps_changes(gps_flag,phases,events,hi)
     status, warnings = 'ok', []
+    audit = json.loads((out/'delivery.json').read_text()) if sitl and (out/'delivery.json').exists() else None
+    if audit and (not audit['queue_matches'] or audit['out_of_order'] or
+                  not audit['matched']==audit['wire']==audit['viso']):
+        warnings.append('Часть пакетов не удалось однозначно сверить от очереди до VISO.')
     if not np.all(np.diff(t) <= .6) or t[0]-lo>.6 or hi-t[-1]>.6:
         warnings.append('В GPS есть пропуски более 0,6 с. Длина пути учитывает только непрерывные отрезки.')
     if anchor is None:
@@ -367,7 +377,8 @@ def report(out: Path) -> dict:
         warnings.append('В логе отсутствует подтверждение набора источников XKFS.')
     if sitl and meta['scenario']!='gps' and not np.any((viso>=lo) & (viso<hi)):
         warnings.append('На этом участке нет VISO в журнале полётного контроллера.')
-    if sitl and any(lo<=ts<hi and any(s in msg.lower() for s in ('unhealthy','attitude is bad','forced reset'))
+    if sitl and any(lo<=ts<hi and any(s in msg.lower() for s in ('unhealthy','attitude is bad','forced reset',
+                    'ekf variance','stopped aiding','gps glitch'))
                     for ts, _, msg in events):
         warnings.append('Фильтр сообщал о сбое. Проверьте журнал событий.')
     if sitl and meta['profile']=='switch' and high:
@@ -386,7 +397,7 @@ def report(out: Path) -> dict:
     deltas = [r for r in _csv(out/'delta.csv') if lo <= float(r['t']) < hi]
     metrics = dict(key=meta['key'],scenario=meta['scenario'],mode=meta['mode'],profile=meta.get('profile','original'),
                    range_mode=meta.get('range_mode'),speed=meta.get('speed'),
-                   status=status,warnings=warnings,start=lo,end=hi,high=high,anchor=anchor,
+                   status=status,warnings=warnings,start=lo,end=hi,high=high,anchor=anchor,delivery=audit,
                    yaw_offset_deg=float(np.rad2deg(offset)),joint=joint,
                    vo=_phase(t,ev,lo,hi,distance),ekf=_phase(t,ee,lo,hi,distance),
                    phases=phases,src3=len(selected),confirmed=len(accepted),
@@ -506,7 +517,8 @@ def summary(root: Path):
 <main><small>ЛАБОРАТОРИЯ VO &nbsp; / &nbsp; ИСПЫТАНИЯ НА ПК</small>
 <h1>Сравнение прогонов</h1><p>Отчётов · {len(rows)}. RMSE относится ко всему окну.
 Выход из VO показывает ошибку в последней точке подтверждённого участка до возврата GPS.
-Прочерк означает отсутствие достоверной оценки.</p><section class="scroll"><table>
+Прочерк означает отсутствие достоверной оценки. Подтверждение применения VO не гарантирует
+непрерывной работы фильтра. Модель дальномера указана в каждом отчёте.</p><section class="scroll"><table>
 <thead><tr><th>Полёт</th><th>Сценарий</th><th>Режим</th><th>RMSE VO, м</th><th>RMSE EKF3, м</th>
 <th>Переходов на VO</th><th>Выход из VO, м</th><th>Статус</th><th></th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></section>{table}</main></html>"""
