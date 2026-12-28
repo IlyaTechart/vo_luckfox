@@ -25,6 +25,31 @@ static Measurement attitudes[256], positions[128]; ///< Кольца измер�
 static FcImuSample inertial[256]; ///< Кольцо по исходным меткам ФК.
 static unsigned imu_count; ///< Номер следующего слота.
 static unsigned att_count=0, pos_count=0; ///< число измерений текущей эпохи
+static Measurement heights[32]; ///< Баровысота после сглаживания и исходная, м.
+static unsigned baro_count, baro_series; ///< Счётчик отсчётов и номер непрерывного участка.
+static constexpr double baro_tau=.060; ///< Постоянная времени сглаживания, с.
+static constexpr double baro_gap=.120; ///< Максимальный разрыв между отсчётами, с.
+
+/** @brief Перевести давление в высоту стандартной атмосферы и сгладить по времени ФК.
+ * @param s Снимок с новым SCALED_PRESSURE. Вызывать под ms_mtx. */
+static void baro_accept(const FcTelemetry &s)
+{
+    if (!s.baro_ms || !(s.pressure_hpa>=200 && s.pressure_hpa<=1200)) return;
+    const double boot=s.baro_ms*.001;
+    // Условный ноль сокращается при вычислении разности на границах интервала.
+    const double raw=44330.*(1.-pow(s.pressure_hpa/1013.25,.190294957));
+    double filtered=raw;
+    if (baro_count) {
+        const Measurement &prev=heights[(baro_count-1)%32];
+        const double dt=boot-prev.boot;
+        if (dt<=0) return;
+        // Не растягиваем пропуск или скачок давления на следующие пакеты движения.
+        if (dt>baro_gap+1e-9 || fabs(raw-prev.values[1])>3.) baro_count=0;
+        else filtered=prev.values[0]-expm1(-dt/baro_tau)*(raw-prev.values[0]);
+    }
+    if (!baro_count) ++baro_series;
+    heights[baro_count++ % 32]={boot,s.t_baro,{filtered,raw}};
+}
 
 /** @brief Найти значения для кадра без ожидания будущих пакетов.
  * @param data кольцо @param size ёмкость @param count счётчик @param target boot-время кадра
@@ -63,7 +88,13 @@ void fc_frame(MavState *out,double capture_t)
     out->pos_used_boot_s=out->pos_boot_ms*.001;
     if (out->sync_valid) {
         double target=capture_t+ms.sync_offset;
-        Measurement a={},p={};
+        Measurement a={},p={},b={};
+        uint32_t stamp=0;
+        if (baro_count>=2 && sample_at(heights,32,baro_count,target,baro_gap,false,b,stamp)!=3) {
+            out->baro_height_m=b.values[0];
+            out->baro_used_boot_s=b.boot;
+            out->baro_series=baro_series;
+        }
         out->att_alignment=sample_at(attitudes,256,att_count,target,.2,true,a,out->att_boot_ms);
         out->pos_alignment=sample_at(positions,128,pos_count,target,.5,false,p,out->pos_boot_ms);
         out->t_att=out->att_alignment==3?0:a.receive;
@@ -92,8 +123,9 @@ void fc_history_accept(const FcPacket &packet,bool gap)
     const FcTelemetry &s=packet.data;
     pthread_mutex_lock(&ms_mtx);
     if (gap || s.sync_epoch!=ms.sync_epoch) {
-        imu_count=att_count=pos_count=0;
+        imu_count=att_count=pos_count=baro_count=0;
     }
+    if (s.t_baro && s.t_baro!=ms.t_baro) baro_accept(s);
     if (s.t_imu && s.t_imu!=ms.t_imu && (!imu_count || s.imu_ms>inertial[(imu_count-1)%256].ms)) {
         FcImuSample &sample=inertial[imu_count++ % 256];
         sample.ms=s.imu_ms;
@@ -114,7 +146,7 @@ void fc_history_reset()
     pthread_mutex_lock(&ms_mtx);
     ms=MavState{};
     last_publish=0;
-    imu_count=att_count=pos_count=0;
+    imu_count=att_count=pos_count=baro_count=0;
     pthread_mutex_unlock(&ms_mtx);
 }
 

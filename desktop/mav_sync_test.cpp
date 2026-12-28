@@ -581,7 +581,7 @@ int main()
     setenv("VO_NO_LIVE","1",1);
     setenv("VO_RECORD_IMU","1",1);
     setenv("VO_ODOMETRY_EKF","1",1);
-    setenv("VO_GROUND_DELTA","1",1);
+    setenv("VO_BODY_DELTA","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
@@ -716,6 +716,6 @@ int main()
     fclose(log);
     unlink((std::string(directory)+"/imu.csv").c_str());
     unlink(gps_path.c_str()); unlink(log_path.c_str()); unlink(uart.c_str()); rmdir(directory);
-    puts("PASS: UART -> flight_controller -> FC03 -> frame; GPS, restart, exclusivity, log append");
+    puts("PASS: UART -> flight_controller -> FC04 -> frame; GPS, restart, exclusivity, log append");
     return 0;
 }

@@ -1,5 +1,5 @@
 /** @file flight_controller_main.cpp
- * @brief Сбор телеметрии ФК для vo. Один поток владеет UART, MAVLink, журналами и сокетом FC03.
+ * @brief Сбор телеметрии ФК для vo. Один поток владеет UART, MAVLink, журналами и сокетом FC04.
  */
 #include "../record/record_ipc.h"
 #include "../hw/mavlink_rx.h"

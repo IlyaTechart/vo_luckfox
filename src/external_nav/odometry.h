@@ -42,11 +42,10 @@ struct BodyDelta {
     MetricPose first{}, last{}; ///< Ориентации на границах интервала без привязки к северу.
     uint64_t session=0, begin=0, end=0; ///< Сеанс лазера и время экспозиций, мкс.
     double forward=0, right=0; ///< Сумма шагов в горизонтальных осях текущего корпуса, м.
-    double start_h=0, end_h=0; ///< Высота над опорной поверхностью на границах, м.
     float confidence=100; ///< Худший отклик за интервал, проценты.
 };
 
-/** @brief Подготовить синхронную ориентацию без начального курса и привязки GPS.
+/** @brief Сохранить ориентацию и баровысоту кадра без привязки GPS.
  * @param mav Телеметрия на кадр. @param t Экспозиция, с. @param yaw Локальный угол шага, рад.
  * @param response Отклик ФК. @return Поза для последующей обработки или пустая при отказе. */
 MetricPose body_pose(const MavState &mav,double t,double yaw,float response);

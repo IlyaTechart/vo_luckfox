@@ -763,12 +763,12 @@ int main(int argc, char **argv)
     PhaseHeading heading{};
     OdometryHeading odom_heading{};
     GroundDelta ground_delta{};
-    if (mav_odometry==2) setenv("VO_GROUND_DELTA","1",1);
-    else unsetenv("VO_GROUND_DELTA");
+    if (mav_odometry==2) setenv("VO_BODY_DELTA","1",1);
+    else unsetenv("VO_BODY_DELTA");
     if (mav_odometry) {
         setenv("VO_ODOMETRY_EKF","1",1);
         if (mav_odometry==2)
-            fprintf(stderr,"vo: VISION_POSITION_DELTA 11011 body FRD, EKF attitude + laser or confirmed standstill\n");
+            fprintf(stderr,"vo: VISION_POSITION_DELTA 11011 body FRD, EKF attitude + laser + barometer or confirmed standstill\n");
         else fprintf(stderr,"vo: ODOMETRY waiting for EKF attitude and stable yaw\n");
     } else unsetenv("VO_ODOMETRY_EKF");
     const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;

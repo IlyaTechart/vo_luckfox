@@ -1,5 +1,5 @@
 /** @file fc_packet.h
- * @brief Локальный протокол FC03 для одного Linux-хоста (ARM EABI или x86-64, little-endian).
+ * @brief Локальный протокол FC04 для одного Linux-хоста (ARM EABI или x86-64, little-endian).
  * Один SOCK_SEQPACKET передаёт один полный снимок. Метки UART в CLOCK_MONOTONIC, с.
  */
 #pragma once
@@ -38,20 +38,23 @@ struct FcTelemetry {
     float acc[3], gyro[3]; ///< Удельная сила (м/с²) и угловая скорость (рад/с), оси FRD.
     uint16_t ekf_flags; ///< Флаги EKF_STATUS_REPORT от выбранного автопилота.
     double t_ekf; ///< Время приёма статуса фильтра на Zero, с.
+    double t_baro; ///< Время приёма SCALED_PRESSURE на Zero, с.
+    uint32_t baro_ms; ///< Метка давления по часам ФК, мс.
+    float pressure_hpa; ///< Абсолютное давление первого барометра, гПа.
 };
 
-/** @brief Заголовок FC03, номер публикации и полный снимок. Счётчик начинается с 1 на новом соединении. */
+/** @brief Заголовок FC04, номер публикации и полный снимок. Счётчик начинается с 1 на новом соединении. */
 struct FcPacket {
-    uint32_t version; ///< Байты ASCII FC03.
+    uint32_t version; ///< Байты ASCII FC04.
     uint32_t sequence; ///< Растёт также при переполнении очереди сокета.
     double published; ///< CLOCK_MONOTONIC, с.
     FcTelemetry data; ///< Данные одного владельца UART.
 };
 constexpr int FC_CHANNEL = 3; ///< Номер унаследованного сокета в процессе flight_controller.
-constexpr uint32_t FC_VERSION = 0x33304346; ///< FC03 передаёт состояние EKF.
+constexpr uint32_t FC_VERSION = 0x34304346; ///< FC04 включает барометр.
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(int)==4 && sizeof(unsigned)==4 &&
               sizeof(float)==4 && sizeof(double)==8 && std::numeric_limits<float>::is_iec559 &&
-              std::numeric_limits<double>::is_iec559, "FC03 scalar ABI");
+              std::numeric_limits<double>::is_iec559, "FC04 scalar ABI");
 static_assert(offsetof(FcTelemetry,roll)==88 && offsetof(FcTelemetry,att_boot_ms)==136 &&
               offsetof(FcTelemetry,t_ekf)==224 && offsetof(FcPacket,data)==16 &&
-              sizeof(FcPacket)==248, "FC03 layout");
+              offsetof(FcTelemetry,t_baro)==232 && sizeof(FcPacket)==264, "FC04 layout");

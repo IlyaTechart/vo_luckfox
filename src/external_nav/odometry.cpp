@@ -140,6 +140,11 @@ MetricPose body_pose(const MavState &mav,double t,double yaw,float response)
     MetricPose p{(uint32_t)((t+mav.sync_offset)*1000),mav.att_boot_ms,mav.sync_epoch,
                  {mav.roll,-mav.pitch,(float)std::remainder(-yaw,2*M_PI)},true};
     p.response=response;
+    if (mav.baro_series && std::isfinite(mav.baro_height_m) && std::isfinite(mav.baro_used_boot_s)) {
+        p.baro_height_m=mav.baro_height_m;
+        p.baro_used_boot_s=mav.baro_used_boot_s;
+        p.baro_series=mav.baro_series;
+    }
     return p;
 }
 
@@ -164,12 +169,12 @@ void body_delta_add(BodyDelta &s,const MetricResult &r)
     const double dr=std::remainder(p.angles[0]-s.last.angles[0],2*M_PI);
     const double dp=p.angles[1]-s.last.angles[1];
     if (!s.end || s.session!=r.laser_session || p.epoch!=s.last.epoch ||
+        !p.baro_series || p.baro_series!=s.last.baro_series ||
         us<=s.end || us-s.end>120000 || us-s.begin>DELTA_MAX_US ||
         std::sqrt(dr*dr+dp*dp+turn*turn)>6.e-6*(us-s.end)) {
         s={};
         s.first=p;
         s.begin=us;
-        s.start_h=r.end_height;
         s.session=r.laser_session;
     } else {
         // Все шаги одного сообщения нужны в осях ПОСЛЕДНЕГО кадра. Сначала переносим
@@ -181,7 +186,6 @@ void body_delta_add(BodyDelta &s,const MetricResult &r)
         s.confidence=std::fmin(s.confidence,100.f*p.response);
     }
     s.end=us;
-    s.end_h=r.end_height;
     s.last=p;
 }
 
@@ -200,15 +204,19 @@ static void body_quaternion(const MetricPose &p,double q[4])
 
 bool body_delta_take(BodyDelta &s,VisionDeltaPacket &out)
 {
-    if (!s.begin || s.end<=s.begin) return false;
+    // При удержании одного и того же отсчёта ждём следующего, сохраняя сумму шагов.
+    if (!s.begin || s.end<=s.begin || !s.first.baro_series ||
+        s.first.baro_series!=s.last.baro_series ||
+        !(s.last.baro_used_boot_s>s.first.baro_used_boot_s)) return false;
+    // Сначала вертикаль в местной системе (вниз положительно), затем поворот всего вектора в FRD.
+    const double down=s.first.baro_height_m-s.last.baro_height_m;
+    if (!std::isfinite(down)) return false;
     out={};
     out.version=DELTA_VERSION;
     out.us=s.end;
     out.dt_us=s.end-s.begin;
     out.epoch=s.last.epoch;
     out.confidence=s.confidence;
-    // Увеличение вертикальной дальности над плоской поверхностью означает подъём.
-    const double down=s.start_h-s.end_h;
     const double roll=s.last.angles[0], pitch=-s.last.angles[1];
     const double cr=std::cos(roll), sr=std::sin(roll), cp=std::cos(pitch), sp=std::sin(pitch);
     const double z=sp*s.forward+cp*down;
@@ -230,7 +238,6 @@ bool body_delta_take(BodyDelta &s,VisionDeltaPacket &out)
     out.angle[2]=k*v;
     s.first=s.last;
     s.begin=s.end;
-    s.start_h=s.end_h;
     s.forward=s.right=0;
     s.confidence=100;
     return true;

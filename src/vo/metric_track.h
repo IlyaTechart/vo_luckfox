@@ -17,6 +17,8 @@ struct MetricPose {
     double fc_down_m=NAN; ///< Относительная высота контроллера со знаком вниз на экспозиции, м.
     double heading_offset=NAN; ///< Привязка осей VO к северу для ODOMETRY на этой экспозиции, рад.
     float response=NAN; ///< Отклик принятой пары орто-ФК для VISION_POSITION_DELTA.
+    double baro_height_m=NAN, baro_used_boot_s=NAN; ///< Только для выдачи приращений, высота (м) и время ФК (с).
+    unsigned baro_series=0; ///< Серия давления на экспозиции, 0 при отсутствии измерения.
 };
 
 /** @brief Вход одного кадра. fc_m уже привязана к экспозиции и включает высоту установки. */

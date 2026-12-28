@@ -39,6 +39,7 @@
 #define ID_SYSTEM_TIME  2
 #define ID_GPS_RAW_INT  24
 #define ID_SCALED_IMU   26 ///< Основной IMU автопилота.
+#define ID_SCALED_PRESSURE 29 ///< Давление первого барометра, гПа.
 #define ID_ATTITUDE     30
 #define ID_GLOBAL_POS   33
 #define ID_VFR_HUD      74
@@ -54,7 +55,8 @@ static double imu_request; ///< Последний запрос SCALED_IMU.
 static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
 static bool want_ekf; ///< Запрашивать статус только для выхода ODOMETRY.
 static double ekf_request; ///< Время последнего запроса статуса EKF на Zero.
-static bool want_ground; ///< Запрашивать статус посадки только для приращений.
+static bool want_delta; ///< Запрашивать давление и статус посадки только для приращений.
+static double baro_request; ///< Время последнего запроса давления, с.
 static double ground_request, last_state, ground_since; ///< Запрос, ответ и начало непрерывной стоянки, с.
 static constexpr double state_timeout=.3; ///< До трёх периодов статуса на частоте 10 Гц.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
@@ -105,6 +107,7 @@ static int crc_extra(unsigned id)
     case ID_SYSTEM_TIME:  return 137;
     case ID_GPS_RAW_INT:  return 24;
     case ID_SCALED_IMU:   return 170;
+    case ID_SCALED_PRESSURE: return 115;
     case ID_ATTITUDE:     return 39;
     case ID_GLOBAL_POS:   return 104;
     case ID_VFR_HUD:      return 20;
@@ -133,7 +136,7 @@ template <typename T> static T get(const uint8_t *p, int off) { T v; memcpy(&v, 
 static void update_sync(double t)
 {
     ms.sync_valid = time_sync_estimate(clock_sync, t, ms.sync_offset, ms.sync_rtt);
-    if (ms.sync_epoch!=clock_sync.epoch) ms.t_ekf=last_state=ground_since=0;
+    if (ms.sync_epoch!=clock_sync.epoch) ms.t_baro=ms.t_ekf=last_state=ground_since=0;
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
@@ -204,6 +207,17 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         ms.ekf_flags=get<uint16_t>(p,20);
         ms.t_ekf=t;
         break;
+    case ID_SCALED_PRESSURE: {
+        const uint32_t boot=get<uint32_t>(p,0);
+        const float pressure=get<float>(p,4);
+        // Дубликат не должен продлевать срок годности старого давления.
+        if (!want_delta || !boot || (ms.t_baro && boot<=ms.baro_ms) ||
+            !(pressure>=200 && pressure<=1200)) return;
+        ms.baro_ms=boot;
+        ms.pressure_hpa=pressure;
+        ms.t_baro=t;
+        break;
+    }
     case ID_SCALED_IMU:
         if (!want_imu) return;
         ms.imu_ms = get<uint32_t>(p,0);
@@ -429,7 +443,7 @@ bool mav_send_delta(const VisionDeltaPacket &p)
         stationary=stationary && p.angle[i]==0 && p.position[i]==0;
     }
     // Проверяем последний ответ прямо перед UART, включая время ожидания в сокете.
-    const bool ground=p.version==GROUND_VERSION && stationary && want_ground && ground_since>0 &&
+    const bool ground=p.version==GROUND_VERSION && stationary && want_delta && ground_since>0 &&
         now-last_state<=state_timeout && p.us>=p.dt_us && (p.us-p.dt_us)*1e-6>=ground_since;
     if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
         !ms.sync_valid || p.epoch!=ms.sync_epoch || (p.version!=DELTA_VERSION && !ground) ||
@@ -526,7 +540,12 @@ int mav_poll(int timeout_ms,int wake_fd)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
-        if (want_ground && s.sysid && t-ground_request>REQ_EVERY &&
+        if (want_delta && s.sysid && t-baro_request>REQ_EVERY &&
+            (!baro_request || t-s.t_baro>.2)) {
+            request_interval(s.sysid,ID_SCALED_PRESSURE,40000);
+            baro_request=t;
+        }
+        if (want_delta && s.sysid && t-ground_request>REQ_EVERY &&
             (!ground_request || t-last_state>state_timeout)) {
             request_interval(s.sysid,ID_EXTENDED_SYS_STATE,100000);
             ground_request=t;
@@ -579,8 +598,8 @@ int mav_open(const char *dev, int baud,unsigned epoch)
     last_heartbeat=0;
     want_imu=getenv("VO_RECORD_IMU")!=nullptr;
     want_ekf=getenv("VO_ODOMETRY_EKF")!=nullptr;
-    want_ground=getenv("VO_GROUND_DELTA")!=nullptr;
-    ground_request=last_state=ground_since=0;
+    want_delta=getenv("VO_BODY_DELTA")!=nullptr;
+    baro_request=ground_request=last_state=ground_since=0;
     ekf_request=0;
     imu_request=0;
     memset(&ms, 0, sizeof(ms));
@@ -689,11 +708,13 @@ void mav_write_live(const char *path, const char *who)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "who=%s seq=%u odom_tx=%u odom_drop=%u odom_max_ms=%.1f age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
-               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u ground_accepted=%u\n",
+               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u ground_accepted=%u "
+               "pressure_hpa=%.3f age_baro=%.3f\n",
             who, ++seq, tx.sent, tx.dropped, tx.max_age_ms, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
             s.alt_rel, s.alt_msl, s.climb, s.groundspeed, s.fix, s.sats, s.n_msgs, s.n_crc_err, s.n_att,
             s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch,
-            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id,tx.ground_accepted);
+            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id,tx.ground_accepted,
+            s.pressure_hpa,s.t_baro>0 ? now-s.t_baro : -1.);
     fclose(f);
     rename(tmp, path);      // атомарная подмена: веб читает всегда целую строку
 }

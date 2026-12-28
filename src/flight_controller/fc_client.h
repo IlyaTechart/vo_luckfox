@@ -16,6 +16,8 @@ bool fc_send_delta(const VisionDeltaPacket &packet);
 struct MavState : FcTelemetry {
     double att_used_boot_s, pos_used_boot_s; ///< время использованной оценки (исходной или интерполированной)
     int att_alignment, pos_alignment; ///< 0 — последние без sync, 1 — удержание, 2 — интерполяция, 3 — нет данных
+    double baro_height_m, baro_used_boot_s; ///< Сглаженная баровысота на кадр, м, и время по часам ФК, с.
+    unsigned baro_series; ///< Непрерывная серия давления, 0 при отсутствии опоры на кадр.
 };
 
 /** @brief Запускает поток IPC и контролирует дочерний процесс до fc_stop().
