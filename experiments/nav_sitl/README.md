@@ -112,3 +112,17 @@ UART. В `delivery.csv` сверяются пакеты из `vo_wire.bin` с з
 метки DataFlash, без подбора ближайших пар. `sigma_median_mps` — медиана оценки
 шума, которую задают уверенность VO и параметры EKF3. Прохождение порога
 само по себе не подтверждает применение измерения.
+
+### Стоянка и отсутствие измерений VO
+
+Из корня репозитория с локальными DataFlash №098 и №100 и снимком стенда
+выполните команду ниже, подставив новую метку вместо `stand01`.
+
+```bash
+unshare -Urn sh -ec 'ip link set lo up; exec "$@"' sh tools/webui/.venv/bin/python -B experiments/nav_sitl/ground_check.py stand01
+```
+
+Тест запускает 13 изолированных сценариев без арминга. Для отдельных
+случаев есть `--cases`, например `--cases still-gap still-zero`.
+Ход проверки и координаты находятся в `runs/stand01/<сценарий>/check.json`
+и `xy.csv`. [Ограничения и результаты](../../docs/research/ground_delta_1228.md).
