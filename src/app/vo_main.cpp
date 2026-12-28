@@ -762,10 +762,13 @@ int main(int argc, char **argv)
     // Запрашиваем SCALED_IMU и при работе без записи. Журнал открывается только с -rec.
     PhaseHeading heading{};
     OdometryHeading odom_heading{};
+    GroundDelta ground_delta{};
+    if (mav_odometry==2) setenv("VO_GROUND_DELTA","1",1);
+    else unsetenv("VO_GROUND_DELTA");
     if (mav_odometry) {
         setenv("VO_ODOMETRY_EKF","1",1);
         if (mav_odometry==2)
-            fprintf(stderr,"vo: VISION_POSITION_DELTA 11011 body FRD, waiting for EKF attitude and laser\n");
+            fprintf(stderr,"vo: VISION_POSITION_DELTA 11011 body FRD, EKF attitude + laser or confirmed standstill\n");
         else fprintf(stderr,"vo: ODOMETRY waiting for EKF attitude and stable yaw\n");
     } else unsetenv("VO_ODOMETRY_EKF");
     const bool use_gyro = phase_ortho && mav_yaw && mav_tilt;
@@ -1077,19 +1080,17 @@ int main(int argc, char **argv)
         if (was_aligned!=std::isfinite(odom_heading.offset))
             fprintf(stderr,"vo: ODOMETRY frame %d epoch %u yaw %.2f deg offset %.2f deg\n",
                     frame,odom_heading.epoch,frame_mav.yaw*180/M_PI,odom_heading.offset*180/M_PI);
-        metric.update({frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
+        const MetricFrame observation{frame,state->mode,t_frame,state->X,state->Y,fc_height,frame_mav.sync_epoch,
                        state->mode != TM_LOST && !state->no_height, !!state->initialized,has_tilt ? tilt_t : t_frame,down,pose,rotation,
                        use_gyro && imu.valid ? frame_mav.roll : NAN, frame_mav.pitch, state->psi,
-                       adaptive_phase ? phase_noise_weight(heading.rate_energy,fc_height) : NAN},
-                      laser,write_metric);
+                       adaptive_phase ? phase_noise_weight(heading.rate_energy,fc_height) : NAN};
+        metric.update(observation,laser,write_metric);
         // Лазер иногда закрывает сразу несколько шагов. Не создаём очередь старых поз.
         if (odom_ready && pose.valid && state->mode==TM_OK && !state->no_height && !state->initialized)
             fc_send_odometry(odom_packet);
         if (mav_odometry==2) {
             VisionDeltaPacket delta{};
-            if (!pose.valid || state->mode!=TM_OK || state->no_height || state->initialized)
-                body_delta={};
-            else if (body_delta_take(body_delta,delta) && !fc_send_delta(delta))
+            if (body_delta_frame(body_delta,ground_delta,observation,frame_mav,delta) && !fc_send_delta(delta))
                 body_delta={};
         }
 #ifdef VO_PHASE_TRACE

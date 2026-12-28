@@ -330,6 +330,7 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
     MetricTrack track(100,false,true,MetricTrack::PHASE,grf ? MetricTrack::GRF_ABSOLUTE : MetricTrack::VERIFIED);
     stream_history={};
     stream_delta={};
+    GroundDelta ground{};
     VisionDeltaPacket delta{};
     M01History laser{};
     OdometryHeading heading{};
@@ -367,8 +368,9 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         stream_ready=false;
         fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
         const MetricPose pose=body ? body_pose(fc,t,0,.85f) : odometry_pose(heading,fc,t,0,0);
-        track.update({i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose},laser,collect_step);
-        if (body) stream_ready=body_delta_take(stream_delta,delta);
+        const MetricFrame frame{i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose};
+        track.update(frame,laser,collect_step);
+        if (body) stream_ready=body_delta_frame(stream_delta,ground,frame,fc,delta);
         if (i<=0) continue;
         const bool expected=i%5==0 && i<=50;
         check(stream_ready==expected,"laser cadence and dropout");
@@ -456,6 +458,102 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
            grf ? "GRF-500" : "JC02",seen,body?"VISION_POSITION_DELTA":"ODOMETRY",max_age);
 }
 
+/** @brief Проверить стоянку без лазера на том же UART после передачи обычных шагов.
+ * @param fd Порт имитатора. @param epoch Эпоха контроллера. @param bytes Остаток потока. */
+static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+{
+    BodyDelta body{};
+    GroundDelta g{};
+    MavState m{};
+    m.sync_epoch=epoch;
+    m.ekf_flags=m.sync_valid=m.att_alignment=1;
+    m.acc[2]=-9.81f;
+    m.sync_offset=10;
+    const double base=now();
+    unsigned seen=0;
+    for (int i=0;i<=55;++i) {
+        const double t=base+.04*i;
+        const double wait=t-now();
+        if (wait>0) usleep((useconds_t)(wait*1e6));
+        m.att_used_boot_s=t+10;
+        m.imu_ms=(uint32_t)((t+10)*1000);
+        m.t_ekf=m.t_imu=t;
+        if (i%2==0) {
+            uint8_t att[28]={};
+            memcpy(att,&m.imu_ms,4);
+            send_packet(fd,30,39,att,sizeof(att));
+            // После взлёта чужой компонент продолжает сообщать о стоянке.
+            uint8_t status[2]={0,1};
+            send_packet(fd,245,130,status,2,42);
+            status[1]=(i>=22 && i<32) ? 2 : 1;
+            if (i<=36) send_packet(fd,245,130,status,2);
+        }
+        MetricFrame f{i,TM_OK,t,0,0,NAN,epoch,true,false};
+        f.pose=body_pose(m,t,0,.85f);
+        VisionDeltaPacket p{};
+        const bool ready=body_delta_frame(body,g,f,m,p);
+        check(ready==(i>=10 && i%5==0),"ground cadence");
+        if (ready) {
+            check(p.version==GROUND_VERSION && p.dt_us==200000,"ground interval");
+            check(fc_send_delta(p),"ground candidate IPC");
+        }
+        const double deadline=now()+.025;
+        do {
+            uint8_t data[512];
+            const int n=read(fd,data,sizeof(data));
+            if (n>0) bytes.insert(bytes.end(),data,data+n);
+            while (bytes.size()>=12) {
+                const size_t len=bytes[1]+12;
+                if (bytes.size()<len) break;
+                if (bytes[7]==111 && len>=28) {
+                    int64_t reply[2]={(int64_t)((now()+10)*1e9),0};
+                    memcpy(&reply[1],bytes.data()+18,8);
+                    send_packet(fd,111,34,reply,16);
+                }
+                if (bytes[7]==3 && bytes[8]==43) {
+                    check(len==56 && seen<4,"no zero after takeoff or stale status");
+                    const auto *b=bytes.data()+10;
+                    check(ready && !memcmp(b,&p.us,8) && !memcmp(b+8,&p.dt_us,8),"ground timestamps");
+                    for (int j=16;j<40;++j) check(!b[j],"zero motion");
+                    ++seen;
+                }
+                bytes.erase(bytes.begin(),bytes.begin()+len);
+            }
+            if (!ready) break;
+            usleep(500);
+        } while (now()<deadline);
+        // Вторая стоянка с 32-го кадра. На 40-м статус ещё свежий, на 45-м уже просрочен.
+        if (i==20) check(seen==3,"three consecutive ground packets");
+        if (i==35) check(seen==3,"no bridge across takeoff");
+        if (i==40) check(seen==4,"ground resumed");
+    }
+    check(seen==4,"no stale ground status");
+    for (int fault=0;fault<7;fault++) {
+        GroundDelta test{};
+        for (int i=0;i<=10;i++) {
+            const double t=base+3+.04*i;
+            auto sample=m;
+            sample.att_used_boot_s=t+10;
+            sample.imu_ms=(uint32_t)((t+10)*1000);
+            sample.t_imu=sample.t_ekf=t;
+            MetricFrame f{i,TM_OK,t,0,0,NAN,epoch,true,false};
+            f.pose=body_pose(sample,t,0,.85f);
+            if (i==9) {
+                if (fault==0) f.px=10;
+                if (fault==1) sample.acc[2]=-12;
+                if (fault==2) sample.gyro[0]=.2;
+                if (fault==3) sample.imu_ms-=200;
+                if (fault==4) f.mode=TM_LOST;
+                if (fault==5) f.pose.valid=false;
+                if (fault==6) f.pose.epoch++;
+            }
+            VisionDeltaPacket p{};
+            check(!body_delta_frame(body,test,f,sample,p),"interrupted standstill");
+        }
+    }
+    puts("PASS: ground delta 5 Hz, motion, takeoff, foreign and stale status");
+}
+
 /** @brief Проверить фильтр и обмен через UART. @return код проверки. */
 int main()
 {
@@ -483,10 +581,11 @@ int main()
     setenv("VO_NO_LIVE","1",1);
     setenv("VO_RECORD_IMU","1",1);
     setenv("VO_ODOMETRY_EKF","1",1);
+    setenv("VO_GROUND_DELTA","1",1);
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
-    bool ekf_requested=false;
+    bool ekf_requested=false, ground_requested=false;
     while(now()-begin<6 && !state.sync_valid) {
         double t=now();
         if(t-last>.02) {
@@ -533,6 +632,7 @@ int main()
                 memcpy(&period,bytes.data()+14,4);
                 memcpy(&cmd,bytes.data()+38,2);
                 if (cmd==511 && id==193 && period==500000) ekf_requested=true;
+                if (cmd==511 && id==245 && period==100000) ground_requested=true;
             }
             if(bytes[7]==111) {
                 int64_t payload[2]={(int64_t)((now()+10)*1e9),0};
@@ -546,6 +646,7 @@ int main()
     }
     check(state.sync_valid,"real UART sync");
     check(ekf_requested,"request EKF_STATUS_REPORT at 2 Hz");
+    check(ground_requested,"request EXTENDED_SYS_STATE at 10 Hz");
     check(state.ekf_flags==167 && state.t_ekf>begin,"EKF status from selected component");
     check(!state.t_hud && isfinite(state.roll),"invalid HUD/ATT discarded");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
@@ -572,6 +673,7 @@ int main()
     check_stream(fd,state.sync_epoch,bytes,false);
     check_stream(fd,state.sync_epoch,bytes,true);
     check_stream(fd,state.sync_epoch,bytes,true,true);
+    check_ground(fd,state.sync_epoch,bytes);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;

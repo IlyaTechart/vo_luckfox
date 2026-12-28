@@ -59,3 +59,18 @@ void body_delta_add(BodyDelta &s,const MetricResult &r);
  * @param[in,out] s Интервал выдачи. @param[out] out Полный пакет.
  * @return Есть новое измерение с непрерывной историей. */
 bool body_delta_take(BodyDelta &s,VisionDeltaPacket &out);
+
+/** @brief Проверка покоя по кадрам и IMU при отсутствии метрического шага. */
+struct GroundDelta {
+    uint64_t since=0, begin=0, last=0; ///< Начало наблюдения, пакета и последняя экспозиция, мкс.
+    unsigned epoch=0; ///< Эпоха часов на старте проверки.
+    double x=0, y=0, x0=0, y0=0; ///< Последняя точка и начало окна, пиксели.
+    float confidence=100; ///< Минимальный отклик за интервал, проценты.
+};
+
+/** @brief Выбрать обычное приращение или запрос на передачу нуля при подтверждённой стоянке.
+ * @param[in,out] body Интервал измеренных шагов. @param[in,out] ground История покоя.
+ * @param f Кадр камеры. @param mav Телеметрия кадра. @param[out] out Пакет для владельца UART.
+ * @return Пакет готов к проверке и отправке. */
+bool body_delta_frame(BodyDelta &body,GroundDelta &ground,const MetricFrame &f,
+                      const MavState &mav,VisionDeltaPacket &out);

@@ -45,6 +45,7 @@
 #define ID_COMMAND_LONG 76
 #define ID_TIMESYNC 111 ///< обмен часами, CRC_EXTRA 34
 #define ID_EKF_STATUS 193 ///< EKF_STATUS_REPORT из ardupilotmega.xml.
+#define ID_EXTENDED_SYS_STATE 245 ///< Статус посадки по решению автопилота.
 #define CMD_SET_MESSAGE_INTERVAL 511    ///< MAV_CMD_SET_MESSAGE_INTERVAL: param1 — тип, param2 — период, мкс
 
 static FcTelemetry        ms;                  ///< состояние в потоке-владельце UART
@@ -53,6 +54,9 @@ static double imu_request; ///< Последний запрос SCALED_IMU.
 static bool want_imu; ///< Запрашивать сырые данные IMU для записи.
 static bool want_ekf; ///< Запрашивать статус только для выхода ODOMETRY.
 static double ekf_request; ///< Время последнего запроса статуса EKF на Zero.
+static bool want_ground; ///< Запрашивать статус посадки только для приращений.
+static double ground_request, last_state, ground_since; ///< Запрос, ответ и начало непрерывной стоянки, с.
+static constexpr double state_timeout=.3; ///< До трёх периодов статуса на частоте 10 Гц.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -76,6 +80,7 @@ static struct {
     uint8_t seq; ///< Независимая нумерация компонента VO.
     uint64_t last_us; ///< Защита от повтора экспозиции.
     unsigned sent, dropped; ///< Полностью отданы UART и отброшены до передачи.
+    unsigned ground_accepted; ///< Нулевые пакеты стоянки, принятые на передачу UART.
     unsigned message_id; ///< Тип последнего поставленного на передачу измерения.
     double max_age_ms; ///< Наибольший возраст при передаче в драйвер.
 } tx; ///< Состояние неблокирующей записи, один владелец.
@@ -106,6 +111,7 @@ static int crc_extra(unsigned id)
     case ID_COMMAND_LONG: return 152;
     case ID_TIMESYNC: return 34;
     case ID_EKF_STATUS: return 71;
+    case ID_EXTENDED_SYS_STATE: return 130;
     default:              return -1;
     }
 }
@@ -127,7 +133,7 @@ template <typename T> static T get(const uint8_t *p, int off) { T v; memcpy(&v, 
 static void update_sync(double t)
 {
     ms.sync_valid = time_sync_estimate(clock_sync, t, ms.sync_offset, ms.sync_rtt);
-    if (ms.sync_epoch!=clock_sync.epoch) ms.t_ekf=0;
+    if (ms.sync_epoch!=clock_sync.epoch) ms.t_ekf=last_state=ground_since=0;
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
@@ -188,6 +194,12 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         if (sysid==ms.sysid && compid==ms.compid) last_heartbeat=t;
         break;
     }
+    case ID_EXTENDED_SYS_STATE:
+        // Только MAV_LANDED_STATE_ON_GROUND. TAKEOFF, LANDING и неизвестный статус запрещают нули.
+        if (p[1]!=1) ground_since=0;
+        else if (!ground_since || t-last_state>state_timeout) ground_since=t;
+        last_state=t;
+        break;
     case ID_EKF_STATUS:
         ms.ekf_flags=get<uint16_t>(p,20);
         ms.t_ekf=t;
@@ -411,10 +423,16 @@ bool mav_send_delta(const VisionDeltaPacket &p)
     const double now=mono();
     const uint64_t us=(uint64_t)(now*1e6);
     update_sync(now);
-    bool finite=true;
-    for (int i=0;i<3;++i) finite=finite && isfinite(p.angle[i]) && isfinite(p.position[i]);
+    bool finite=true, stationary=true;
+    for (int i=0;i<3;++i) {
+        finite=finite && isfinite(p.angle[i]) && isfinite(p.position[i]);
+        stationary=stationary && p.angle[i]==0 && p.position[i]==0;
+    }
+    // Проверяем последний ответ прямо перед UART, включая время ожидания в сокете.
+    const bool ground=p.version==GROUND_VERSION && stationary && want_ground && ground_since>0 &&
+        now-last_state<=state_timeout && p.us>=p.dt_us && (p.us-p.dt_us)*1e-6>=ground_since;
     if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
-        !ms.sync_valid || p.epoch!=ms.sync_epoch || p.version!=DELTA_VERSION ||
+        !ms.sync_valid || p.epoch!=ms.sync_epoch || (p.version!=DELTA_VERSION && !ground) ||
         p.us>us || us-p.us>ODOM_MAX_US || !p.dt_us || p.dt_us>DELTA_MAX_US ||
         p.dt_us>p.us || p.us-p.dt_us<tx.last_us || !finite ||
         !(p.confidence>0 && p.confidence<=100)) {
@@ -437,6 +455,7 @@ bool mav_send_delta(const VisionDeltaPacket &p)
     crc=crc_acc(crc,106);
     memcpy(b+len,&crc,2);
     if (!send_frame(f,12+len,true)) { ++tx.dropped; return false; }
+    if (ground) ++tx.ground_accepted;
     tx.message_id=id;
     ++tx.seq;
     tx.last_us=p.us;
@@ -507,6 +526,11 @@ int mav_poll(int timeout_ms,int wake_fd)
         // GPS 5 Гц, время раз в секунду. Шлём не чаще REQ_EVERY.
         FcTelemetry s;
         mav_get(&s);
+        if (want_ground && s.sysid && t-ground_request>REQ_EVERY &&
+            (!ground_request || t-last_state>state_timeout)) {
+            request_interval(s.sysid,ID_EXTENDED_SYS_STATE,100000);
+            ground_request=t;
+        }
         if (want_ekf && s.sysid && t-ekf_request>REQ_EVERY &&
             (!ekf_request || t-s.t_ekf>1.5)) {
             request_interval(s.sysid,ID_EKF_STATUS,500000);
@@ -555,6 +579,8 @@ int mav_open(const char *dev, int baud,unsigned epoch)
     last_heartbeat=0;
     want_imu=getenv("VO_RECORD_IMU")!=nullptr;
     want_ekf=getenv("VO_ODOMETRY_EKF")!=nullptr;
+    want_ground=getenv("VO_GROUND_DELTA")!=nullptr;
+    ground_request=last_state=ground_since=0;
     ekf_request=0;
     imu_request=0;
     memset(&ms, 0, sizeof(ms));
@@ -663,11 +689,11 @@ void mav_write_live(const char *path, const char *who)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "who=%s seq=%u odom_tx=%u odom_drop=%u odom_max_ms=%.1f age_att=%.2f age_pos=%.2f age_hud=%.2f roll=%.2f pitch=%.2f yaw=%.2f "
-               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u\n",
+               "alt_rel=%.2f alt_msl=%.2f climb=%.2f gs=%.2f fix=%d sats=%d msgs=%u crc_err=%u att=%u bytes=%llu sysid=%d sync_valid=%d sync_rtt_ms=%.3f sync_offset_s=%.9f sync_epoch=%u ekf_flags=%u age_ekf=%.2f odom_id=%u ground_accepted=%u\n",
             who, ++seq, tx.sent, tx.dropped, tx.max_age_ms, a_att, a_pos, a_hud, s.roll * 57.29578f, s.pitch * 57.29578f, s.yaw * 57.29578f,
             s.alt_rel, s.alt_msl, s.climb, s.groundspeed, s.fix, s.sats, s.n_msgs, s.n_crc_err, s.n_att,
             s.n_bytes, s.sysid, s.sync_valid, s.sync_rtt*1000, s.sync_offset, s.sync_epoch,
-            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id);
+            (unsigned)s.ekf_flags,s.t_ekf>0 ? now-s.t_ekf : -1.,tx.message_id,tx.ground_accepted);
     fclose(f);
     rename(tmp, path);      // атомарная подмена: веб читает всегда целую строку
 }

@@ -19,6 +19,7 @@ struct OdometryPacket {
 static_assert(sizeof(OdometryPacket)==64,"ODM1");
 
 constexpr uint32_t DELTA_VERSION=0x31445056; ///< Сигнатура VPD1. Старый получатель отвергает пакет по размеру.
+constexpr uint32_t GROUND_VERSION=0x31475056; ///< VPG1. Отправка только после проверки стоянки владельцем UART.
 constexpr uint64_t DELTA_MAX_US=300000; ///< Длина одного подтверждённого интервала, мкс.
 
 /** @brief Относительное движение в текущих осях корпуса, без координат старта. */

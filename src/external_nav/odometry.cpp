@@ -235,3 +235,55 @@ bool body_delta_take(BodyDelta &s,VisionDeltaPacket &out)
     s.confidence=100;
     return true;
 }
+
+bool body_delta_frame(BodyDelta &body,GroundDelta &g,const MetricFrame &f,
+                      const MavState &m,VisionDeltaPacket &out)
+{
+    if (!f.pose.valid || !f.tracked || f.mode!=TM_OK || f.initialized) {
+        body={};
+        g={};
+        return false;
+    }
+    // Лазер может подтвердить сразу несколько кадров. Не заполняем паузы между его ответами.
+    if (body.end) {
+        g={};
+        return body_delta_take(body,out);
+    }
+    const auto norm=[](const float v[3]) { return std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); };
+    // Одной пропажи дальности недостаточно. Проверяем момент измерения IMU по часам полётника.
+    if (!(f.t>0 && f.t<1e12 && std::isfinite(f.px+f.py) && f.pose.response>=.5f &&
+          m.t_imu>0 && std::abs(m.imu_ms*.001-(f.t+m.sync_offset))<=.1 &&
+          norm(m.gyro)<.08 && std::abs(norm(m.acc)-9.80665)<.8)) {
+        g={};
+        return false;
+    }
+    const uint64_t us=std::llround(f.t*1e6);
+    if (!g.last || g.epoch!=f.pose.epoch || us<=g.last || us-g.last>120000 ||
+        std::hypot(f.px-g.x,f.py-g.y)>3 || std::hypot(f.px-g.x0,f.py-g.y0)>6) {
+        g={};
+        g.since=us;
+        g.epoch=f.pose.epoch;
+        g.x0=f.px;
+        g.y0=f.py;
+    }
+    g.last=us;
+    g.x=f.px;
+    g.y=f.py;
+    g.confidence=std::fmin(g.confidence,100.f*f.pose.response);
+    // Первые 200 мс только наблюдаем. Следующие интервалы отправляем примерно по 5 Гц.
+    if (us-(g.begin ? g.begin : g.since)<190000) return false;
+    const uint64_t begin=g.begin;
+    g.begin=us;
+    g.x0=f.px;
+    g.y0=f.py;
+    const float confidence=g.confidence;
+    g.confidence=100;
+    if (!begin || us-begin>DELTA_MAX_US) return false;
+    out={};
+    out.version=GROUND_VERSION;
+    out.us=us;
+    out.dt_us=us-begin;
+    out.epoch=g.epoch;
+    out.confidence=confidence;
+    return true;
+}
