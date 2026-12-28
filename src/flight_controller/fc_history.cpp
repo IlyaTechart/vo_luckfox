@@ -1,5 +1,5 @@
 /** @file fc_history.cpp
- * @brief История углов и позиции ФК. Вход из потока IPC, чтение из потока камеры.
+ * @brief История углов, позиции, IMU и барометра ФК. Вход из потока IPC, чтение из потока камеры.
  */
 #include "fc_history.h"
 #include <math.h>
@@ -45,7 +45,10 @@ static void baro_accept(const FcTelemetry &s)
         if (dt<=0) return;
         // Не растягиваем пропуск или скачок давления на следующие пакеты движения.
         if (dt>baro_gap+1e-9 || fabs(raw-prev.values[1])>3.) baro_count=0;
-        else filtered=prev.values[0]-expm1(-dt/baro_tau)*(raw-prev.values[0]);
+        else {
+            const double alpha=-expm1(-dt/baro_tau);
+            filtered=prev.values[0]+alpha*(raw-prev.values[0]);
+        }
     }
     if (!baro_count) ++baro_series;
     heights[baro_count++ % 32]={boot,s.t_baro,{filtered,raw}};

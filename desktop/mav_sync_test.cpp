@@ -3,6 +3,7 @@
  * Запуск: desktop/build/mav_sync_test. Плата не нужна.
  */
 #include "../src/flight_controller/fc_client.h"
+#include "../src/flight_controller/fc_history.h"
 #include "../src/external_nav/odometry.h"
 #include <stdio.h>
 #include <string>
@@ -232,6 +233,73 @@ static void check_odometry(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
     check(seen==1,"only one valid ODOMETRY");
     puts("PASS: MetricResult -> ODM1 -> flight_controller -> MAVLink 331 on PTY");
 }
+/** @brief Проверить задержку на подъёме 1 м/с, совмещение с экспозицией и разрывы давления. */
+static void check_barometer()
+{
+    fc_history_reset();
+    FcPacket packet{};
+    auto &s=packet.data;
+    s.sync_valid=1;
+    s.sync_offset=10;
+    MavState m{};
+    auto push=[&](int ms,double h,bool gap=false) {
+        packet.published=now();
+        s.baro_ms=20000+ms;
+        s.t_baro=10.5+ms*.001;
+        s.pressure_hpa=1013.25*pow(1.-h/44330.,1./.190294957);
+        fc_history_accept(packet,gap);
+        fc_frame(&m,10.+ms*.001);
+    };
+    push(0,0);
+    check(!m.baro_series,"baro needs a pair");
+    push(40,1);
+    check(m.baro_series && fabs(m.baro_height_m-.487)<.001,"light pressure smoothing");
+    fc_frame(&m,10.02);
+    check(fabs(m.baro_height_m-.243)<.001 && fabs(m.baro_used_boot_s-20.02)<1e-7,"baro interpolation");
+    BodyDelta interval{};
+    VisionDeltaPacket delta{};
+    for (int i=2;i<=50;++i) {
+        push(i*40,.96+i*.04);
+        if (i<45) continue;
+        // Реальная цепочка от давления до приращения при неизменной дальности.
+        MetricResult r{};
+        r.t=10.+i*.04;
+        r.laser_session=1;
+        r.grf_confirmed=r.measured=true;
+        r.reason="laser_confirmed";
+        r.mode=TM_OK;
+        r.laser_vertical_m=r.h=r.end_height=1.5;
+        r.step_x=r.step_y=0;
+        m.att_alignment=m.ekf_flags=1;
+        m.att_used_boot_s=r.t+m.sync_offset;
+        m.t_ekf=r.t;
+        r.pose=body_pose(m,r.t,0,.9f);
+        body_delta_add(interval,r);
+    }
+    check(body_delta_take(interval,delta) && delta.dt_us==200000 &&
+          fabs(delta.position[2]+.2)<.001,"filtered pressure to body delta at 1 m/s");
+    const double lag_ms=(2.96-m.baro_height_m)*1000;
+    check(fabs(lag_ms-42.2)<.5,"baro lag on ramp");
+    const unsigned series=m.baro_series;
+    fc_frame(&m,12.15);
+    check(!m.baro_series,"pressure expired");
+    push(2200,4);
+    check(!m.baro_series,"no pressure across gap");
+    push(2240,4);
+    check(m.baro_series && m.baro_series!=series && fabs(m.baro_height_m-4)<.001,"new reference after gap");
+    push(2280,20);
+    check(!m.baro_series,"reject pressure jump");
+    push(2320,20,true);
+    check(!m.baro_series,"reset on IPC loss");
+    push(2360,20);
+    check(m.baro_series,"baro reinitialized");
+    ++s.sync_epoch;
+    push(2400,20);
+    check(!m.baro_series,"baro reset on new clock");
+    fc_history_reset();
+    printf("PASS: barometer 25 Hz, 1 m/s ramp, filter lag %.2f ms\n",lag_ms);
+}
+
 /** @brief Проверить относительные шаги без начального курса, знаки FRD и сбросы. */
 static void check_body()
 {
@@ -241,6 +309,8 @@ static void check_body()
     m.sync_valid=m.att_alignment=1;
     m.ekf_flags=1;
     m.yaw=NAN; // В передатчике приращений глобальный курс не нужен.
+    m.baro_series=1;
+    m.baro_height_m=100;
     MetricResult r{};
     r.laser_session=1;
     r.grf_confirmed=r.measured=true;
@@ -251,7 +321,7 @@ static void check_body()
     r.t=10;
     auto add=[&](double deg) {
         r.t+=.04;
-        m.att_used_boot_s=m.t_ekf=r.t;
+        m.baro_used_boot_s=m.att_used_boot_s=m.t_ekf=r.t;
         r.pose=body_pose(m,r.t,deg*M_PI/180.,.8f);
         body_delta_add(s,r);
     };
@@ -260,17 +330,22 @@ static void check_body()
     r.step_y=-1;
     add(180);
     r.step_y=0;
-    r.end_height=1.6;
+    r.end_height=1.4; // Лазер показывает уменьшение расстояния, барометр — подъём.
+    m.baro_height_m+=.1;
     add(-179);
     check(body_delta_take(s,p) && p.dt_us==80000 && fabs(p.angle[2]-2*M_PI/180.)<1e-5 &&
           fabs(p.position[0]-cos(M_PI/180.))<1e-5 && fabs(p.position[1]+sin(M_PI/180.))<1e-5 &&
           fabs(p.position[2]+.1)<1e-5,"turn across north, current FRD and climb");
     check(!body_delta_take(s,p),"no double integration");
+    r.end_height=2.5;
+    add(-179);
+    check(body_delta_take(s,p) && fabs(p.position[2])<1e-6,"laser change alone is not a climb");
     add(0);
     check(!body_delta_take(s,p),"abrupt orientation reset");
-    for (int i=0;i<8;++i) {
+    for (int i=0;i<12;++i) {
         auto bad=r;
         bad.t+=.04;
+        bad.pose.baro_used_boot_s=bad.t;
         if (i==0) bad.measured=false;
         if (i==1) bad.mode=TM_PRED;
         if (i==2) bad.step_x=NAN;
@@ -279,16 +354,21 @@ static void check_body()
         if (i==5) bad.reason="laser_rejected";
         if (i==6) bad.t+=.3;
         if (i==7) bad.pose.valid=false;
+        if (i==8) bad.pose.baro_height_m=NAN;
+        if (i==9) bad.pose.baro_series=0;
+        if (i==10) ++bad.pose.baro_series;
+        if (i==11) bad.pose.baro_used_boot_s=r.t;
         auto h=s;
         body_delta_add(h,bad);
         check(!body_delta_take(h,p),"no bridge across invalid interval");
     }
     m.roll=.1;
+    m.baro_height_m-=.1;
     r.step_x=.2;
     add(0);
     check(body_delta_take(s,p) && fabs(p.angle[0]-.1)<1e-6 &&
-          fabs(p.position[1]-.2*cos(.1))<1e-6 && fabs(p.position[2]+.2*sin(.1))<1e-6,
-          "right step with roll");
+          fabs(p.position[1]-.2*cos(.1)-.1*sin(.1))<1e-6 &&
+          fabs(p.position[2]+.2*sin(.1)-.1*cos(.1))<1e-6,"right step and descent with roll");
     // Один и тот же физический шаг при произвольном выборе осей локального трека.
     m.roll=0;
     m.pitch=.15;
@@ -367,6 +447,9 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         }
         stream_ready=false;
         fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
+        fc.baro_series=1;
+        fc.baro_used_boot_s=t;
+        fc.baro_height_m=100-.5*i*.04;
         const MetricPose pose=body ? body_pose(fc,t,0,.85f) : odometry_pose(heading,fc,t,0,0);
         const MetricFrame frame{i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose};
         track.update(frame,laser,collect_step);
@@ -376,7 +459,7 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         check(stream_ready==expected,"laser cadence and dropout");
         if (stream_ready && body) {
             check(delta.dt_us==200000 && fabs(delta.position[0]-.2)<1e-5 &&
-                  fabs(delta.position[1])+fabs(delta.position[2])<1e-5 &&
+                  fabs(delta.position[1])+fabs(delta.position[2]-.1)<1e-5 &&
                   fabs(delta.confidence-85)<1e-4,"five optical steps, 1 m/s forward");
             if (i==5) {
                 auto bad=delta;
@@ -558,6 +641,7 @@ static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
 int main()
 {
     check_heading();
+    check_barometer();
     check_body();
     TimeSync s={}; double off=0,rtt=0;
     check(!time_sync_estimate(s,1,off,rtt),"initial invalid");
@@ -585,7 +669,7 @@ int main()
     check(fc_start(uart.c_str(),115200,-1,1,directory)==0,"start IPC client");
     std::vector<uint8_t> bytes;
     double begin=now(), last=0; MavState state={};
-    bool ekf_requested=false, ground_requested=false;
+    bool ekf_requested=false, ground_requested=false, baro_requested=false;
     while(now()-begin<6 && !state.sync_valid) {
         double t=now();
         if(t-last>.02) {
@@ -599,6 +683,14 @@ int main()
                 send_packet(fd,193,71,ekf,22,42);
             }
             uint8_t att[28]={}; uint32_t boot=(uint32_t)((t+10)*1000); memcpy(att,&boot,4);
+            if (baro_requested) {
+                uint8_t pressure[14]={};
+                memcpy(pressure,&boot,4);
+                for (const float value : {980.f,NAN,1013.25f}) {
+                    memcpy(pressure+4,&value,4);
+                    send_packet(fd,29,115,pressure,sizeof(pressure),value==980.f ? 42 : 1);
+                }
+            }
             float roll=.25f; memcpy(att+4,&roll,4); send_packet(fd,30,39,att,28);
             float bad = NAN;
             memcpy(att+4,&bad,4);
@@ -633,6 +725,7 @@ int main()
                 memcpy(&cmd,bytes.data()+38,2);
                 if (cmd==511 && id==193 && period==500000) ekf_requested=true;
                 if (cmd==511 && id==245 && period==100000) ground_requested=true;
+                if (cmd==511 && id==29 && period==40000) baro_requested=true;
             }
             if(bytes[7]==111) {
                 int64_t payload[2]={(int64_t)((now()+10)*1e9),0};
@@ -647,6 +740,7 @@ int main()
     check(state.sync_valid,"real UART sync");
     check(ekf_requested,"request EKF_STATUS_REPORT at 2 Hz");
     check(ground_requested,"request EXTENDED_SYS_STATE at 10 Hz");
+    check(baro_requested,"request SCALED_PRESSURE at 25 Hz");
     check(state.ekf_flags==167 && state.t_ekf>begin,"EKF status from selected component");
     check(!state.t_hud && isfinite(state.roll),"invalid HUD/ATT discarded");
     check(fabs(state.sync_offset-10)<.02 && state.sync_rtt<.1,"UART clock offset");
@@ -658,6 +752,7 @@ int main()
     MavState matched={}; double capture=now()-.05;
     fc_frame(&matched,capture);
     check(matched.sync_valid && matched.att_alignment==2,"capture interpolation");
+    check(matched.baro_series && fabs(matched.baro_height_m)<1e-6,"pressure from selected autopilot");
     check(fabs(matched.att_used_boot_s-capture-matched.sync_offset)<1e-6,"capture timestamp");
     fc_frame(&matched,now()-20);
     check(matched.att_alignment==3 && matched.t_att==0,"no data for old frame");
