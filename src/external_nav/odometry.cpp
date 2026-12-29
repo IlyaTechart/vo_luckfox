@@ -258,21 +258,37 @@ bool body_delta_frame(BodyDelta &body,GroundDelta &g,const MetricFrame &f,
     }
     const auto norm=[](const float v[3]) { return std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); };
     // Одной пропажи дальности недостаточно. Проверяем момент измерения IMU по часам полётника.
+    const double spin=norm(m.gyro),acc_error=std::abs(norm(m.acc)-9.80665);
     if (!(f.t>0 && f.t<1e12 && std::isfinite(f.px+f.py) && f.pose.response>=.5f &&
           m.t_imu>0 && std::abs(m.imu_ms*.001-(f.t+m.sync_offset))<=.1 &&
-          norm(m.gyro)<.08 && std::abs(norm(m.acc)-9.80665)<.8)) {
+          spin<.08 && acc_error<.8)) {
         g={};
         return false;
     }
     const uint64_t us=std::llround(f.t*1e6);
-    if (!g.last || g.epoch!=f.pose.epoch || us<=g.last || us-g.last>120000 ||
-        std::hypot(f.px-g.x,f.py-g.y)>3 || std::hypot(f.px-g.x0,f.py-g.y0)>6) {
+    bool restart=!g.last || g.epoch!=f.pose.epoch || us<=g.last || us-g.last>120000;
+    const bool quiet=spin<.02 && acc_error<.4;
+    if (!restart) {
+        // При дрожании разнонаправленные шаги компенсируются, при переносе — складываются.
+        const double dx=f.px-g.x,dy=f.py-g.y,step=std::hypot(dx,dy);
+        g.dx+=.1*(dx-g.dx);
+        g.dy+=.1*(dy-g.dy);
+        g.step+=.1*(step-g.step);
+        if (step>3 || std::hypot(f.px-g.x0,f.py-g.y0)>6) g.jitter=us;
+        if (g.jitter && us-g.jitter<400000) {
+            const bool directed=std::hypot(g.dx,g.dy)>.8*g.step;
+            restart=!quiet || !g.quiet_since || step>8 || directed;
+        }
+    }
+    if (restart) {
         g={};
         g.since=us;
         g.epoch=f.pose.epoch;
         g.x0=f.px;
         g.y0=f.py;
     }
+    if (!quiet) g.quiet_since=0;
+    else if (!g.quiet_since) g.quiet_since=us;
     g.last=us;
     g.x=f.px;
     g.y=f.py;
@@ -287,7 +303,10 @@ bool body_delta_frame(BodyDelta &body,GroundDelta &g,const MetricFrame &f,
     g.confidence=100;
     if (!begin || us-begin>DELTA_MAX_US) return false;
     out={};
-    out.version=GROUND_VERSION;
+    // До двух чистых окон владелец UART дополнительно требует разоружённый борт.
+    const bool jitter=g.jitter && us-g.jitter<400000;
+    if (jitter && (!g.quiet_since || us-g.quiet_since<380000)) return false;
+    out.version=jitter ? DISARMED_GROUND_VERSION : GROUND_VERSION;
     out.us=us;
     out.dt_us=us-begin;
     out.epoch=g.epoch;

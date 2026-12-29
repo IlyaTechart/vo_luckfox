@@ -59,6 +59,8 @@ static bool want_delta; ///< Запрашивать давление и стат
 static double baro_request; ///< Время последнего запроса давления, с.
 static double ground_request, last_state, ground_since; ///< Запрос, ответ и начало непрерывной стоянки, с.
 static constexpr double state_timeout=.3; ///< До трёх периодов статуса на частоте 10 Гц.
+static double disarmed_since; ///< Начало непрерывных HEARTBEAT без флага арминга, с.
+static constexpr double heartbeat_timeout=1.5; ///< Возраст подтверждения разоружения при частоте 1 Гц, с.
 static FILE *gps_f; ///< Трек GPS_RAW_INT с навигационным решением.
 static void (*on_sample)(const FcTelemetry &,double); ///< Получатель проверенных измерений.
 static FILE           *log_f = NULL;        ///< журнал mav.csv или NULL
@@ -136,7 +138,7 @@ template <typename T> static T get(const uint8_t *p, int off) { T v; memcpy(&v, 
 static void update_sync(double t)
 {
     ms.sync_valid = time_sync_estimate(clock_sync, t, ms.sync_offset, ms.sync_rtt);
-    if (ms.sync_epoch!=clock_sync.epoch) ms.t_baro=ms.t_ekf=last_state=ground_since=0;
+    if (ms.sync_epoch!=clock_sync.epoch) ms.t_baro=ms.t_ekf=last_state=ground_since=disarmed_since=0;
     ms.sync_epoch = clock_sync.epoch;
     // Проверяем домен по независимой исходной метке ATTITUDE. Без неё boot-привязка неизвестна.
     if (!ms.t_att || t-ms.t_att > 2. ||
@@ -194,7 +196,12 @@ static void handle(unsigned id, int sysid, int compid, const uint8_t *p)
         int type = p[4], autopilot = p[5];
         // Контроллер — не наземная станция (тип 6) и не «нет автопилота» (8).
         if (!ms.sysid && type != 6 && autopilot != 8) { ms.sysid = sysid; ms.compid = compid; }
-        if (sysid==ms.sysid && compid==ms.compid) last_heartbeat=t;
+        if (sysid==ms.sysid && compid==ms.compid) {
+            // Только штатный STANDBY. При арминге или потере статуса закрываем допуск сразу.
+            if ((p[6]&128) || p[7]!=3) disarmed_since=0;
+            else if (!disarmed_since || t-last_heartbeat>heartbeat_timeout) disarmed_since=t;
+            last_heartbeat=t;
+        }
         break;
     }
     case ID_EXTENDED_SYS_STATE:
@@ -443,7 +450,9 @@ bool mav_send_delta(const VisionDeltaPacket &p)
         stationary=stationary && p.angle[i]==0 && p.position[i]==0;
     }
     // Проверяем последний ответ прямо перед UART, включая время ожидания в сокете.
-    const bool ground=p.version==GROUND_VERSION && stationary && want_delta && ground_since>0 &&
+    const bool disarmed=p.version==DISARMED_GROUND_VERSION && disarmed_since>0 &&
+        now-last_heartbeat<=heartbeat_timeout && p.us>=p.dt_us && (p.us-p.dt_us)*1e-6>=disarmed_since;
+    const bool ground=(p.version==GROUND_VERSION || disarmed) && stationary && want_delta && ground_since>0 &&
         now-last_state<=state_timeout && p.us>=p.dt_us && (p.us-p.dt_us)*1e-6>=ground_since;
     if (!is_tty || !ms.sysid || !last_heartbeat || now-last_heartbeat>3 ||
         !ms.sync_valid || p.epoch!=ms.sync_epoch || (p.version!=DELTA_VERSION && !ground) ||
@@ -595,7 +604,7 @@ static speed_t baud_const(int baud)
 int mav_open(const char *dev, int baud,unsigned epoch)
 {
     tx={};
-    last_heartbeat=0;
+    last_heartbeat=disarmed_since=0;
     want_imu=getenv("VO_RECORD_IMU")!=nullptr;
     want_ekf=getenv("VO_ODOMETRY_EKF")!=nullptr;
     want_delta=getenv("VO_BODY_DELTA")!=nullptr;

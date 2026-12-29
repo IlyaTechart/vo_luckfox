@@ -542,8 +542,9 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
 }
 
 /** @brief Проверить стоянку без лазера на том же UART после передачи обычных шагов.
- * @param fd Порт имитатора. @param epoch Эпоха контроллера. @param bytes Остаток потока. */
-static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
+ * @param fd Порт имитатора. @param epoch Эпоха контроллера. @param bytes Остаток потока.
+ * @param jitter Воспроизвести дрожание, затем арминг при неизменном ON_GROUND. */
+static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool jitter)
 {
     BodyDelta body{};
     GroundDelta g{};
@@ -562,22 +563,31 @@ static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         m.imu_ms=(uint32_t)((t+10)*1000);
         m.t_ekf=m.t_imu=t;
         if (i%2==0) {
+            if (jitter) {
+                uint8_t hb[9]={0,0,0,0,2,3,0,3,3};
+                if (i>=22) hb[6]=128;
+                send_packet(fd,0,50,hb,9);
+                hb[6]=0;
+                send_packet(fd,0,50,hb,9,42);
+            }
             uint8_t att[28]={};
             memcpy(att,&m.imu_ms,4);
             send_packet(fd,30,39,att,sizeof(att));
             // После взлёта чужой компонент продолжает сообщать о стоянке.
             uint8_t status[2]={0,1};
             send_packet(fd,245,130,status,2,42);
-            status[1]=(i>=22 && i<32) ? 2 : 1;
-            if (i<=36) send_packet(fd,245,130,status,2);
+            status[1]=(!jitter && i>=22 && i<32) ? 2 : 1;
+            if (jitter || i<=36) send_packet(fd,245,130,status,2);
         }
         MetricFrame f{i,TM_OK,t,0,0,NAN,epoch,true,false};
+        if (jitter && i>=2) f.px=(i%2) ? 2 : -2;
         f.pose=body_pose(m,t,0,.85f);
         VisionDeltaPacket p{};
         const bool ready=body_delta_frame(body,g,f,m,p);
         check(ready==(i>=10 && i%5==0),"ground cadence");
         if (ready) {
-            check(p.version==GROUND_VERSION && p.dt_us==200000,"ground interval");
+            check(p.version==(jitter ? DISARMED_GROUND_VERSION : GROUND_VERSION) &&
+                  p.dt_us==200000,"ground interval");
             check(fc_send_delta(p),"ground candidate IPC");
         }
         const double deadline=now()+.025;
@@ -608,10 +618,14 @@ static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
         // Вторая стоянка с 32-го кадра. На 40-м статус ещё свежий, на 45-м уже просрочен.
         if (i==20) check(seen==3,"three consecutive ground packets");
         if (i==35) check(seen==3,"no bridge across takeoff");
-        if (i==40) check(seen==4,"ground resumed");
+        if (i==40) check(seen==(jitter ? 3u : 4u),"ground resumed only if allowed");
+    }
+    if (jitter) {
+        check(seen==3,"reject jitter when armed, even with foreign heartbeat");
+        return;
     }
     check(seen==4,"no stale ground status");
-    for (int fault=0;fault<7;fault++) {
+    for (int fault=0;fault<10;fault++) {
         GroundDelta test{};
         for (int i=0;i<=10;i++) {
             const double t=base+3+.04*i;
@@ -621,6 +635,8 @@ static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
             sample.t_imu=sample.t_ekf=t;
             MetricFrame f{i,TM_OK,t,0,0,NAN,epoch,true,false};
             f.pose=body_pose(sample,t,0,.85f);
+            if (fault==7) f.px=i*2;
+            if (fault>=8 && i>=2) f.px=(i%2) ? 2 : -2;
             if (i==9) {
                 if (fault==0) f.px=10;
                 if (fault==1) sample.acc[2]=-12;
@@ -629,6 +645,8 @@ static void check_ground(int fd,unsigned epoch,std::vector<uint8_t> &bytes)
                 if (fault==4) f.mode=TM_LOST;
                 if (fault==5) f.pose.valid=false;
                 if (fault==6) f.pose.epoch++;
+                if (fault==8) sample.gyro[1]=.03;
+                if (fault==9) sample.acc[2]=-10.4;
             }
             VisionDeltaPacket p{};
             check(!body_delta_frame(body,test,f,sample,p),"interrupted standstill");
@@ -768,7 +786,8 @@ int main()
     check_stream(fd,state.sync_epoch,bytes,false);
     check_stream(fd,state.sync_epoch,bytes,true);
     check_stream(fd,state.sync_epoch,bytes,true,true);
-    check_ground(fd,state.sync_epoch,bytes);
+    check_ground(fd,state.sync_epoch,bytes,false);
+    check_ground(fd,state.sync_epoch,bytes,true);
     unsigned epoch=state.sync_epoch;
     close(fd);
     double deadline=now()+1;

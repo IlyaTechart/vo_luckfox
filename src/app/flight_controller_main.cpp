@@ -105,7 +105,8 @@ int main(int argc,char **argv)
             if (n==sizeof(VisionDeltaPacket)) {
                 VisionDeltaPacket delta{};
                 memcpy(&delta,&packet,sizeof(delta));
-                if (delta.version==DELTA_VERSION || delta.version==GROUND_VERSION) mav_send_delta(delta);
+                if (delta.version==DELTA_VERSION || delta.version==GROUND_VERSION ||
+                    delta.version==DISARMED_GROUND_VERSION) mav_send_delta(delta);
             }
         }
         if (!stopped && latest.version) mav_send_odometry(latest);
