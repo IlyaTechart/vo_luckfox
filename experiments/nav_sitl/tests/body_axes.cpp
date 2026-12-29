@@ -35,19 +35,19 @@ static bool test(cv::Vec3d rpy,cv::Vec3d turn,cv::Vec3d step,double &max_p,doubl
         MavState m{};
         const auto a=rpy+turn*(i/3.);
         const double t=10+i*.04;
-        m.sync_valid=m.att_alignment=m.ekf_flags=m.baro_series=1;
-        m.t_ekf=m.att_used_boot_s=m.baro_used_boot_s=t;
+        m.sync_valid=m.att_alignment=m.ekf_flags=1;
+        m.t_ekf=m.att_used_boot_s=t;
         m.roll=a[0];
         m.pitch=a[1];
         m.yaw=std::remainder(a[2],2*CV_PI);
-        m.baro_height_m=100.-step[2]*i/3.;
         MetricResult r{};
         r.pose=body_pose(m,t,m.yaw,1);
         r.mode=TM_OK;
         r.measured=r.grf_confirmed=true;
         r.reason="laser_confirmed";
         r.laser_session=1;
-        r.h=r.end_height=r.laser_vertical_m=18.;
+        r.h=r.laser_vertical_m=18.;
+        r.end_height=18.-step[2]*i/3.;
         r.t=t;
         // В треке VO горизонтальные координаты идут в порядке восток, север.
         r.step_x=i ? step[1]/3. : 0.;

@@ -40,12 +40,13 @@ bool odometry_step(OdometryState &s,const MetricResult &r,OdometryPacket &out);
 /** @brief Незакрытый интервал между двумя сообщениями в осях корпуса. */
 struct BodyDelta {
     MetricPose first{}, last{}; ///< Ориентации на границах интервала без привязки к северу.
+    double first_height=NAN, last_height=NAN; ///< Сглаженная вертикальная дальность на границах, м.
     uint64_t session=0, begin=0, end=0; ///< Сеанс лазера и время экспозиций, мкс.
     double forward=0, right=0; ///< Сумма шагов в горизонтальных осях текущего корпуса, м.
     float confidence=100; ///< Худший отклик за интервал, проценты.
 };
 
-/** @brief Сохранить ориентацию и баровысоту кадра без привязки GPS.
+/** @brief Сохранить ориентацию и отклик кадра без привязки GPS.
  * @param mav Телеметрия на кадр. @param t Экспозиция, с. @param yaw Локальный угол шага, рад.
  * @param response Отклик ФК. @return Поза для последующей обработки или пустая при отказе. */
 MetricPose body_pose(const MavState &mav,double t,double yaw,float response);

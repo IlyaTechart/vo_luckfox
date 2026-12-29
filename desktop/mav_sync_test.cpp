@@ -261,7 +261,7 @@ static void check_barometer()
     for (int i=2;i<=50;++i) {
         push(i*40,.96+i*.04);
         if (i<45) continue;
-        // Реальная цепочка от давления до приращения при неизменной дальности.
+        // Изменение давления при неизменной дальности не должно создавать скорость.
         MetricResult r{};
         r.t=10.+i*.04;
         r.laser_session=1;
@@ -277,7 +277,7 @@ static void check_barometer()
         body_delta_add(interval,r);
     }
     check(body_delta_take(interval,delta) && delta.dt_us==200000 &&
-          fabs(delta.position[2]+.2)<.001,"filtered pressure to body delta at 1 m/s");
+          fabs(delta.position[2])<1e-6,"pressure ramp does not move laser Z");
     const double lag_ms=(2.96-m.baro_height_m)*1000;
     check(fabs(lag_ms-42.2)<.5,"baro lag on ramp");
     const unsigned series=m.baro_series;
@@ -309,8 +309,6 @@ static void check_body()
     m.sync_valid=m.att_alignment=1;
     m.ekf_flags=1;
     m.yaw=NAN; // В передатчике приращений глобальный курс не нужен.
-    m.baro_series=1;
-    m.baro_height_m=100;
     MetricResult r{};
     r.laser_session=1;
     r.grf_confirmed=r.measured=true;
@@ -321,7 +319,7 @@ static void check_body()
     r.t=10;
     auto add=[&](double deg) {
         r.t+=.04;
-        m.baro_used_boot_s=m.att_used_boot_s=m.t_ekf=r.t;
+        m.att_used_boot_s=m.t_ekf=r.t;
         r.pose=body_pose(m,r.t,deg*M_PI/180.,.8f);
         body_delta_add(s,r);
     };
@@ -330,22 +328,20 @@ static void check_body()
     r.step_y=-1;
     add(180);
     r.step_y=0;
-    r.end_height=1.4; // Лазер показывает уменьшение расстояния, барометр — подъём.
-    m.baro_height_m+=.1;
+    r.end_height=1.6;
     add(-179);
     check(body_delta_take(s,p) && p.dt_us==80000 && fabs(p.angle[2]-2*M_PI/180.)<1e-5 &&
           fabs(p.position[0]-cos(M_PI/180.))<1e-5 && fabs(p.position[1]+sin(M_PI/180.))<1e-5 &&
           fabs(p.position[2]+.1)<1e-5,"turn across north, current FRD and climb");
     check(!body_delta_take(s,p),"no double integration");
-    r.end_height=2.5;
+    r.laser_vertical_m=1.55; // Среднее за шаг не должно подменять дальность на экспозиции.
     add(-179);
-    check(body_delta_take(s,p) && fabs(p.position[2])<1e-6,"laser change alone is not a climb");
+    check(body_delta_take(s,p) && fabs(p.position[2])<1e-6,"same laser endpoints without pressure");
     add(0);
     check(!body_delta_take(s,p),"abrupt orientation reset");
     for (int i=0;i<12;++i) {
         auto bad=r;
         bad.t+=.04;
-        bad.pose.baro_used_boot_s=bad.t;
         if (i==0) bad.measured=false;
         if (i==1) bad.mode=TM_PRED;
         if (i==2) bad.step_x=NAN;
@@ -354,16 +350,16 @@ static void check_body()
         if (i==5) bad.reason="laser_rejected";
         if (i==6) bad.t+=.3;
         if (i==7) bad.pose.valid=false;
-        if (i==8) bad.pose.baro_height_m=NAN;
-        if (i==9) bad.pose.baro_series=0;
-        if (i==10) ++bad.pose.baro_series;
-        if (i==11) bad.pose.baro_used_boot_s=r.t;
+        if (i==8) bad.end_height=NAN;
+        if (i==9) bad.end_height=.1;
+        if (i==10) bad.grf_confirmed=false;
+        if (i==11) bad.laser_vertical_m=NAN;
         auto h=s;
         body_delta_add(h,bad);
         check(!body_delta_take(h,p),"no bridge across invalid interval");
     }
     m.roll=.1;
-    m.baro_height_m-=.1;
+    r.end_height=1.5;
     r.step_x=.2;
     add(0);
     check(body_delta_take(s,p) && fabs(p.angle[0]-.1)<1e-6 &&
@@ -399,6 +395,39 @@ static void collect_step(const MetricResult &r)
 {
     if (std::isfinite(r.pose.response)) body_delta_add(stream_delta,r);
     else stream_ready=odometry_step(stream_history,r,stream_packet);
+}
+
+/** @brief Проверить путь от наклонного луча до пакета без давления и повторного сглаживания. */
+static void check_laser_delta()
+{
+    MetricTrack track(100,false,true,MetricTrack::PHASE,MetricTrack::GRF_ABSOLUTE);
+    stream_delta={};
+    M01History laser{};
+    MavState m{};
+    m.sync_valid=m.att_alignment=m.ekf_flags=m.sync_epoch=1;
+    m.roll=m.pitch=M_PI/6;
+    VisionDeltaPacket p{};
+    for (int i=0;i<=18;++i) {
+        const double t=10.+.04*i;
+        // Датчик на 8,33 Гц. После четырёх ответов увеличиваем дальность на 100 мм.
+        if (i%3==0) {
+            const uint64_t seq=laser.count+1;
+            laser.samples[laser.count++]={t,i<12 ? 4000 : 4100,1,seq};
+        }
+        m.att_used_boot_s=m.t_ekf=t;
+        const MetricFrame f{i,TM_OK,t,0,0,NAN,1,true,false,t,
+                            metric_beam_down(m.roll,m.pitch),body_pose(m,t,0,1)};
+        track.update(f,laser,collect_step);
+        const bool sent=body_delta_take(stream_delta,p);
+        if (i<12) continue;
+        check(sent==(i%3==0),"one delta per laser interval");
+        if (!sent) continue;
+        // 100 мм вдоль луча дают 75 мм по вертикали. Фильтр делит ступень на 75% и 25%.
+        const double down=-.075*(i==12 ? .75 : i==15 ? .25 : 0.);
+        check(p.dt_us==120000 && fabs(p.position[0]+.5*down)<1e-6 &&
+              fabs(p.position[1]-.5*cos(M_PI/6)*down)<1e-6 &&
+              fabs(p.position[2]-.75*down)<1e-6,"tilted filtered laser to FRD");
+    }
 }
 
 /** @brief Проверить выдачу при камере 25 Гц, дальномере 5 Гц и пропадании отражения.
@@ -447,9 +476,6 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         }
         stream_ready=false;
         fc.t_pos=fc.t_ekf=fc.att_used_boot_s=fc.pos_used_boot_s=t;
-        fc.baro_series=1;
-        fc.baro_used_boot_s=t;
-        fc.baro_height_m=100-.5*i*.04;
         const MetricPose pose=body ? body_pose(fc,t,0,.85f) : odometry_pose(heading,fc,t,0,0);
         const MetricFrame frame{i+60,TM_OK,t,0,-5.*i,.5,epoch,true,false,t,1.,pose};
         track.update(frame,laser,collect_step);
@@ -459,7 +485,7 @@ static void check_stream(int fd,unsigned epoch,std::vector<uint8_t> &bytes,bool 
         check(stream_ready==expected,"laser cadence and dropout");
         if (stream_ready && body) {
             check(delta.dt_us==200000 && fabs(delta.position[0]-.2)<1e-5 &&
-                  fabs(delta.position[1])+fabs(delta.position[2]-.1)<1e-5 &&
+                  fabs(delta.position[1])+fabs(delta.position[2])<1e-5 &&
                   fabs(delta.confidence-85)<1e-4,"five optical steps, 1 m/s forward");
             if (i==5) {
                 auto bad=delta;
@@ -661,6 +687,7 @@ int main()
     check_heading();
     check_barometer();
     check_body();
+    check_laser_delta();
     TimeSync s={}; double off=0,rtt=0;
     check(!time_sync_estimate(s,1,off,rtt),"initial invalid");
     for(int i=1;i<=3;++i) { s.pending=(int64_t)i*1000000000; check(time_sync_reply(s,s.pending,(int64_t)((i+10.005)*1e9),i+.01),"reply"); }
